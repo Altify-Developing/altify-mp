@@ -115,3 +115,19 @@ the round within 2 minutes and restores the settings.
   bots and guard stopped. Installed: core = worldsmith main `259ad99`, plugin = this build.
 - **Host test flake:** `chat::tests::chat_key_setting` failed once out of 6 runs. It is an
   existing chat test that shares the chat key with another test, not related to the plugin API.
+
+### Internet path, bot to bot (21:30)
+
+- **Lookup only** (joiner `--no-lan`: no LAN probe, no mDNS): the joiner found the host by pass
+  through n0's DNS service and the DHT, and was in the world after 2.6 s. The path was direct
+  with a 2 to 6 ms round trip; both ends are on this PC, so the host's published local
+  addresses work directly.
+- **Relay only** (joiner `--relay-only`: no direct IP paths at all): in the world after 2.2 to
+  2.6 s through n0's relay, with a 130 to 300 ms round trip.
+- **Bug found and fixed:** over the relay the link died 8 to 20 s after connecting, with no
+  QUIC close reason. Cause: `read_frame` ran inside `tokio::select!`, so whenever the tick or a
+  send won, the half-read frame was dropped along with the bytes already read, and the stream
+  fell out of step. Frames now come from a reader task of their own. After the fix: 2 minutes
+  stable over the relay, about 19 states a second.
+- **Limits of this test:** both ends are on one PC and one network. It proves the lookup and
+  the relay fallback, not hole punching through two real NATs.

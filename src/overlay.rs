@@ -51,7 +51,7 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
             out.push(Text { s: format!("Altify MP: {} ({} players)", s.status, s.players.len() + 1), x: px, y: py, colour: 0x7fd4ff, centre: false });
             for (slot, r) in &s.players {
                 py += line;
-                let path = s.paths.get(slot).copied().unwrap_or("");
+                let path = s.paths.get(slot).map_or("", String::as_str);
                 out.push(Text { s: format!("{}  {path}", r.name), x: px, y: py, colour: 0xffffff, centre: false });
             }
         }

@@ -44,6 +44,10 @@ pub struct NetConfig {
     pub dht: bool,
     /// mDNS on the local network.
     pub mdns: bool,
+    /// The LAN / VPN probe (lan.rs) before the internet lookups.
+    pub lan: bool,
+    /// No direct IP paths at all, relay only (tests of the relay fallback).
+    pub relay_only: bool,
     /// The host's UDP port (0 picks one); joiners always pick one.
     pub port: u16,
     /// Addresses to try first (the LAN probe's find, or a typed ip:port).
@@ -53,14 +57,14 @@ pub struct NetConfig {
 
 impl Default for NetConfig {
     fn default() -> Self {
-        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25) }
+        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25) }
     }
 }
 
 impl NetConfig {
     /// Loopback only: no relay, no lookups (tests, and a LAN/VPN-only setup).
     pub fn local_only() -> Self {
-        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10) }
+        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10) }
     }
 
     /// No way to reach anyone off this network.
@@ -70,7 +74,7 @@ impl NetConfig {
 }
 
 /// What the link reports per peer.
-pub type Paths = Arc<Mutex<BTreeMap<u8, &'static str>>>;
+pub type Paths = Arc<Mutex<BTreeMap<u8, (&'static str, u32)>>>;
 
 enum Cmd {
     Send(Vec<u8>),
@@ -125,12 +129,19 @@ fn builder(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<iroh::end
     if accept {
         b = b.alpns(vec![ALPN.to_vec()]);
     }
+    if cfg.relay_only {
+        b = b.clear_ip_transports();
+    }
     Ok(b)
 }
 
 async fn bind(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<Endpoint, String> {
     let port = if accept { cfg.port } else { 0 };
     let b = builder(cfg, secret.clone(), accept)?;
+    if cfg.relay_only {
+        // binding an address would add the IP transport back
+        return b.bind().await.map_err(|e| e.to_string());
+    }
     let first = b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(|e| e.to_string())?.bind().await;
     match first {
         Ok(e) => Ok(e),
@@ -163,13 +174,37 @@ async fn read_frame(r: &mut RecvStream) -> Option<Vec<u8>> {
     Some(b)
 }
 
-fn path_of(c: &Connection) -> &'static str {
-    let paths = c.paths();
-    match paths.iter().find(|p| p.is_selected()) {
-        Some(p) if p.is_ip() => "direct",
-        Some(_) => "relay",
-        None => "connecting",
-    }
+/// Reads frames on a task of its own, into a channel. A `read_frame` inside `select!` would be
+/// cancelled whenever another branch wins, losing the bytes it had already read, and the stream
+/// would come apart (it did over the relay, where frames arrive in pieces).
+fn reader(mut r: RecvStream) -> (UnboundedReceiver<Vec<u8>>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = unbounded_channel();
+    let t = tokio::spawn(async move {
+        while let Some(f) = read_frame(&mut r).await {
+            if tx.send(f).is_err() {
+                break;
+            }
+        }
+    });
+    (rx, t)
+}
+
+/// The path in use ("direct", "relay" or "connecting") and its round trip time in ms.
+fn path_of(c: &Connection) -> (&'static str, u32) {
+    // a report must never take the connection task down with it (a panic in the path stats
+    // would end the task and so the connection)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let paths = c.paths();
+        match paths.iter().find(|p| p.is_selected()) {
+            Some(p) => (if p.is_ip() { "direct" } else { "relay" }, p.rtt().as_millis().min(u128::from(u32::MAX)) as u32),
+            None => ("connecting", 0),
+        }
+    }))
+    .unwrap_or_else(|_| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("altify-mp: path stats panicked (caught)"));
+        ("connecting", 0)
+    })
 }
 
 /// Host: every joiner's writer.
@@ -263,7 +298,12 @@ impl Link {
     }
 
     pub fn paths(&self) -> BTreeMap<u8, &'static str> {
-        lock(&self.paths).clone()
+        lock(&self.paths).iter().map(|(s, p)| (*s, p.0)).collect()
+    }
+
+    /// Round trip time per peer, ms.
+    pub fn rtts(&self) -> BTreeMap<u8, u32> {
+        lock(&self.paths).iter().map(|(s, p)| (*s, p.1)).collect()
     }
 
     pub fn node_id(&self) -> String {
@@ -342,10 +382,11 @@ async fn host_conn(conn: Connection, out: mpsc::Sender<Vec<u8>>, paths: Paths, w
             }
         }
     });
+    let (mut frames, read_task) = reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            f = read_frame(&mut recv) => match f {
+            f = frames.recv() => match f {
                 // a joiner's frames are payloads; the host's side of the session sees [slot][payload]
                 Some(f) => {
                     let mut g = Vec::with_capacity(f.len() + 1);
@@ -359,6 +400,7 @@ async fn host_conn(conn: Connection, out: mpsc::Sender<Vec<u8>>, paths: Paths, w
         }
     }
     writer.abort();
+    read_task.abort();
     lock(&paths).remove(&slot);
     let others: Vec<UnboundedSender<Vec<u8>>> = {
         let mut w = lock(&writers);
@@ -373,7 +415,7 @@ async fn host_conn(conn: Connection, out: mpsc::Sender<Vec<u8>>, paths: Paths, w
 }
 
 async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: mpsc::Sender<Vec<u8>>, paths: Paths) {
-    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+    let Ok((mut send, recv)) = conn.open_bi().await else {
         let _ = out.send(close_frame("the host did not open the world"));
         return;
     };
@@ -382,12 +424,17 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: mps
         return;
     }
     lock(&paths).insert(0, path_of(&conn));
+    let (mut frames, read_task) = reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            f = read_frame(&mut recv) => match f {
+            f = frames.recv() => match f {
                 Some(f) => { if out.send(f).is_err() { break; } }
-                None => { let _ = out.send(close_frame("the host left")); break; }
+                None => {
+                    let why = conn.close_reason().map(|e| format!(" ({e})")).unwrap_or_default();
+                    let _ = out.send(close_frame(&format!("the host left{why}")));
+                    break;
+                }
             },
             c = cmd.recv() => match c {
                 // to the host: the payload only
@@ -397,6 +444,7 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: mps
             _ = tick.tick() => { lock(&paths).insert(0, path_of(&conn)); }
         }
     }
+    read_task.abort();
     lock(&paths).clear();
     conn.close(0u32.into(), b"bye");
 }

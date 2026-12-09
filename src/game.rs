@@ -110,7 +110,8 @@ pub struct Shared {
     pub typing: Option<String>,
     /// The player list shows until then (/players, or the chat key's list).
     pub list_until: Option<Instant>,
-    pub paths: BTreeMap<u8, &'static str>,
+    /// Per peer: "direct 3 ms", "relay 40 ms" or "connecting".
+    pub paths: BTreeMap<u8, String>,
     to_delete: Vec<[u64; 2]>,
     /// place_entity results since the last /mpdebug: (ok, last error).
     pub placed: (u32, i32),
@@ -170,6 +171,7 @@ pub fn net_config(h: &Host) -> NetConfig {
     c.n0_relays = on("relay", true) && h.setting("relay").is_none_or(|v| v.trim() != "custom");
     c.relays = h.setting("relays").map(|v| v.split([',', ' ']).map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect()).unwrap_or_default();
     c.n0_dns = on("dns", true);
+    c.lan = on("lan", true);
     c.dht = on("dht", true);
     c.mdns = on("mdns", true);
     c.port = h.setting("port").and_then(|p| p.trim().parse().ok()).unwrap_or(crate::net::DEFAULT_PORT);
@@ -434,7 +436,8 @@ impl Worker {
             return;
         };
         let events = c.poll(now);
-        let paths = c.paths();
+        let rtts = c.rtts();
+        let paths: BTreeMap<u8, String> = c.paths().into_iter().map(|(s, p)| (s, if p == "connecting" { p.to_string() } else { format!("{p} {} ms", rtts.get(&s).copied().unwrap_or(0)) })).collect();
         let role = c.session().role;
         for e in events {
             if let Event::Closed(why) = &e {
@@ -847,7 +850,7 @@ pub fn players_text() -> String {
         out.push_str("\n  you");
         for (slot, r) in &s.players {
             // a joiner's only connection is to the host: the others come through the host
-            let path = if role == Role::Host { s.paths.get(slot).copied().unwrap_or("connecting") } else if *slot == 0 { s.paths.get(&0).copied().unwrap_or("connecting") } else { "via host" };
+            let path = if role == Role::Host { s.paths.get(slot).cloned().unwrap_or_else(|| "connecting".into()) } else if *slot == 0 { s.paths.get(&0).cloned().unwrap_or_else(|| "connecting".into()) } else { "via host".into() };
             out.push_str(&format!("\n  {} [{}] {}", r.name, r.model, path));
         }
         out

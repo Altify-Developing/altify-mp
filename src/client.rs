@@ -44,7 +44,7 @@ impl Client {
         let found_by = if let Some(a) = manual {
             cfg.direct.insert(0, a);
             "typed address"
-        } else if let Some(a) = lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2)) {
+        } else if let Some(a) = cfg.lan.then(|| lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2))).flatten() {
             cfg.direct.insert(0, SocketAddr::V4(a));
             "LAN / VPN"
         } else if cfg.lan_only() && cfg.direct.is_empty() {
@@ -118,6 +118,10 @@ impl Client {
     /// Per slot: "direct", "relay" or "connecting" (the joiner sees only the host, slot 0).
     pub fn paths(&self) -> BTreeMap<u8, &'static str> {
         self.link.as_ref().map(Link::paths).unwrap_or_default()
+    }
+    /// Round trip time per peer (ms).
+    pub fn rtts(&self) -> BTreeMap<u8, u32> {
+        self.link.as_ref().map(Link::rtts).unwrap_or_default()
     }
     pub fn node_id(&self) -> String {
         self.link.as_ref().map(Link::node_id).unwrap_or_default()

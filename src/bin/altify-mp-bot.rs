@@ -13,6 +13,8 @@
 //   --local            relay and internet lookups off (LAN / loopback only)
 //   --port P           host: the UDP port (default 27015)
 //   --lan-port P       the LAN probe port (default 27016)
+//   --no-lan           no LAN probe, no mDNS: internet lookups only
+//   --relay-only       no direct paths: through an iroh relay only
 //   --drive KEY        report driving a vehicle of this model key (hex)
 
 use altify_mp::client::{Client, parse_addr};
@@ -66,6 +68,20 @@ fn args() -> (String, Opts, usize) {
             "--secs" => o.secs = v.parse().unwrap_or(600),
             "--port" => o.cfg.port = v.parse().unwrap_or(27015),
             "--lan-port" => o.lan_port = v.parse().unwrap_or(27016),
+            "--no-lan" => {
+                // no LAN probe and no mDNS: the host must be found through the internet lookups
+                o.cfg.lan = false;
+                o.cfg.mdns = false;
+                i += 1;
+                continue;
+            }
+            "--relay-only" => {
+                o.cfg.relay_only = true;
+                o.cfg.lan = false;
+                o.cfg.mdns = false;
+                i += 1;
+                continue;
+            }
             "--drive" => o.drive = u64::from_str_radix(&v, 16).unwrap_or(0),
             "--local" => {
                 let port = o.cfg.port;
@@ -144,7 +160,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
             match e {
                 Event::Ready { slot } => {
                     joined_at = Some(now);
-                    log(&o.name, t0, &format!("in the world as #{slot}, paths {:?}", c.paths()));
+                    log(&o.name, t0, &format!("in the world as #{slot} after {:.2} s, paths {:?} rtt {:?} ms", now.duration_since(t0).as_secs_f32(), c.paths(), c.rtts()));
                 }
                 Event::State { slot: 0, state } => {
                     host_pos = Some(state.pos);
@@ -187,6 +203,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
         }
         if now.duration_since(last_ents) >= Duration::from_secs(30) && (k <= 1) {
             last_ents = now;
+            log(&o.name, t0, &format!("path {:?} rtt {:?} ms", c.paths(), c.rtts()));
             log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen, sample vehicle {veh_model:016x}", peds.len(), vehs.len()));
         }
         let Some(at) = joined_at else {

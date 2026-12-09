@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 3;
+    pub const ABI_MINOR: u32 = 4;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -197,6 +197,16 @@ pub mod abi {
         /// to `heading`. The game moves it (its own animation, gravity, collision). Queued: the
         /// latest order per ped is applied on the thread that owns the ped within a frame or two.
         pub ped_move: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, pos: *const f32, blend: f32, heading: f32) -> i32,
+
+        // ---- 1.4 ----
+        /// Not on the script thread: the paint (the game's paint hash, 0 if unknown) of a vehicle
+        /// within 300 m of the player.
+        pub vehicle_paint: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64) -> u32,
+        /// Not on the script thread: resprays a vehicle this plugin spawned with that paint hash.
+        pub set_vehicle_paint: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, paint: u32) -> i32,
+        /// Any thread: seats a ped this plugin spawned in a vehicle it spawned (`seat` -1 the
+        /// driver, 0.. passengers). Queued to the ped's own thread, like `ped_move`.
+        pub ped_seat: unsafe extern "C" fn(h: *mut c_void, p0: u64, p1: u64, v0: u64, v1: u64, seat: i32) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -418,6 +428,18 @@ impl Host {
     /// `heading`; blend 0 stands and turns. Queued to the ped's own thread.
     pub fn ped_move(&self, e: [u64; 2], pos: [f32; 3], blend: f32, heading: f32) -> i32 {
         unsafe { (self.a().ped_move)(self.h(), e[0], e[1], pos.as_ptr(), blend, heading) }
+    }
+    /// 1.4, not on the script thread: a nearby vehicle's paint hash (0 unknown).
+    pub fn vehicle_paint(&self, e: [u64; 2]) -> u32 {
+        unsafe { (self.a().vehicle_paint)(self.h(), e[0], e[1]) }
+    }
+    /// 1.4, not on the script thread: respray a vehicle this plugin spawned.
+    pub fn set_vehicle_paint(&self, e: [u64; 2], paint: u32) -> bool {
+        unsafe { (self.a().set_vehicle_paint)(self.h(), e[0], e[1], paint) == OK }
+    }
+    /// 1.4, any thread: seat a plugin ped in a plugin vehicle (-1 the driver).
+    pub fn ped_seat(&self, ped: [u64; 2], veh: [u64; 2], seat: i32) -> bool {
+        unsafe { (self.a().ped_seat)(self.h(), ped[0], ped[1], veh[0], veh[1], seat) == OK }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

@@ -46,6 +46,11 @@ const WORLD_EVERY: Duration = Duration::from_secs(1);
 const MIRROR_GONE: Duration = Duration::from_millis(1500);
 const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CHAT_KEEP: usize = 8;
+/// Shared cars (/mpcar) the host keeps at once.
+const SHARED_CARS: usize = 8;
+const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
+const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
 const REDRAW_EVERY: Duration = Duration::from_millis(50);
 /// How long `/players` keeps the list on screen.
@@ -73,6 +78,9 @@ pub struct Remote {
     car: Puppet,
     car_model: u64,
     walk: Walk,
+    /// The puppet's full health (read once), and whether it was laid down for a dead player.
+    health_base: Option<u32>,
+    dead: bool,
 }
 
 struct Mirror {
@@ -82,6 +90,19 @@ struct Mirror {
     seen: Instant,
     puppet: Puppet,
     walk: Walk,
+    /// Vehicles: the host's paint hash (0 unknown) and whether ours got it; the mirrored ped
+    /// driving it (NO_DRIVER for none).
+    paint: u32,
+    painted: bool,
+    driver: u16,
+    /// Peds: seated in our copy of a mirrored vehicle (the game drives them with it).
+    seated: bool,
+}
+
+impl Mirror {
+    fn new(vehicle: bool, model: u64, now: Instant) -> Self {
+        Mirror { vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default(), paint: 0, painted: false, driver: NO_DRIVER, seated: false }
+    }
 }
 
 /// How a puppet is being moved: the game walks it (a go-to task with gravity, collision and
@@ -136,6 +157,19 @@ pub struct Shared {
     to_delete: Vec<[u64; 2]>,
     /// place_entity results since the last /mpdebug: (ok, last error).
     pub placed: (u32, i32),
+    /// `/mphurt`: damage to give a puppet on the next tick (testing).
+    test_hurt: Option<(u8, u32)>,
+    /// Damage others did to us, still to take from our own health (script thread).
+    pending_hurt: u32,
+    /// Hits on remote players' puppets seen by the tick: (slot, amount), sent by the worker.
+    hits_out: Vec<(u8, u16)>,
+    /// Host: the streamed vehicles' handles by id, and paint hashes read per handle.
+    veh_handles: HashMap<u16, [u64; 2]>,
+    paints: HashMap<[u64; 2], u32>,
+    /// Host: cars made for /mpcar (streamed like any vehicle), oldest first.
+    shared_cars: Vec<[u64; 2]>,
+    /// Host: car requests waiting for the worker: (model, pos, heading).
+    car_requests: Vec<(u64, [f32; 3], f32)>,
     /// `/mpcam`: a test camera on a remote player's puppet.
     pub cam: Option<CamFollow>,
     /// /skin by name: (probe ped, model name), its key read by the tick.
@@ -247,6 +281,8 @@ pub enum Cmd {
     Say(String),
     Skin(String),
     Anim(String),
+    /// `/mpcar [model key]`: a car for everyone, from the host's world.
+    Car(Option<u64>),
 }
 
 pub static CMDS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -361,6 +397,14 @@ pub fn tick(h: &Host) {
         s.own_model_key = model;
     }
     s.own_ped = me;
+    if s.pending_hurt > 0 {
+        // what others did to our puppet in their worlds lands on us here
+        let hurt = std::mem::take(&mut s.pending_hurt);
+        let hp = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32);
+        if hp > 0 {
+            n(SET_ENTITY_HEALTH, &[me[0], me[1], u64::from(hp.saturating_sub(hurt)), 0, 0, 0, 0]);
+        }
+    }
     s.own_vehicle = veh.unwrap_or_default();
     s.in_vehicle = veh.is_some();
     if let Some(pos) = pos.filter(|p| p.iter().all(|c| c.is_finite())) {
@@ -375,6 +419,12 @@ pub fn tick(h: &Host) {
         *key = n(GET_ENTITY_MODEL, probe).map(|r| r[0]).filter(|&k| k != 0);
     }
     cam_tick(h, s);
+    if let Some((slot, amount)) = s.test_hurt.take()
+        && let Some(Puppet::Live(e)) = s.players.get(&slot).map(|r| r.puppet)
+    {
+        let hp = n(GET_ENTITY_HEALTH, &e).map_or(0, |r| r[0] as u32);
+        n(SET_ENTITY_HEALTH, &[e[0], e[1], u64::from(hp.saturating_sub(amount).max(1)), 0, 0, 0, 0]);
+    }
     let Some(role) = s.role else {
         // out of a world: the game's own weather runs again
         if std::mem::take(&mut s.weather_held) {
@@ -385,7 +435,7 @@ pub fn tick(h: &Host) {
     let t = secs(epoch(), now);
 
     // puppets of remote players, and their name tags
-    for r in s.players.values_mut() {
+    for (slot, r) in s.players.iter_mut() {
         let Some(p) = r.track.at(t) else { continue };
         let driving = r.last.is_some_and(|l| l.vehicle != 0);
         if let (Puppet::Live(c), true) = (r.car, driving) {
@@ -396,10 +446,35 @@ pub fn tick(h: &Host) {
                 // while driving the person waits out of sight under the car
                 h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
                 r.walk = Walk::default();
+            } else if r.last.is_some_and(|l| l.health == 0) {
+                // the player is dead in their world: our puppet falls (once)
+                if !r.dead {
+                    r.dead = true;
+                    n(SET_ENTITY_HEALTH, &[e[0], e[1], 0, 0, 0, 0, 0]);
+                }
+            } else if r.dead {
+                // back from the dead: a fresh puppet (the worker remakes it)
+                r.dead = false;
+                r.puppet_model.clear();
             } else {
+                let first = !r.walk.settled;
                 match steer(h, e, &r.track, t, &mut r.walk, now) {
                     OK => s.placed.0 += 1,
                     err => s.placed.1 = err,
+                }
+                if first {
+                    // shootable: hits are passed on to the player, then healed
+                    n(SET_ENTITY_INVINCIBLE, &[e[0], e[1], 0]);
+                }
+                let hp = n(GET_ENTITY_HEALTH, &e).map_or(0, |r| r[0] as u32);
+                let base = *r.health_base.get_or_insert(hp);
+                if hp > 0 && hp < base {
+                    s.hits_out.push((*slot, (base - hp).min(u32::from(crate::proto::MAX_HIT)) as u16));
+                    n(SET_ENTITY_HEALTH, &[e[0], e[1], u64::from(base), 0, 0, 0, 0]);
+                } else if hp == 0 && base > 0 {
+                    // a killing blow in our world: all of it, and a fresh puppet
+                    s.hits_out.push((*slot, base.min(u32::from(crate::proto::MAX_HIT)) as u16));
+                    r.puppet_model.clear();
                 }
             }
         }
@@ -423,7 +498,7 @@ pub fn tick(h: &Host) {
                     if let Some(p) = m.track.at(t) {
                         h.place_entity(e, p.pos, p.heading, Some(p.vel));
                     }
-                } else {
+                } else if !m.seated {
                     steer(h, e, &m.track, t, &mut m.walk, now);
                 }
             }
@@ -584,6 +659,8 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
         let v = if v.iter().all(|c| c.is_finite() && c.abs() < 400.0) { v } else { [0.0; 3] };
         (if hd.is_finite() { hd } else { 0.0 }, v)
     };
+    let mut veh_handles: HashMap<u16, [u64; 2]> = HashMap::new();
+    let paints = s.paints.clone();
     let ped_out: Vec<EntPed> = peds
         .iter()
         .zip(pi)
@@ -597,9 +674,15 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
         .zip(vi)
         .filter_map(|(e, id)| {
             let (heading, vel) = hv(e);
-            Some(EntVeh { id: id?, model: e.model, pos: e.pos, heading, vel, driver: NO_DRIVER, colour: [0, 0] })
+            let id = id?;
+            veh_handles.insert(id, e.handle);
+            // the driver, if it is one of the peds we stream
+            let driver = n(GET_PED_IN_VEHICLE_SEAT, &[e.handle[0], e.handle[1], (-1i64) as u64]).map(|r| [r[0], r[1]]).filter(|d| d[0] != 0).and_then(|d| pid.id_of(d)).unwrap_or(NO_DRIVER);
+            Some(EntVeh { id, model: e.model, pos: e.pos, heading, vel, driver, colour: [paints.get(&e.handle).copied().unwrap_or(0), 0] })
         })
         .collect();
+    s.paints.retain(|h, _| veh_handles.values().any(|v| v == h));
+    s.veh_handles = veh_handles;
     s.snapshot = Some((ped_out, veh_out));
 }
 
@@ -675,6 +758,24 @@ impl Worker {
             self.last_world = now;
             c.send_world(hh, mm, ss, w);
         }
+        // hits on puppets go to their players; the host's paint reads; seats; shared cars
+        let (hits, paint_job, requests) = with(|s| {
+            let job = s.veh_handles.values().find(|v| !s.paints.contains_key(*v)).copied();
+            (std::mem::take(&mut s.hits_out), job, std::mem::take(&mut s.car_requests))
+        });
+        for (slot, amount) in hits {
+            c.report_hit(slot, amount, 0);
+        }
+        if let Some(v) = paint_job {
+            let paint = h.vehicle_paint(v);
+            with(|s| {
+                s.paints.insert(v, paint);
+            });
+        }
+        for (model, pos, heading) in requests {
+            self.shared_car(h, model, pos, heading);
+        }
+        self.mirror_extras(h);
         self.puppets(h, now);
         self.skin_probe(h);
         if now.duration_since(self.last_redraw) >= REDRAW_EVERY {
@@ -729,6 +830,23 @@ impl Worker {
                 }
             }
             Cmd::Skin(model) => self.skin(h, &model),
+            Cmd::Car(model) => {
+                let Some(c) = self.client.as_mut() else { return say(h, "not in a world") };
+                let own = with(|s| s.own);
+                let Some(o) = own else { return };
+                let Some(model) = model.or(Some(o.vehicle).filter(|&m| m != 0)) else {
+                    return say(h, "/mpcar <model key>, or get in a car first");
+                };
+                // 5 m ahead of us
+                let d = o.heading.to_radians();
+                let pos = [o.pos[0] - d.sin() * 5.0, o.pos[1] + d.cos() * 5.0, o.pos[2] + 0.5];
+                if c.session().role == Role::Host {
+                    self.shared_car(h, model, pos, o.heading);
+                } else {
+                    c.request(crate::proto::Request::SpawnCar { model, pos, heading: o.heading });
+                    say(h, "asked the host for the car");
+                }
+            }
             Cmd::Anim(name) => {
                 if let Some(c) = self.client.as_mut()
                     && let Err(e) = c.set_anim(&name)
@@ -771,6 +889,7 @@ impl Worker {
             s.status.clear();
             let gone: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
             s.to_delete.extend(gone);
+            s.to_delete.append(&mut s.shared_cars);
             s.players.clear();
             s.mirrors.clear();
             s.world = None;
@@ -803,7 +922,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default() });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -838,17 +957,29 @@ impl Worker {
             Event::World { hour, minute, second, weather } => s.world = Some((hour, minute, second, weather)),
             Event::Peds(v) => {
                 for p in v {
-                    let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror { vehicle: false, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default() });
+                    let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror::new(false, p.model, now));
                     mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
                 }
             }
             Event::Vehs(v) => {
                 for p in v {
-                    let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror { vehicle: true, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default() });
+                    let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror::new(true, p.model, now));
                     mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                    if m.paint != p.colour[0] {
+                        m.paint = p.colour[0];
+                        m.painted = false;
+                    }
+                    m.driver = p.driver;
                 }
             }
-            Event::Request { slot, .. } => say(h, &format!("#{slot} asked for a car: player vehicles come in a later phase")),
+            Event::Request { slot, req: crate::proto::Request::SpawnCar { model, pos, heading } } => {
+                say(h, &format!("{} asked for a car", s.players.get(&slot).map_or("someone", |r| r.name.as_str())));
+                s.car_requests.push((model, pos, heading));
+            }
+            Event::Hurt { by, amount, .. } => {
+                s.pending_hurt += u32::from(amount);
+                let _ = by;
+            }
             Event::Note(n) => h.log(&n),
             Event::Closed(_) => {}
         });
@@ -969,6 +1100,54 @@ impl Worker {
         self.cleanup_puppets(h);
     }
 
+    /// Host: a car in our world for everyone (an /mpcar request). At most SHARED_CARS kept.
+    fn shared_car(&mut self, h: &Host, model: u64, pos: [f32; 3], heading: f32) {
+        match h.spawn_vehicle(model, pos, heading) {
+            Ok(v) => {
+                let old = with(|s| {
+                    s.shared_cars.push(v);
+                    (s.shared_cars.len() > SHARED_CARS).then(|| s.shared_cars.remove(0))
+                });
+                if let Some(o) = old {
+                    h.delete_entity(o);
+                }
+                say(h, "a shared car is in the world");
+            }
+            Err(_) => say(h, &format!("no car from {model:016x}")),
+        }
+    }
+
+    /// Joiner: paints the mirrored cars like the host's, and seats the mirrored drivers.
+    fn mirror_extras(&mut self, h: &Host) {
+        let (paint, seat) = with(|s| {
+            let paint = s.mirrors.iter_mut().find_map(|(_, m)| match m.puppet {
+                Puppet::Live(e) if m.vehicle && m.paint != 0 && !m.painted => {
+                    m.painted = true;
+                    Some((e, m.paint))
+                }
+                _ => None,
+            });
+            let pairs: Vec<(u16, [u64; 2])> = s.mirrors.iter().filter(|(k, m)| k.0 && m.driver != NO_DRIVER).filter_map(|(_, m)| if let Puppet::Live(v) = m.puppet { Some((m.driver, v)) } else { None }).collect();
+            let seat = pairs.into_iter().find_map(|(d, v)| {
+                let m = s.mirrors.get_mut(&(false, d))?;
+                match m.puppet {
+                    Puppet::Live(p) if !m.seated => {
+                        m.seated = true;
+                        Some((p, v))
+                    }
+                    _ => None,
+                }
+            });
+            (paint, seat)
+        });
+        if let Some((e, paint)) = paint {
+            h.set_vehicle_paint(e, paint);
+        }
+        if let Some((p, v)) = seat {
+            h.ped_seat(p, v, -1);
+        }
+    }
+
     // ---- skins ----
 
     fn skin(&mut self, h: &Host, model: &str) {
@@ -1018,7 +1197,7 @@ fn mirror_update(m: &mut Mirror, model: u64, t: f64, p: Pose, now: Instant, del:
         if let Puppet::Live(e) = m.puppet {
             del.push(e);
         }
-        *m = Mirror { vehicle: m.vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default() };
+        *m = Mirror::new(m.vehicle, model, now);
     }
     m.track.push(t, p);
     m.seen = now;
@@ -1031,10 +1210,20 @@ pub fn push_chat(s: &mut Shared, name: &str, text: &str) {
     }
 }
 
+/// `/mphurt <slot> <amount>` (testing): damages a remote player's puppet, as a shot would.
+pub fn hurt_verb(rest: &str) -> String {
+    let w: Vec<&str> = rest.split_whitespace().collect();
+    let (Some(slot), Some(amount)) = (w.first().and_then(|v| v.parse::<u8>().ok()), w.get(1).and_then(|v| v.parse::<u32>().ok())) else { return "mphurt <slot> <amount>".into() };
+    with(|s| {
+        s.test_hurt = Some((slot, amount));
+        format!("hurting #{slot} for {amount}")
+    })
+}
+
 /// `/mpdebug`: puppets and placement.
 pub fn debug_text() -> String {
     with(|s| {
-        let mut out = format!("own {:?} key {:016x} placed ok {} last err {}", s.own.map(|o| o.pos), s.own_model_key, s.placed.0, s.placed.1);
+        let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
             out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at));
@@ -1068,6 +1257,7 @@ pub fn unloading(h: &Host) {
     let all: Vec<[u64; 2]> = with(|s| {
         let mut v: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
         v.extend(std::mem::take(&mut s.to_delete));
+        v.extend(std::mem::take(&mut s.shared_cars));
         if let Some((e, _, _)) = s.model_probe.take() {
             v.push(e);
         }

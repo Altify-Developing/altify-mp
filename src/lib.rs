@@ -166,6 +166,15 @@ pub fn verb(line: &str) -> Option<String> {
         }
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),
+        "mphurt" if !rest.is_empty() => game::hurt_verb(rest),
+        "mpcar" => {
+            let model = if rest.is_empty() { None } else { match u64::from_str_radix(rest.trim().trim_start_matches("0x"), 16) {
+                Ok(k) if k != 0 => Some(k),
+                _ => return Some("mpcar [model key in hex]: a car for everyone (or the one you are in)".into()),
+            } };
+            game::queue(game::Cmd::Car(model));
+            String::new()
+        }
         "mpcam" if !rest.is_empty() => game::cam_verb(rest),
         "mpshot" if !rest.is_empty() => {
             let w: Vec<&str> = rest.split_whitespace().collect();
@@ -230,7 +239,9 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("skin", "<model>: your model, as the others see it"),
         ("anim", "<action> | stop: play an action the others see"),
         ("mpname", "<name>: your name in worlds"),
+        ("mpcar", "[model key]: a car for everyone, from the host's world"),
         ("mpdebug", "puppets and placement, for testing"),
+        ("mphurt", "<slot> <amount>: damage a puppet, for testing"),
         ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),
         ("mpshot", "<file.bmp>: the HUD as a picture, for screenshots"),
     ] {
@@ -279,7 +290,7 @@ mod tests {
     fn refuses_a_null_host_and_matches_the_abi() {
         assert!(unsafe { worldsmith_plugin_init(std::ptr::null()) }.is_null());
         assert_eq!(INFO.0.abi_version, ABI_VERSION);
-        assert_eq!(ABI_VERSION, 1 << 16 | 3, "needs the 1.3 host API (ped moves)");
+        assert_eq!(ABI_VERSION, 1 << 16 | 4, "needs the 1.4 host API (paint, seats)");
     }
 
     #[test]

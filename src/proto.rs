@@ -96,7 +96,7 @@ pub struct EntVeh {
     pub vel: [f32; 3],
     /// The mirrored ped driving it, or NO_DRIVER.
     pub driver: u16,
-    /// Primary and secondary colour, 0xRRGGBB (0 = not known).
+    /// The paint hash, and a second value kept for later (0 = not known).
     pub colour: [u32; 2],
 }
 
@@ -138,7 +138,14 @@ pub enum Msg {
     Vehs(Vec<EntVeh>),
     Request(Request),
     Bye,
+    /// Joiner (or host) to host: I hit the puppet of `target` for `amount` health.
+    Hit { target: u8, amount: u16, weapon: u32 },
+    /// Host to a player: `by` hit you for `amount`.
+    HitYou { by: u8, amount: u16, weapon: u32 },
 }
+
+/// Most health one reported hit may take.
+pub const MAX_HIT: u16 = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envelope {
@@ -312,6 +319,18 @@ pub fn encode(e: &Envelope) -> Vec<u8> {
             w.f32(*heading);
         }
         Msg::Bye => w.u8(19),
+        Msg::Hit { target, amount, weapon } => {
+            w.u8(20);
+            w.u8(*target);
+            w.u16(*amount);
+            w.u32(*weapon);
+        }
+        Msg::HitYou { by, amount, weapon } => {
+            w.u8(21);
+            w.u8(*by);
+            w.u16(*amount);
+            w.u32(*weapon);
+        }
     }
     w.0
 }
@@ -421,7 +440,8 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
         return Err(Bad("version"));
     }
     let (session, counter) = (r.u32()?, r.u64()?);
-    let msg = match r.u8()? {
+    let t = r.u8()?;
+    let msg = match t {
         1 => Msg::HostHello { name: r.name()?, model: r.model()? },
         2 => Msg::Join { name: r.name()?, model: r.model()? },
         3 => {
@@ -455,13 +475,20 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
         }
         17 => {
             let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Vehs((0..n).map(|_| Ok(EntVeh { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.u16()?, colour: [r.u32()? & 0xff_ffff, r.u32()? & 0xff_ffff] })).collect::<Result<_, _>>()?)
+            Msg::Vehs((0..n).map(|_| Ok(EntVeh { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.u16()?, colour: [r.u32()?, r.u32()?] })).collect::<Result<_, _>>()?)
         }
         18 => match r.u8()? {
             1 => Msg::Request(Request::SpawnCar { model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
             _ => return Err(Bad("request")),
         },
         19 => Msg::Bye,
+        20 | 21 => {
+            let (slot, amount, weapon) = (r.slot()?, r.u16()?, r.u32()?);
+            if amount == 0 || amount > MAX_HIT {
+                return Err(Bad("hit"));
+            }
+            if t == 20 { Msg::Hit { target: slot, amount, weapon } } else { Msg::HitYou { by: slot, amount, weapon } }
+        }
         _ => return Err(Bad("type")),
     };
     if !r.0.is_empty() {
@@ -500,6 +527,8 @@ mod tests {
             Msg::Vehs(vec![EntVeh { id: 4, model: 2, pos: [1.0; 3], heading: 180.0, vel: [9.0, 0.0, 0.0], driver: 9, colour: [0xff0000, 0x00ff00] }]),
             Msg::Request(Request::SpawnCar { model: 5, pos: [0.0; 3], heading: 1.0 }),
             Msg::Bye,
+            Msg::Hit { target: 0, amount: 25, weapon: 7 },
+            Msg::HitYou { by: 3, amount: 1000, weapon: 0 },
         ]
     }
 
@@ -552,6 +581,8 @@ mod tests {
         assert_eq!(with(Msg::Skin { model: "ab".into() }, |b| b[H + 1] = 33), Err(Bad("long string")));
         assert_eq!(with(Msg::Request(Request::SpawnCar { model: 1, pos: [0.0; 3], heading: 0.0 }), |b| b[H + 1] = 2), Err(Bad("request")));
         assert_eq!(decode(&vec![0; MAX_PLAIN + 1]), Err(Bad("too big")));
+        assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&0u16.to_le_bytes())), Err(Bad("hit")), "no damage");
+        assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&5000u16.to_le_bytes())), Err(Bad("hit")), "too much");
     }
 
     #[test]

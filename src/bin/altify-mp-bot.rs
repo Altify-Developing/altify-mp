@@ -214,6 +214,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let (mut last_state, mut last_chat, mut last_skin) = (Instant::now(), Instant::now(), Instant::now());
     let mut joined_at: Option<Instant> = None;
     let mut person: Option<Person> = None;
+    let mut last_hit = Instant::now();
     let emote = std::env::var("BOT_EMOTE").unwrap_or_default();
     let mut skin = 0;
     let phase = k as f32 * 0.7;
@@ -221,6 +222,9 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     // the host's mirrored world: ids seen, a sample vehicle model, when last logged
     let (mut peds, mut vehs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let mut veh_model = 0u64;
+    let mut drivers = std::collections::HashSet::new();
+    let mut paints = std::collections::HashMap::new();
+    let mut car_asked = false;
     let mut last_ents = Instant::now();
     while Instant::now() < end {
         let now = Instant::now();
@@ -238,6 +242,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 Event::Chat { name, text, .. } => log(&o.name, t0, &format!("chat {name}: {text}")),
                 Event::Joined(r) => log(&o.name, t0, &format!("{} joined ({})", r.name, r.model)),
                 Event::Left { name, .. } => log(&o.name, t0, &format!("{name} left")),
+                Event::Hurt { by, amount, .. } => log(&o.name, t0, &format!("hit by #{by} for {amount}")),
                 Event::World { hour, minute, weather, .. } => {
                     if stats.1.is_multiple_of(30) {
                         log(&o.name, t0, &format!("world {hour:02}:{minute:02} weather {weather:08x}"));
@@ -247,6 +252,8 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 Event::Peds(v) => peds.extend(v.iter().map(|p| p.id)),
                 Event::Vehs(v) => {
                     vehs.extend(v.iter().map(|p| p.id));
+                    drivers.extend(v.iter().filter(|p| p.driver != NO_DRIVER).map(|p| p.id));
+                    paints.extend(v.iter().filter(|p| p.colour[0] != 0).map(|p| (p.id, p.colour[0])));
                     if let Some(x) = v.first() {
                         veh_model = x.model;
                     }
@@ -272,13 +279,22 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
         if now.duration_since(last_ents) >= Duration::from_secs(30) && (k <= 1) {
             last_ents = now;
             log(&o.name, t0, &format!("path {:?} rtt {:?} ms", c.paths(), c.rtts()));
-            log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen, sample vehicle {veh_model:016x}", peds.len(), vehs.len()));
+            log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen ({} with a driver, {} with a paint {:x?}), sample vehicle {veh_model:016x}", peds.len(), vehs.len(), drivers.len(), paints.len(), paints.values().take(3).collect::<Vec<_>>()));
         }
         let Some(at) = joined_at else {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         };
         let alive = now.duration_since(at).as_secs_f32();
+        // BOT_CAR=<model key>: asks the host for a shared car once, 5 s in
+        if !car_asked
+            && alive > 5.0
+            && let (Some(m), Some(hp)) = (std::env::var("BOT_CAR").ok().and_then(|v| u64::from_str_radix(&v, 16).ok()), host_pos)
+        {
+            car_asked = true;
+            c.request(altify_mp::proto::Request::SpawnCar { model: m, pos: [hp[0] + 6.0, hp[1], hp[2] + 0.5], heading: 90.0 });
+            log(&o.name, t0, &format!("asked the host for a car {m:016x}"));
+        }
         if centre.is_none() {
             // near the host, or (a host that waits for us, like the bot host) a default spot
             centre = host_pos.map(|p| [p[0] + 3.0, p[1] + 3.0, p[2]]).or_else(|| (alive > 2.0).then(|| std::env::var("BOT_AT").ok().and_then(|v| {
@@ -311,7 +327,18 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 if wave && !emote.is_empty() {
                     let _ = c.set_anim(&emote);
                 }
-                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: o.drive });
+                // BOT_DIE=1: dead for 5 s of every 30 s (death and respawn tests)
+                let dead = std::env::var("BOT_DIE").is_ok() && (alive % 30.0) > 25.0;
+                let (vel, mv) = if dead { ([0.0; 3], Move::Idle) } else { (vel, mv) };
+                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: 0, vehicle: o.drive });
+                // BOT_HIT=<amount>: hits the host's player every 5 s (damage tests)
+                if let Some(a) = std::env::var("BOT_HIT").ok().and_then(|v| v.parse::<u16>().ok())
+                    && now.duration_since(last_hit) >= Duration::from_secs(5)
+                {
+                    last_hit = now;
+                    c.report_hit(0, a, 0);
+                    log(&o.name, t0, &format!("hit the host for {a}"));
+                }
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -422,7 +449,9 @@ fn host(o: Opts, t0: Instant) {
                         .map(|i| {
                             let a = t * 0.15 + f32::from(i) * std::f32::consts::PI;
                             let vel = [-25.0 * 0.15 * a.sin(), 25.0 * 0.15 * a.cos(), 0.0];
-                            EntVeh { id: i, model: veh_model, pos: [org[0] + 25.0 * a.cos(), org[1] + 25.0 * a.sin(), org[2]], heading: heading_of(vel), vel, driver: NO_DRIVER, colour: [0, 0] }
+                            let paint = std::env::var("BOT_PAINT").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(0);
+                            // the first two peds drive the two cars
+                            EntVeh { id: i, model: veh_model, pos: [org[0] + 25.0 * a.cos(), org[1] + 25.0 * a.sin(), org[2]], heading: heading_of(vel), vel, driver: i, colour: [paint, 0] }
                         })
                         .collect()
                 };

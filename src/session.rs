@@ -82,6 +82,8 @@ pub enum Event {
     Peds(Vec<EntPed>),
     Vehs(Vec<EntVeh>),
     Request { slot: u8, req: Request },
+    /// Someone hit our puppet in their world: our player takes `amount`.
+    Hurt { by: u8, amount: u16, weapon: u32 },
     /// Not fatal (a refused frame, a second host).
     Note(String),
     /// The session is over.
@@ -99,11 +101,12 @@ struct Peer {
     chat: Bucket,
     misc: Bucket,
     states: Bucket,
+    hits: Bucket,
 }
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now) }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now) }
     }
 }
 
@@ -321,6 +324,22 @@ impl Session {
         }
         for c in vehs.chunks(MAX_ENTS_PER_FRAME).take(MAX_VEHS.div_ceil(MAX_ENTS_PER_FRAME)) {
             self.send(BROADCAST, Msg::Vehs(c.to_vec()));
+        }
+    }
+
+    /// We hit `target`'s puppet in our world. The host passes it on to that player (or takes it).
+    pub fn report_hit(&mut self, target: u8, amount: u16, weapon: u32) {
+        if !self.ready || amount == 0 || Some(target) == self.me {
+            return;
+        }
+        let amount = amount.min(MAX_HIT);
+        match (self.role, self.host) {
+            (Role::Host, _) => {
+                let by = self.me.unwrap_or(0);
+                self.send(target, Msg::HitYou { by, amount, weapon });
+            }
+            (Role::Joiner, Some(h)) => self.send(h, Msg::Hit { target, amount, weapon }),
+            _ => {}
         }
     }
 
@@ -545,6 +564,16 @@ impl Session {
                     self.events.push(Event::Request { slot: from, req });
                 }
             }
+            Msg::Hit { target, amount, weapon } => {
+                if !p.hits.take(now) || target == from {
+                    return;
+                }
+                if Some(target) == self.me {
+                    self.events.push(Event::Hurt { by: from, amount, weapon });
+                } else if self.peers.get(&target).is_some_and(|t| t.info.is_some()) {
+                    self.send(target, Msg::HitYou { by: from, amount, weapon });
+                }
+            }
             Msg::Bye => self.drop_peer(from, true),
             Msg::HostHello { .. } => self.events.push(Event::Note(format!("#{from} also claims to host this room: ignored"))),
             // host-only messages from a joiner
@@ -608,6 +637,7 @@ impl Session {
                 }
             }
             Msg::World { hour, minute, second, weather } => self.events.push(Event::World { hour, minute, second, weather }),
+            Msg::HitYou { by, amount, weapon } if by != self.me.unwrap_or(u8::MAX) => self.events.push(Event::Hurt { by, amount, weapon }),
             Msg::Peds(v) => self.events.push(Event::Peds(v)),
             Msg::Vehs(v) => self.events.push(Event::Vehs(v)),
             Msg::Bye => self.close("the host closed the world"),
@@ -725,6 +755,23 @@ mod tests {
         room.pump(t + Duration::from_secs(6));
         assert!(room.s[0].is_closed());
         assert!(matches!(room.s[0].take_events().last(), Some(Event::Closed(w)) if w.contains("no host")));
+    }
+
+    #[test]
+    fn hits_reach_the_player_hit() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
+        room.pump(t);
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+        });
+        room.s[1].report_hit(2, 40, 9); // J hits K's puppet
+        room.s[1].report_hit(0, 10, 0); // J hits the host's puppet
+        room.s[0].report_hit(1, 5, 0); // the host hits J's puppet
+        room.pump(t);
+        assert!(room.s[2].take_events().contains(&Event::Hurt { by: 1, amount: 40, weapon: 9 }));
+        assert!(room.s[0].take_events().contains(&Event::Hurt { by: 1, amount: 10, weapon: 0 }));
+        assert!(room.s[1].take_events().contains(&Event::Hurt { by: 0, amount: 5, weapon: 0 }));
     }
 
     #[test]

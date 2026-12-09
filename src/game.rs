@@ -82,6 +82,10 @@ const SHOT_EVERY: Duration = Duration::from_millis(110);
 const FIRE_POSE: Duration = Duration::from_millis(350);
 const PUPPET_SHOT_EVERY: Duration = Duration::from_millis(80);
 const MAX_SHOTS_DUE: u8 = 10;
+/// A puppet aims only while its player moves slower than this (m/s) and it is not this far (m)
+/// behind.
+const AIM_MAX_SPEED: f32 = 2.6;
+const AIM_MAX_BEHIND: f32 = 2.5;
 /// A puppet that just raised its weapon shoots this long after (the aim task has to be running).
 const AIM_SETTLE: Duration = Duration::from_millis(250);
 const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
@@ -133,6 +137,10 @@ pub struct Remote {
     pub shots_fired: u32,
     pub seen_shooting: u32,
     pub seen_bullets: u32,
+    /// The vehicle puppet's last placed spot and time, and since the last /mpdebug the worst
+    /// difference between a frame's step and the step its speed calls for (m): a lurch or a stall.
+    car_at: Option<(f64, [f32; 3])>,
+    pub car_lurch: f32,
     /// The player's look (sizes and clothes) and the one our puppet has.
     look: String,
     look_applied: String,
@@ -639,7 +647,16 @@ pub fn tick(h: &Host) {
         if let (Puppet::Live(c), true) = (r.car, driving) {
             let before = r.car_smooth.snaps;
             let sp = r.car_smooth.step(t, p, CAR_SNAP);
+            let snapped = r.car_smooth.snaps != before;
             r.walk.snaps += r.car_smooth.snaps - before;
+            if let Some((then, was)) = r.car_at.filter(|_| !snapped) {
+                let dt = (t - then) as f32;
+                let off = (0..3).map(|i| (sp.pos[i] - was[i] - p.vel[i] * dt).powi(2)).sum::<f32>().sqrt();
+                r.car_lurch = r.car_lurch.max(off);
+            }
+            r.car_at = Some((t, sp.pos));
+            // the test camera and the name tag follow the car
+            r.walk.at = sp.pos;
             h.place_entity(c, sp.pos, sp.heading, Some(sp.vel));
         }
         if let Puppet::Live(e) = r.puppet {
@@ -648,7 +665,7 @@ pub fn tick(h: &Host) {
             } else if driving {
                 // while driving the person waits out of sight under the car
                 h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
-                r.walk = Walk::default();
+                r.walk = Walk { at: r.walk.at, snaps: r.walk.snaps, ..Walk::default() };
             } else if r.last.is_some_and(|l| l.health == 0) {
                 // the player is dead in their world: our puppet lies down (the worker plays the
                 // trainer's play_dead action on it; health 0 set from here would not take)
@@ -694,7 +711,7 @@ pub fn tick(h: &Host) {
             }
         }
         // the tag over the puppet where it really is (it walks a little behind or ahead of the target)
-        let base = if r.walk.at != [0.0; 3] && r.last.is_some_and(|l| l.vehicle == 0) { r.walk.at } else { p.pos };
+        let base = if r.walk.at != [0.0; 3] { r.walk.at } else { p.pos };
         let head = crate::ws_api::v3([base[0], base[1], base[2] + 1.0]);
         let (mut x, mut y) = (0f32, 0f32);
         let ok = n(GET_SCREEN_COORD_FROM_WORLD_COORD, &[head[0], head[1], &mut x as *mut f32 as u64, &mut y as *mut f32 as u64]).is_some_and(|r| r[0] & 0xff != 0);
@@ -746,7 +763,10 @@ pub fn aim_point(cam: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
 
 /// Script thread: the puppet aims (and fires) where its player does, or stops aiming.
 fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
-    let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0).map(|l| (l.aim_at, l.aim == 2));
+    // nobody aims at a run: a puppet that has to run to keep up lowers its weapon and runs (the
+    // aiming walk is slow, and it would fall behind until it had to be put on the spot)
+    let running = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_MAX_SPEED) || r.walk.error > AIM_MAX_BEHIND;
+    let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0 && !running).map(|l| (l.aim_at, l.aim == 2));
     let again = match (want, r.aim_applied) {
         (None, None) => false,
         (None, Some(_)) | (Some(_), None) => true,
@@ -761,6 +781,10 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
         };
         r.aim_applied = want;
         r.aim_at = Some(now);
+        // the move order is given again with it, in the same batch: an aim order on its own
+        // makes the ped stand and aim, which would stop a walking puppet until its next order
+        r.walk.tasked = None;
+        r.walk.idle_heading = None;
     }
 }
 
@@ -1212,7 +1236,7 @@ impl Worker {
     /// The session ended on its own: say why in the player's terms, clean up, and for a joiner
     /// whose host dropped off the network, try to get back in.
     fn closed(&mut self, h: &Host, why: &str, role: Role, now: Instant) {
-        let lost = role == Role::Joiner && (why.contains("went quiet") || why.starts_with("the host left") || why.starts_with("could not reach") || why.starts_with("no host"));
+        let lost = role == Role::Joiner && (why.contains("went quiet") || why.starts_with("the host left") || why.starts_with("could not reach") || why.starts_with("no host") || why.contains("timed out"));
         let was_in = std::mem::take(&mut self.was_ready);
         self.end(h);
         if was_in && lost && self.joined_with.is_some() {
@@ -1356,7 +1380,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, seen_shooting: 0, seen_bullets: 0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));
@@ -1787,8 +1811,9 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} shooting {} bullets {}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.seen_shooting, r.seen_bullets));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
         }
+        s.players.values_mut().for_each(|r| r.car_lurch = 0.0);
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();
         let seated = s.mirrors.values().filter(|m| !m.vehicle && m.seated).count();

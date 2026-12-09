@@ -656,7 +656,14 @@ impl Session {
                     self.send(from, Msg::Welcome { roster });
                 }
             }
-            _ if !joined => {}
+            Msg::Bye if !joined => {}
+            _ if !joined => {
+                // it thinks it is in, but we dropped it (silent for too long): it is told, so it
+                // can join again instead of walking around unseen
+                if !p.kicked && p.misc.take(now) {
+                    self.send(from, Msg::Refused { why: "timed out (nothing heard from you for a while)".into() });
+                }
+            }
             Msg::State(s) => {
                 if p.states.take(now) {
                     p.state = Some(s);
@@ -1077,6 +1084,31 @@ mod tests {
         room.s[0].on_frame(&g, t);
         assert_eq!(room.s[0].refused, before + 1);
         assert!(!room.s[0].is_closed());
+    }
+
+    #[test]
+    fn a_player_dropped_for_silence_is_told_when_it_speaks_again() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.pump(t);
+        // the joiner's link stalls: the host hears nothing for longer than the silence limit
+        let later = t + Duration::from_secs(20);
+        room.s[0].tick(later);
+        assert!(room.s[0].take_events().iter().any(|e| matches!(e, Event::Left { slot: 1, .. })));
+        room.s[0].take_out();
+        // the joiner comes back with a state, as if nothing happened
+        room.s[1].set_state(PlayerState::default());
+        for (_, f) in room.s[1].take_out() {
+            let mut g = vec![1u8];
+            g.extend_from_slice(&f[1..]);
+            room.s[0].on_frame(&g, later);
+        }
+        for (_, f) in room.s[0].take_out() {
+            let mut g = vec![0u8];
+            g.extend_from_slice(&f[1..]);
+            room.s[1].on_frame(&g, later);
+        }
+        assert!(matches!(room.s[1].take_events().last(), Some(Event::Closed(w)) if w.contains("timed out")), "told, so it can rejoin");
     }
 
     #[test]

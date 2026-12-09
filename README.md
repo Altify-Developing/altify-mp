@@ -25,8 +25,9 @@ There's nothing to set up: no port forwarding, no VPN, no server. `/host <pass>`
 
 ## Install
 
-1. You need worldsmith-expanded with plugin API **1.8** or newer. Menu > Plugins lists the
-   plugins it loaded, with their versions. Every player needs the same plugin version.
+1. You need worldsmith-expanded with plugin API **1.9** or newer. Menu > Plugins lists the
+   plugins it loaded, with their versions. Every player needs the same plugin version: a
+   player with another one is told "version mismatch" and who has to update.
 2. Get `altify_mp.dll` from the Releases page and check its SHA-256 (see
    [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build)), or build it yourself.
 3. Put it in `mods\worldsmith\plugins\`.
@@ -42,10 +43,16 @@ To uninstall, delete the DLL. It doesn't change your game files or saves.
 3. Give the pass to your friends, in a private message. Anyone with it can join.
 4. `/players` shows who is in and how each is connected (`direct` or `relay`, and the round trip).
 5. `/leave` closes your world. When the host leaves, the party ends for everyone: they get "the
-   host closed the world" and return to their own game. There is no host migration. To carry
-   on, someone else hosts with a new pass and the others join them.
+   host closed the world" and return to their own game, with their own clock, weather, people
+   and traffic back. There is no host migration. To carry on, someone else hosts with a new
+   pass and the others join them.
 
-As host you can `/kick <name>` a player; they are told why and leave.
+As host you can `/kick <name>` a player; they are told why, their connection is closed, and
+they cannot come back on it (they can `/join` again, so change the pass if you mean it).
+
+If the host's game crashes or its connection drops, the joiners are told "lost the host" and
+try to rejoin by themselves, 4 times, 6 seconds apart. Host again with the same pass and they
+are back. `/leave` stops the tries.
 
 The first time you host, **Windows Firewall** may ask whether the game may use the network.
 Allow it on private networks at least. If you say no, players on your network can't find you,
@@ -63,6 +70,19 @@ and players on the internet only reach you through a relay, which is slower.
 
 `/host` or `/join` while you're already in a world tells you to `/leave` first.
 
+What the chat tells you on the way in:
+
+| Line | Meaning |
+|---|---|
+| `looking for the host...`, then `connecting (LAN / VPN)` or `(internet lookup)` | The host was found that way |
+| `joined <host>'s world (N players)` | You're in |
+| `could not join: no host found with that pass` | Nobody hosts with that pass right now (or it is mistyped) |
+| `could not join: the party is full (8 players)` | Someone has to leave first |
+| `could not join: version mismatch: the host runs protocol X, you run Y` | It also says who has to update |
+| `could not join: the host refused: kicked by the host` | The host removed you |
+
+Two players with the same name are told apart: the second becomes `Name (2)`.
+
 ### A private VPN instead (optional)
 
 For a strict school or office network, or a fully private setup:
@@ -79,7 +99,7 @@ For a strict school or office network, or a fully private setup:
 | `/host <pass>` | Opens your world to anyone with the pass |
 | `/join <pass> [ip[:port]]` | Joins the world with that pass |
 | `/leave` | Leaves the world (the host leaving ends it) |
-| `/players` | Who is in, the link to each (`direct` or `relay`, round trip); also on screen for 10 s |
+| `/players` | Who is in (you first), the link to each (`direct` or `relay`, round trip); also on screen for 10 s |
 | `/say <text>` | Chat. Or press **Y**, type, Enter (Esc cancels) |
 | `/name <name>` | Your name in worlds you join (saved; `/mpname` works too) |
 | `/kick <name>` | Host: removes a player |
@@ -97,8 +117,9 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 - **You:** position, heading and pace (walking, running and sprinting are animated, not sliding);
   your real model (Jason, Lucia, or whoever you play as) unless you chose a `/skin`; health; the
-  weapon you hold, and where you aim it; the car you drive; the seat you sit in (puppets walk to
-  the door and climb in and out).
+  weapon you hold, where you aim it and every shot you fire (your puppet fires the same number
+  of shots, with the flash and the sound; its bullets are harmless, see Damage); the car you
+  drive; the seat you sit in (puppets walk to the door and climb in and out).
 - **Your look:** body and face sliders and the clothes you wear, item by item, including clothes
   you take off. Your puppet gets them, and other people of that model in their world are not
   changed.
@@ -115,9 +136,6 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 - **Driving a shared car together:** the driver's own copy is the one that moves, and the
   passengers ride in their copies of it.
-- **Shooting animation:** puppets aim where their player aims, but do not fire. The game's aim
-  task takes a fire flag that does nothing on these peds, and no other task tried made them
-  shoot. The hits themselves are shared.
 - **Scenario emotes on puppets:** emotes that are scenarios do not start on puppets; `/e dance`
   plays a dance clip on them instead, and `/e wave` a gesture clip.
 - **Missions, story progress, wanted levels, money and saves:** each player's own.
@@ -163,21 +181,28 @@ skin.<world id>=...  # your skin per world (set by /skin)
 
 | Problem | What to do |
 |---|---|
-| "no host answered with that pass" | Check the pass (it is case-sensitive, spaces count). Is the host still in the world? On a strict network, try the VPN recipe |
+| "no host found with that pass" | Check the pass (it is case-sensitive, spaces count). Is the host still in the world? On a strict network, try the VPN recipe |
 | `/players` shows `relay` with a high round trip | Your routers don't allow a direct link. It still works, a little slower. The host can allow the game through the firewall, or use a VPN |
 | "the party is full (8 players)" | The world has 8 players. Someone has to leave |
 | Joined, but you can't see anyone | Stand near the host: people and traffic are streamed within 150 m. Check `/players` |
 | No name tags or chat on screen | The HUD shows only while the game window has the focus and the menu is closed |
 | Windows Firewall prompt | Allow on private networks (see [Host a world](#host-a-world)) |
 | Antivirus warning | See [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build) |
-| Menu > Plugins shows Altify MP "not loaded" | The worldsmith core is too old for this plugin (it needs plugin API 1.8) |
+| Menu > Plugins shows Altify MP "not loaded" | The worldsmith core is too old for this plugin (it needs plugin API 1.9) |
+| "version mismatch" | The host and you run different Altify MP versions. The line says who is behind: that player installs the newer DLL |
+| "lost the host: trying to rejoin" | The host's game or connection dropped. Wait: you are taken back in when the host is hosting again with the same pass. `/leave` gives up |
+| Players stutter on a bad connection | Movement adapts by itself: `/mpdebug` shows each player's `delay` (100 ms on a good link, up to 600 ms on a very bad one) |
 | A puppet's clothes look wrong | Clothes fit only the same body model: ask the player for a `/skin` of the model they play |
 
 ## Limits
 
 - 8 players per party (the host and 7 others).
 - Chat: 200 characters per line, about 1 line a second per player. Names: 24 bytes.
-- About 20 updates a second per player; puppets follow 100 ms behind, smoothed.
+- About 20 updates a second per player. Puppets follow 100 ms behind on a good link, and up to
+  600 ms behind on a bad one (the delay follows the jitter by itself). Movement travels as
+  datagrams, so a lost packet is skipped instead of holding the newer ones back. A puppet on
+  foot is put on the spot only when it is more than 4 m off, a vehicle only past 15 m; smaller
+  corrections are spread over a few frames.
 - The host streams at most 64 people and 32 cars within 150 m of any player.
 - At most 3 Jason or Lucia puppets at once (`story_puppets`); more use a neutral person.
 
@@ -232,10 +257,15 @@ Windows, Rust 1.91 or newer (`x86_64-pc-windows-msvc`). The output is
 `target\release\altify_mp.dll`, about 14 MB. All dependencies come from crates.io at pinned
 versions (NETWORKING.md lists them with their licences).
 
-The tests include a headless loopback (`tests/loopback.rs`): a host and two joiners in one process
-over 127.0.0.1. It covers chat, state and skins, checks that every path is direct, and checks
-that the wrong pass is refused. The test bot (`altify-mp-bot`) can join, swarm or host a fake world
-for load tests; see the top of `src/bin/altify-mp-bot.rs`.
+The tests include headless loopbacks (`tests/loopback.rs`): hosts and joiners in one process over
+127.0.0.1. They cover chat, state and skins, a wrong pass, a bad network (lag, jitter and loss),
+a host that drops and comes back, a kick, a flood of junk frames and a full party. Every socket
+the tests and `--local` bots open is on 127.0.0.1 only, so they never make Windows Firewall ask.
+The test bot (`altify-mp-bot`) can join, swarm or host a fake world for load tests, with a bad
+network on purpose (`--lag`, `--jitter`, `--loss`); see the top of `src/bin/altify-mp-bot.rs`.
+
+Testing settings (not for play): `sim_lag`, `sim_jitter` (ms, one way) and `sim_loss` (percent)
+in the settings file put the same bad network on the game's own link.
 
 ## Credits
 

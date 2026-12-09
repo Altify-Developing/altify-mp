@@ -55,6 +55,26 @@ DHT make up most of that size.
    game frame is sealed with the pass key: fresh nonce, room id as associated data, and a
    sender session id and counter that must rise.
 
+### Two lanes, and what a bad link does
+
+- **Reliable** (one ordered QUIC stream): joins, the roster, chat, skins, looks, emotes, hits,
+  kicks, goodbyes.
+- **Datagrams** (QUIC datagrams, unreliable): player states (20 a second) and the mirrored world
+  (10 a second, in frames of at most 24 people or 20 cars so each fits one datagram). A lost one
+  is replaced by the next; nothing waits for a retransmit. If the path carries no datagrams, or
+  a frame is too big for one, it goes down the stream instead.
+- The two lanes count apart (protocol 3): a frame's counter must rise within its own lane, so a
+  late datagram is dropped and never blocks a chat line, and the other way round.
+- Every state carries the sender's own clock. Receivers play states back spaced as they were
+  read, a little behind (two sample intervals plus the jitter seen on the link, 100 to 600 ms),
+  so jitter, the host's batching and lost datagrams do not shake the puppets.
+- Limits: a joiner that stops reading its reliable lane (1,024 frames waiting) is dropped; frames
+  from one joiner beyond 300 a second are discarded before they reach the session; at most 32
+  connections may be waiting to say hello.
+- **Versions:** the protocol version is in every sealed frame. A frame of another version is
+  never parsed; the joiner is told "version mismatch" with both numbers and who must update, and
+  the host is told once that someone with another version tried to join.
+
 ### The relays
 
 With `relay=default`, iroh uses n0's public relays. They are free, best effort and rate limited,
@@ -163,5 +183,5 @@ pass key. The joiner then dials the host's iroh port at the answer's source IP. 
    world and streams it like any vehicle.
 5. Damage: hit events from joiners to the host, and health from the host.
 
-Other later items: vehicle drivers and colours in the stream (the fields exist, filled with "none"
-for now), outfits and body sliders, and QUIC datagrams for state instead of the reliable stream.
+Done since: vehicle drivers and colours in the stream, outfits and body sliders, QUIC datagrams
+for movement (protocol 3), shots.

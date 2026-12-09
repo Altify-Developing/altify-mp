@@ -25,6 +25,7 @@ const GET_ENTITY_VELOCITY: u64 = 0x2730_6B56_B7FA_2D4E;
 const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
 const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
 const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
+const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
 const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
 const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
@@ -64,6 +65,9 @@ pub struct Remote {
     anim: String,
     anim_applied: String,
     pub screen: Option<(f32, f32)>,
+    /// The vehicle puppet while this player drives, and its model.
+    car: Puppet,
+    car_model: u64,
 }
 
 struct Mirror {
@@ -85,6 +89,8 @@ pub struct Shared {
     /// The model key we started with (the default character), for "jason".
     pub own_model_key: u64,
     pub in_vehicle: bool,
+    /// The vehicle we are using (handle), so the host does not stream it twice.
+    pub own_vehicle: [u64; 2],
     pub players: BTreeMap<u8, Remote>,
     mirrors: HashMap<(bool, u16), Mirror>,
     /// Host: the latest mirrored world, built by the tick.
@@ -164,9 +170,14 @@ pub fn net_config(h: &Host) -> NetConfig {
     c
 }
 
-/// The model key "jason" means: the `jason_key` setting, else the model we started with.
-fn jason_key(h: &Host, own: u64) -> u64 {
-    h.setting("jason_key").and_then(|k| u64::from_str_radix(k.trim(), 16).ok()).filter(|&k| k != 0).unwrap_or(own)
+/// A neutral person every build has (the trainer's default spawn): what "jason" becomes until
+/// `jason_key` is set. Not our own model: the trainer's per-model body sliders and the partner
+/// swap apply to every copy of it (the first live round's puppets came out as giant partners).
+const NEUTRAL_KEY: u64 = 0x3fdc_a8bf_d9f8_00ae;
+
+/// The model key "jason" means: the `jason_key` setting, else a neutral person.
+fn jason_key(h: &Host, _own: u64) -> u64 {
+    h.setting("jason_key").and_then(|k| u64::from_str_radix(k.trim(), 16).ok()).filter(|&k| k != 0).unwrap_or(NEUTRAL_KEY)
 }
 
 fn lan_port(h: &Host) -> u16 {
@@ -195,6 +206,17 @@ pub fn tick(h: &Host) {
     let health = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32).min(u32::from(u16::MAX)) as u16;
     let weapon = n(GET_SELECTED_PED_WEAPON, &me).map_or(0, |r| r[0] as u32);
     let model = n(GET_ENTITY_MODEL, &me).map_or(0, |r| r[0]);
+    // in a vehicle: its place and speed, and its model for the others' vehicle puppet
+    let veh = n(GET_VEHICLE_PED_IS_USING, &[me[0], me[1], 0]).map(|r| [r[0], r[1]]).filter(|v| v[0] != 0);
+    let (pos, heading, vel, veh_model) = match veh {
+        Some(v) => (
+            n(GET_ENTITY_COORDS, &[v[0], v[1], 0]).map(|r| to_v3(&r)).or(pos),
+            n(GET_ENTITY_HEADING, &v).map_or(heading, |r| f32::from_bits(r[0] as u32)),
+            n(GET_ENTITY_VELOCITY, &[v[0], v[1], 0]).map_or(vel, |r| to_v3(&r)),
+            n(GET_ENTITY_MODEL, &v).map_or(0, |r| r[0]),
+        ),
+        None => (pos, heading, vel, 0),
+    };
 
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     let s = g.get_or_insert_with(Shared::default);
@@ -202,11 +224,14 @@ pub fn tick(h: &Host) {
         s.own_model_key = model;
     }
     s.own_ped = me;
+    s.own_vehicle = veh.unwrap_or_default();
+    s.in_vehicle = veh.is_some();
     if let Some(pos) = pos.filter(|p| p.iter().all(|c| c.is_finite())) {
         let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
         let mv = if s.in_vehicle { Move::InVehicle } else { Move::from_speed(speed) };
         let anim = s.own.map_or(0, |o| o.anim);
-        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: 0 });
+        let vel = if vel.iter().all(|c| c.is_finite() && c.abs() < 400.0) { vel } else { [0.0; 3] };
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model });
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -218,8 +243,14 @@ pub fn tick(h: &Host) {
     // puppets of remote players, and their name tags
     for r in s.players.values_mut() {
         let Some(p) = r.track.at(t) else { continue };
+        let driving = r.last.is_some_and(|l| l.vehicle != 0);
+        if let (Puppet::Live(c), true) = (r.car, driving) {
+            h.place_entity(c, p.pos, p.heading, Some(p.vel));
+        }
         if let Puppet::Live(e) = r.puppet {
-            match h.place_entity(e, p.pos, p.heading, Some(p.vel)) {
+            // while driving the person waits out of sight under the car
+            let at = if driving { [p.pos[0], p.pos[1], p.pos[2] - 40.0] } else { p.pos };
+            match h.place_entity(e, at, p.heading, Some(if driving { [0.0; 3] } else { p.vel })) {
                 OK => s.placed.0 += 1,
                 err => s.placed.1 = err,
             }
@@ -279,7 +310,9 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
         s.snapshot = None; // nobody else to stream to
         return;
     }
-    let ours: Vec<[u64; 2]> = s.players.values().filter_map(|r| if let Puppet::Live(e) = r.puppet { Some(e) } else { None }).collect();
+    // never stream our own puppets, or our own car (the joiners see it as our player vehicle)
+    let mut ours: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
+    ours.push(s.own_vehicle);
     let scan = |kind: u32, max: usize| -> Vec<Nearby> {
         let mut all: Vec<Nearby> = Vec::new();
         for p in &players {
@@ -490,7 +523,7 @@ impl Worker {
             s.role = None;
             s.me = None;
             s.status.clear();
-            let gone: Vec<[u64; 2]> = s.players.values().map(|r| r.puppet).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
+            let gone: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
             s.to_delete.extend(gone);
             s.players.clear();
             s.mirrors.clear();
@@ -524,14 +557,16 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0 });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
-                if let Some(r) = s.players.remove(&slot)
-                    && let Puppet::Live(e) = r.puppet
-                {
-                    s.to_delete.push(e);
+                if let Some(r) = s.players.remove(&slot) {
+                    for p in [r.puppet, r.car] {
+                        if let Puppet::Live(e) = p {
+                            s.to_delete.push(e);
+                        }
+                    }
                 }
             }
             Event::Chat { name, text, .. } => {
@@ -592,9 +627,16 @@ impl Worker {
         });
         if let Some((slot, model, p, fallback, old)) = want {
             if let Puppet::Live(e) = old {
+                // not placed any more before it goes
+                with(|s| {
+                    if let Some(r) = s.players.get_mut(&slot) {
+                        r.puppet = Puppet::None;
+                    }
+                });
                 h.delete_entity(e);
             }
-            let mut got = h.spawn_ped(&model, p.pos, p.heading);
+            // "jason" is a name only the settings can resolve: straight to its key
+            let mut got = if model == crate::DEFAULT_MODEL { Err(0) } else { h.spawn_ped(&model, p.pos, p.heading) };
             if got.is_err() && fallback != 0 {
                 got = h.spawn_ped(&format!("{fallback:016x}"), p.pos, p.heading);
             }
@@ -609,6 +651,38 @@ impl Worker {
             });
             if let Some(e) = spare {
                 h.delete_entity(e);
+            }
+        }
+        // player vehicles: a vehicle puppet while the player drives, gone when they get out
+        let car = with(|s| {
+            s.players.iter_mut().find_map(|(slot, r)| {
+                let want = r.last.map_or(0, |l| l.vehicle);
+                if want == r.car_model {
+                    return None;
+                }
+                let old = std::mem::replace(&mut r.car, Puppet::None);
+                r.car_model = want;
+                Some((*slot, want, r.track.newest().map(|t| t.1), old))
+            })
+        });
+        if let Some((slot, model, pose, old)) = car {
+            if let Puppet::Live(e) = old {
+                h.delete_entity(e);
+            }
+            if model != 0
+                && let Some(p) = pose
+            {
+                let got = h.spawn_vehicle(model, p.pos, p.heading);
+                let spare = with(|s| match s.players.get_mut(&slot) {
+                    Some(r) if r.car_model == model => {
+                        r.car = got.map_or(Puppet::Failed(now), Puppet::Live);
+                        None
+                    }
+                    _ => got.ok(),
+                });
+                if let Some(e) = spare {
+                    h.delete_entity(e);
+                }
             }
         }
         // actions on player puppets
@@ -717,11 +791,9 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} key {:016x} placed ok {} last err {}", s.own.map(|o| o.pos), s.own_model_key, s.placed.0, s.placed.1);
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("
-  #{slot} {} model {} puppet {:?} last {:?} screen {:?}", r.name, r.model, r.puppet, r.last.map(|l| l.pos), r.screen));
+            out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen));
         }
-        out.push_str(&format!("
-  mirrors {}", s.mirrors.len()));
+        out.push_str(&format!("\n  mirrors {}", s.mirrors.len()));
         out
     })
 }
@@ -746,7 +818,7 @@ pub fn players_text() -> String {
 pub fn unloading(h: &Host) {
     STOP.store(true, Ordering::SeqCst);
     let all: Vec<[u64; 2]> = with(|s| {
-        let mut v: Vec<[u64; 2]> = s.players.values().map(|r| r.puppet).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
+        let mut v: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
         v.extend(std::mem::take(&mut s.to_delete));
         if let Some((e, _, _)) = s.model_probe.take() {
             v.push(e);

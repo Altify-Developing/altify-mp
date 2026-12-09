@@ -42,3 +42,21 @@ settings LAN only (relay, dns, dht and mdns off), the game muted, below normal p
   gets "the party is full (8 players)". The real host enforces the cap of 8.
 - `mpdebug`: 7 live puppets, all placed every frame. A 20 minute soak is running
   (F:\gta6-work\round2-soak.log).
+- About 6 minutes into the soak, with the host and 7 bots: no crash, all 7 puppets live and
+  placed every frame. When the bots switched skin to the soldier key, the game respawned their
+  puppets (new handles). The odd `place_entity` -2 was the old handle placed once after it was
+  deleted on a respawn; fixed by clearing the puppet first.
+- **Problem:** the puppets came out as the partner model and oversized. The trainer's per-model
+  body sliders and the partner swap apply to every copy of the player's own model key. "jason"
+  now becomes a neutral person (the trainer's soldier key) unless `jason_key` is set.
+- The round was interrupted at 20:15: the coordinator closed the game for the user's CS2
+  session and restored settings.ini and options.ini. The bots and watchers are stopped. The
+  latest plugin build is installed for the next round.
+
+### Not yet tested live
+
+- The game as a joiner of the bot host: density at 0, clock and weather from the host,
+  mirrored peds and vehicles.
+- Player vehicles (phase 4, now in code): a vehicle puppet while a player drives, with the
+  person hidden under it.
+- The 20 minute load test (it got to about 6 minutes).

@@ -151,7 +151,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 Event::Joined(r) => log(&o.name, t0, &format!("{} joined ({})", r.name, r.model)),
                 Event::Left { name, .. } => log(&o.name, t0, &format!("{name} left")),
                 Event::World { hour, minute, weather, .. } => {
-                    if stats.1 % 30 == 0 {
+                    if stats.1.is_multiple_of(30) {
                         log(&o.name, t0, &format!("world {hour:02}:{minute:02} weather {weather:08x}"));
                     }
                     stats.1 += 1;
@@ -307,7 +307,7 @@ fn host(o: Opts, t0: Instant) {
                 } else {
                     (0..2u16)
                         .map(|i| {
-                            let a = t * 0.15 + f32::from(i) * 3.14;
+                            let a = t * 0.15 + f32::from(i) * std::f32::consts::PI;
                             let vel = [-25.0 * 0.15 * a.sin(), 25.0 * 0.15 * a.cos(), 0.0];
                             EntVeh { id: i, model: veh_model, pos: [org[0] + 25.0 * a.cos(), org[1] + 25.0 * a.sin(), org[2]], heading: heading_of(vel), vel, driver: NO_DRIVER, colour: [0, 0] }
                         })

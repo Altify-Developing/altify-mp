@@ -82,7 +82,9 @@ const SHOT_EVERY: Duration = Duration::from_millis(110);
 const FIRE_POSE: Duration = Duration::from_millis(350);
 const PUPPET_SHOT_EVERY: Duration = Duration::from_millis(80);
 const MAX_SHOTS_DUE: u8 = 10;
-const SHOOT_SINGLE_BULLET_BETWEEN_COORDS: u64 = 0x389F_90D3_7989_AB34;
+/// A puppet that just raised its weapon shoots this long after (the aim task has to be running).
+const AIM_SETTLE: Duration = Duration::from_millis(250);
+const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
 /// How long a puppet is left to get out of a car before it is steered again.
 const LEAVE_FOR: Duration = Duration::from_millis(2500);
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
@@ -126,8 +128,11 @@ pub struct Remote {
     shots_seen: Option<u8>,
     shots_due: u8,
     shot_last: Option<Instant>,
-    /// Shots our puppet fired (for /mpdebug).
+    /// Shots our puppet fired (for /mpdebug); ticks the game said the puppet itself was shooting,
+    /// and ticks a bullet was in the air near it (testing, counted while it aims).
     pub shots_fired: u32,
+    pub seen_shooting: u32,
+    pub seen_bullets: u32,
     /// The player's look (sizes and clothes) and the one our puppet has.
     look: String,
     look_applied: String,
@@ -138,6 +143,8 @@ pub struct Remote {
     /// stands aiming); and when it was told to get out of a car (no steering while it does).
     aim_applied: Option<([f32; 3], bool)>,
     aim_at: Option<Instant>,
+    /// Since when the puppet has been aiming without a break.
+    aim_since: Option<Instant>,
     leaving: Option<Instant>,
 }
 
@@ -659,6 +666,11 @@ pub fn tick(h: &Host) {
                 r.leaving = None;
                 aim_puppet(h, e, r, now);
                 shoot_puppet(h, e, r, now);
+                if r.aim_applied.is_some() {
+                    r.seen_shooting += u32::from(n(IS_PED_SHOOTING, &e).is_some_and(|x| x[0] & 0xff != 0));
+                    let at = crate::ws_api::v3(r.walk.at);
+                    r.seen_bullets += u32::from(n(IS_BULLET_IN_AREA, &[at[0], at[1], f(12.0), 0]).is_some_and(|x| x[0] & 0xff != 0));
+                }
                 let first = !r.walk.settled;
                 match steer(h, e, &r.track, t, &mut r.walk, now) {
                     OK => s.placed.0 += 1,
@@ -742,16 +754,20 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     };
     if again {
         h.ped_aim(e, want.map(|w| w.0), want.is_some_and(|w| w.1));
+        r.aim_since = match (want, r.aim_applied) {
+            (Some(_), Some(_)) => r.aim_since,
+            (Some(_), None) => Some(now),
+            (None, _) => None,
+        };
         r.aim_applied = want;
         r.aim_at = Some(now);
     }
 }
 
-/// Script thread: the puppet fires the shots its player fired since the last state. There is no
-/// task in this game that makes a ped pull the trigger at a point (five were tried, TESTLOG round
-/// 12), so the shot itself is made: a bullet of the player's weapon from the puppet's chest along
-/// its aim, with the sound, the tracer and the impact, owned by the puppet. It does no damage:
-/// hits are decided in the shooter's own world and travel as hit messages.
+/// Script thread: the puppet fires the shots its player fired since the last state: the game's
+/// own shot from the puppet's weapon (host API 1.9), one per shot counted, a little apart. The
+/// bullets are harmless: hits are decided in the shooter's own world and travel as hit messages.
+/// A puppet shoots only while it aims, so a shot waits until the aim was given a moment ago.
 fn shoot_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     let Some(l) = r.last else { return };
     match r.shots_seen {
@@ -769,37 +785,19 @@ fn shoot_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     if r.shots_due == 0 || r.shot_last.is_some_and(|at| now.duration_since(at) < PUPPET_SHOT_EVERY) {
         return;
     }
-    r.shots_due -= 1;
-    r.shot_last = Some(now);
-    if l.weapon == 0 || r.walk.at == [0.0; 3] {
+    // not armed or not aiming any more: the shots are forgotten, not saved up
+    let Some((aim, _)) = r.aim_applied.filter(|_| l.weapon != 0) else {
+        r.shots_due = 0;
+        return;
+    };
+    if r.aim_since.is_none_or(|at| now.duration_since(at) < AIM_SETTLE) {
         return;
     }
-    let (from, to) = shot_line(r.walk.at, l.heading, (l.aim != 0).then_some(l.aim_at));
-    let (a, b) = (crate::ws_api::v3(from), crate::ws_api::v3(to));
-    // from, to, damage, accuracy, weapon, owner ped, audible, invisible, speed (12 cells)
-    if h.native(SHOOT_SINGLE_BULLET_BETWEEN_COORDS, &[a[0], a[1], b[0], b[1], 0, 1, u64::from(l.weapon), e[0], e[1], 1, 0, f(-1.0)]).is_ok() {
+    r.shots_due -= 1;
+    r.shot_last = Some(now);
+    if h.ped_shoot(e, aim) {
         r.shots_fired += 1;
     }
-}
-
-/// The line of a puppet's shot: from chest height a little ahead of it (clear of its own body),
-/// 150 m on through the aim point, or straight ahead when its player shot without aiming.
-pub fn shot_line(at: [f32; 3], heading: f32, aim: Option<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
-    let chest = [at[0], at[1], at[2] + 0.45];
-    let ahead = {
-        let d = heading.to_radians();
-        [-d.sin(), d.cos(), 0.0]
-    };
-    let dir = match aim {
-        Some(p) => {
-            let v = [p[0] - chest[0], p[1] - chest[1], p[2] - chest[2]];
-            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            if l > 1.0 { [v[0] / l, v[1] / l, v[2] / l] } else { ahead }
-        }
-        None => ahead,
-    };
-    let from = [chest[0] + dir[0] * 0.9, chest[1] + dir[1] * 0.9, chest[2] + dir[2] * 0.9];
-    (from, [from[0] + dir[0] * 150.0, from[1] + dir[1] * 150.0, from[2] + dir[2] * 150.0])
 }
 
 /// Behind by more than this (m): snap to the spot instead of walking there. Below it the pace
@@ -993,6 +991,8 @@ pub struct Worker {
 
 fn say(h: &Host, text: &str) {
     h.say(&format!("[MP] {text}"));
+    // and in the trainer's log, for support (what the player was told, and when)
+    h.log(&format!("chat: {text}"));
 }
 
 impl Default for Worker {
@@ -1356,7 +1356,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, seen_shooting: 0, seen_bullets: 0 });
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));
@@ -1492,6 +1492,7 @@ impl Worker {
                     r.look_applied.clear();
                     r.weapon_applied = None;
                     r.aim_applied = None;
+                    r.aim_since = None;
                     r.seated_in = None;
                     r.leaving = None;
                     r.health_base = None;
@@ -1786,7 +1787,7 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} shooting {} bullets {}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.seen_shooting, r.seen_bullets));
         }
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();
@@ -1803,7 +1804,8 @@ pub fn players_text() -> String {
     with(|s| {
         s.list_until = Some(Instant::now() + LIST_FOR);
         let Some(role) = s.role else { return "not in a world (/host <pass> or /join <pass>)".into() };
-        let mut out = format!("{} ({}), {} players", s.status, if role == Role::Host { "host" } else { s.found_by }, s.players.len() + 1);
+        let n = s.players.len() + 1;
+        let mut out = format!("{} ({}), {n} player{}", s.status, if role == Role::Host { "host" } else { s.found_by }, if n == 1 { "" } else { "s" });
         out.push_str(&format!("\n  {} (you)", s.my_name));
         for (slot, r) in &s.players {
             // a joiner's only connection is to the host: the others come through the host
@@ -1852,20 +1854,6 @@ pub fn unloading(h: &Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_puppets_shot_goes_through_its_aim_point() {
-        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
-        // aiming east at chest height: the shot starts 0.9 m east of the chest and runs 150 m on
-        let (from, to) = shot_line([10.0, 20.0, 5.0], 0.0, Some([50.0, 20.0, 5.45]));
-        assert!(near(from, [10.9, 20.0, 5.45]), "{from:?}");
-        assert!(near(to, [160.9, 20.0, 5.45]), "{to:?}");
-        // not aiming (a shot from the hip): straight ahead, heading 0 is north (+y)
-        let (from, to) = shot_line([0.0, 0.0, 0.0], 0.0, None);
-        assert!(near(from, [0.0, 0.9, 0.45]) && near(to, [0.0, 150.9, 0.45]));
-        // an aim point on top of the puppet says nothing about a direction: ahead
-        assert!(near(shot_line([0.0, 0.0, 0.0], 90.0, Some([0.0, 0.0, 0.5])).0, [-0.9, 0.0, 0.45]));
-    }
 
     #[test]
     fn aim_point_follows_the_camera() {

@@ -43,8 +43,9 @@ pub struct Responder {
 }
 
 impl Responder {
-    pub fn start(keys: Keys, port: u16, iroh_port: u16) -> std::io::Result<Responder> {
-        let sock = UdpSocket::bind(("0.0.0.0", port))?;
+    /// `loopback`: listen on 127.0.0.1 only (tests and bots on one PC).
+    pub fn start(keys: Keys, port: u16, iroh_port: u16, loopback: bool) -> std::io::Result<Responder> {
+        let sock = UdpSocket::bind((if loopback { "127.0.0.1" } else { "0.0.0.0" }, port))?;
         let port = sock.local_addr()?.port();
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -102,15 +103,18 @@ pub fn read_answer(keys: &Keys, nonce: &[u8; 16], a: &[u8]) -> Option<u16> {
     (plain.len() == 18 && plain[..16] == nonce[..]).then(|| u16::from_le_bytes([plain[16], plain[17]]))
 }
 
-/// Joiner: probes for `wait`; the first host found (its IP, its iroh port).
-pub fn find(keys: &Keys, port: u16, extra: &[Ipv4Addr], wait: Duration) -> Option<SocketAddrV4> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.set_broadcast(true).ok()?;
+/// Joiner: probes for `wait`; the first host found (its IP, its iroh port). `loopback`: this PC
+/// only, from a socket on 127.0.0.1 (nothing is sent to or heard from the network).
+pub fn find(keys: &Keys, port: u16, extra: &[Ipv4Addr], wait: Duration, loopback: bool) -> Option<SocketAddrV4> {
+    let sock = UdpSocket::bind(if loopback { "127.0.0.1:0" } else { "0.0.0.0:0" }).ok()?;
+    if !loopback {
+        sock.set_broadcast(true).ok()?;
+    }
     sock.set_read_timeout(Some(Duration::from_millis(100))).ok()?;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).ok()?;
     let p = probe(keys, &nonce);
-    let mut targets = broadcast_targets();
+    let mut targets = if loopback { Vec::new() } else { broadcast_targets() };
     targets.extend_from_slice(extra);
     let end = Instant::now() + wait;
     let mut sent = None::<Instant>;
@@ -150,11 +154,11 @@ mod tests {
     #[test]
     fn loopback_discovery() {
         let k = Keys::derive("lan pass 123").unwrap();
-        let r = Responder::start(k.clone(), 0, 4242).unwrap();
-        let found = find(&k, r.port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2)).expect("found");
+        let r = Responder::start(k.clone(), 0, 4242, true).unwrap();
+        let found = find(&k, r.port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2), true).expect("found");
         assert_eq!(found.port(), 4242);
         let w = Keys::derive("not the pass").unwrap();
-        assert_eq!(find(&w, r.port, &[Ipv4Addr::LOCALHOST], Duration::from_millis(600)), None, "wrong pass ignored");
+        assert_eq!(find(&w, r.port, &[Ipv4Addr::LOCALHOST], Duration::from_millis(600), true), None, "wrong pass ignored");
         assert!(!broadcast_targets().is_empty());
     }
 }

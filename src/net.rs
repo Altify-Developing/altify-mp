@@ -159,18 +159,21 @@ pub struct NetConfig {
     pub dial_timeout: Duration,
     /// A simulated bad network on this link (tests; off by default).
     pub sim: Sim,
+    /// Sockets on 127.0.0.1 only (tests and bots on one PC): nothing listens on the network, so
+    /// Windows Firewall has nothing to ask about.
+    pub loopback: bool,
 }
 
 impl Default for NetConfig {
     fn default() -> Self {
-        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default() }
+        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default(), loopback: false }
     }
 }
 
 impl NetConfig {
-    /// Loopback only: no relay, no lookups (tests, and a LAN/VPN-only setup).
+    /// This PC only: no relay, no lookups, every socket on 127.0.0.1 (tests and bots).
     pub fn local_only() -> Self {
-        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default() }
+        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default(), loopback: true }
     }
 
     /// No way to reach anyone off this network.
@@ -255,11 +258,16 @@ async fn bind(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<Endpoi
         // binding an address would add the IP transport back
         return b.bind().await.map_err(|e| e.to_string());
     }
-    let first = b.bind_addr(SocketAddr::from(([0, 0, 0, 0], port))).map_err(|e| e.to_string())?.bind().await;
+    // loopback: the default sockets (every interface, IPv4 and IPv6) are dropped first
+    let on = |b: iroh::endpoint::Builder, port: u16| {
+        let (b, ip) = if cfg.loopback { (b.clear_ip_transports(), [127, 0, 0, 1]) } else { (b, [0, 0, 0, 0]) };
+        b.bind_addr(SocketAddr::from((ip, port))).map_err(|e| e.to_string())
+    };
+    let first = on(b, port)?.bind().await;
     match first {
         Ok(e) => Ok(e),
         // the fixed port is taken (a second copy, another app): any port, LAN probe still works
-        Err(_) if port != 0 => builder(cfg, secret, accept)?.bind_addr(SocketAddr::from(([0, 0, 0, 0], 0))).map_err(|e| e.to_string())?.bind().await.map_err(|e| e.to_string()),
+        Err(_) if port != 0 => on(builder(cfg, secret, accept)?, 0)?.bind().await.map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -706,6 +714,7 @@ mod tests {
         c.relays = vec!["not a url".into()];
         assert!(relay_mode(&c).is_err());
         assert!(NetConfig::local_only().lan_only());
+        assert!(NetConfig::local_only().loopback && !NetConfig::default().loopback, "tests and bots never listen on the network");
     }
 
     fn sim(cfg: Sim) -> SimState {

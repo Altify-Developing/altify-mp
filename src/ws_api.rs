@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 8;
+    pub const ABI_MINOR: u32 = 9;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -236,6 +236,13 @@ pub mod abi {
         /// Any thread: a ped this plugin spawned gets out of its vehicle (the game's leave task,
         /// door and all). `ped_seat` walks a ped that is near the car in through the door too.
         pub ped_leave: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64) -> i32,
+
+        // ---- 1.9 ----
+        /// Any thread: a ped this plugin spawned that is aiming (`ped_aim`) fires one shot at `at`
+        /// (x, y, z): the game's own shot, with the animation, the flash and the sound. Its
+        /// bullets do no damage (the plugin decides who was hit). Queued to the ped's own thread;
+        /// a few shots may wait per ped, more are dropped.
+        pub ped_shoot: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, at: *const f32) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -496,6 +503,10 @@ impl Host {
     /// 1.8, any thread: a plugin ped gets out of its vehicle.
     pub fn ped_leave(&self, e: [u64; 2]) -> bool {
         unsafe { (self.a().ped_leave)(self.h(), e[0], e[1]) == OK }
+    }
+    /// 1.9, any thread: an aiming plugin ped fires one shot at `at` (harmless bullets).
+    pub fn ped_shoot(&self, e: [u64; 2], at: [f32; 3]) -> bool {
+        unsafe { (self.a().ped_shoot)(self.h(), e[0], e[1], at.as_ptr()) == OK }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

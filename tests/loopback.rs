@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const PASS: &str = "loopback pass 42";
 
+/// Every socket in these tests is on 127.0.0.1 (`NetConfig::local_only`): nothing listens on the
+/// network, so running them never makes Windows Firewall ask.
 fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }

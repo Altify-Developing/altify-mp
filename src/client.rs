@@ -33,7 +33,7 @@ impl Client {
     pub fn host(pass: &str, name: &str, model: &str, cfg: &NetConfig, lan_port: u16) -> Result<Client, String> {
         let keys = Keys::derive(pass)?;
         let link = Link::host(&keys, cfg)?;
-        let lan = lan::Responder::start(keys.clone(), lan_port, link.local_port).ok();
+        let lan = lan::Responder::start(keys.clone(), lan_port, link.local_port, cfg.loopback).ok();
         let sess = Session::new(keys, Role::Host, name, model, Instant::now());
         Ok(Client { sess, link: Some(link), _lan: lan, found_by: "host" })
     }
@@ -44,7 +44,7 @@ impl Client {
         let found_by = if let Some(a) = manual {
             cfg.direct.insert(0, a);
             "typed address"
-        } else if let Some(a) = cfg.lan.then(|| lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2))).flatten() {
+        } else if let Some(a) = cfg.lan.then(|| lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2), cfg.loopback)).flatten() {
             cfg.direct.insert(0, SocketAddr::V4(a));
             "LAN / VPN"
         } else if cfg.lan_only() && cfg.direct.is_empty() {

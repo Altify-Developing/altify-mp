@@ -318,3 +318,16 @@ Host API 1.7 (worldsmith `df03218`): `ped_weapon`, and `ped_action` also takes d
   left". No host migration; documented in the README.
 - The README is now a full player guide (install, host, join, commands, what is and is not
   shared, troubleshooting, security, verifying the build).
+
+### Soak 4 (02:06 to 02:29)
+
+- **Load:** host plus 7 person bots that walk, hold weapon `a856495a`, play `twerk:2` at stops,
+  send a size look, die for 5 s of every 30 and hit the host lightly.
+- **Result** (1,302 s): no crash, all 7 puppets present in every sample (63 of 63). The only
+  closes were 2 "party full" refusals at the start, while two killed bots still held their slots
+  (expected).
+- **perf:** the script-thread frame cost 185 ms/s (156 us average, 1,184 calls/s), with 7 walking
+  puppets as in soak 2; the worker tick 195 ms/s.
+- **Round end** (02:30): game closed unsaved, settings restored, bots and guards stopped.
+  Installed: core = worldsmith main `df03218` (API 1.7); plugin built from altify-mp `1fed1ce`
+  (later commits change only the bot, the README and the log).

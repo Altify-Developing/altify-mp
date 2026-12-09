@@ -29,17 +29,25 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
     game::with(|s| {
         let mut out = Vec::new();
         let Some(_) = s.role else { return out };
+        // the player list's box (top right), while it shows: no name tag is drawn over it
+        let list = s.list_until.is_some_and(|t| std::time::Instant::now() < t);
+        let (px, py0) = (w - 300, h / 6);
+        let list_box = (px - 40, py0 - line, w, py0 + line * (s.players.len() as i32 + 2));
         for r in s.players.values() {
             if let Some((x, y)) = r.screen
                 && (0.0..=1.0).contains(&x)
                 && (0.0..=1.0).contains(&y)
             {
-                out.push(Text { s: r.name.clone(), x: (x * w as f32) as i32, y: (y * h as f32) as i32 - line, colour: 0xffffff, centre: true });
+                let (tx, ty) = ((x * w as f32) as i32, (y * h as f32) as i32 - line);
+                if list && tx >= list_box.0 && tx <= list_box.2 && ty >= list_box.1 && ty <= list_box.3 {
+                    continue;
+                }
+                out.push(Text { s: r.name.clone(), x: tx, y: ty, colour: 0xffffff, centre: true });
             }
         }
         // the player list, on demand (top right)
-        if s.list_until.is_some_and(|t| std::time::Instant::now() < t) {
-            let (px, mut py) = (w - 300, h / 6);
+        if list {
+            let mut py = py0;
             out.push(Text { s: format!("Altify MP: {} ({} players)", s.status, s.players.len() + 1), x: px, y: py, colour: 0x7fd4ff, centre: false });
             for (slot, r) in &s.players {
                 py += line;

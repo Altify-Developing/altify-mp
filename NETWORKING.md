@@ -149,16 +149,18 @@ pass key. The joiner then dials the host's iroh port at the answer's source IP. 
   already does this through `iroh-mainline-address-lookup` (pkarr records on the DHT). There is
   no relay when punching fails, which is why iroh's relay stays the fallback.
 
-## Phase plan (design)
+## Phase plan
 
-1. Players, chat, skins (done in phase 1).
-2. Time and weather from the host (implemented: the clock each second, the weather when it
-   changes; joiners freeze the weather).
-3. Mirrored ambient peds and vehicles: the host streams up to 64 peds and 32 vehicles within
-   150 m of any player, nearest first, with stable ids. Joiners set their own people and traffic
-   density to 0 and show puppets (implemented; needs in-game tuning).
-4. Player vehicles: a joiner's spawned car becomes a host request (`Request::SpawnCar` is in the
-   protocol), and the host makes it in its world and streams it like any vehicle.
+1. Players, chat, skins: done, tested live (the game hosting up to 7 bots).
+2. Time and weather from the host: done, tested live (the game joining a bot host; the clock
+   each second, the weather when it changes, frozen while joined and unfrozen after).
+3. Mirrored ambient peds and vehicles: done, tested live. The host streams up to 64 peds and 32
+   vehicles within 150 m of any player, nearest first, with stable ids (the game streams the full
+   budget). Joiners set their own people and traffic density to 0 and show interpolated puppets.
+4. Player vehicles: done, tested live with a bot. A driving player shows as a vehicle puppet of
+   the model they drive; their person puppet waits hidden under it. Next: a joiner's spawned car
+   becomes a host request (`Request::SpawnCar` is in the protocol), so the host makes it in its
+   world and streams it like any vehicle.
 5. Damage: hit events from joiners to the host, and health from the host.
 
 Other later items: vehicle drivers and colours in the stream (the fields exist, filled with "none"

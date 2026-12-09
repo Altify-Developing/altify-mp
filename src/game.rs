@@ -37,6 +37,10 @@ const PED_DENSITY: [u64; 3] = [0x20E1_0293_D13A_DD21, 0x1DF5_91DA_54F2_AAC0, 0x5
 const TRAFFIC_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB, 0x48E2_4B32_73B0_167D];
 
 const STATE_EVERY: Duration = Duration::from_millis(50);
+/// The script-thread tick runs at most this often.
+const TICK_EVERY: Duration = Duration::from_millis(9);
+/// Players nearer than this (m) to an earlier one add no scan of their own; the radius grows by it.
+const MERGE_SCAN: f32 = 60.0;
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
 const WORLD_EVERY: Duration = Duration::from_secs(1);
 const MIRROR_GONE: Duration = Duration::from_millis(1500);
@@ -208,6 +212,16 @@ fn skin_key(room: &str) -> String {
 /// Per frame on the script thread.
 pub fn tick(h: &Host) {
     let now = Instant::now();
+    // the host calls ticks once per frame of every script thread (well over the frame rate):
+    // about 100 a second is plenty for smooth puppets
+    {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut l = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if l.is_some_and(|t| now.duration_since(t) < TICK_EVERY) {
+            return;
+        }
+        *l = Some(now);
+    }
     let n = |id: u64, a: &[u64]| h.native(id, a).ok();
     let Some(me) = n(PLAYER_PED_ID, &[]).map(|r| [r[0], r[1]]).filter(|m| m[0] != 0) else { return };
     let pos = n(GET_ENTITY_COORDS, &[me[0], me[1], 0]).map(|r| to_v3(&r));
@@ -330,10 +344,17 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
     // never stream our own puppets, or our own car (the joiners see it as our player vehicle)
     let mut ours: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
     ours.push(s.own_vehicle);
+    // players close together share one scan (the pool walk is the cost)
+    let mut centres: Vec<[f32; 3]> = Vec::new();
+    for p in &players {
+        if !centres.iter().any(|c| (c[0] - p[0]).hypot(c[1] - p[1]) < MERGE_SCAN) {
+            centres.push(*p);
+        }
+    }
     let scan = |kind: u32, max: usize| -> Vec<Nearby> {
         let mut all: Vec<Nearby> = Vec::new();
-        for p in &players {
-            for e in h.nearby(kind, *p, RADIUS, max) {
+        for p in &centres {
+            for e in h.nearby(kind, *p, RADIUS + MERGE_SCAN, max) {
                 if !ours.contains(&e.handle) && e.handle != s.own_ped && !all.iter().any(|a| a.handle == e.handle) {
                     all.push(e);
                 }

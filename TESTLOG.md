@@ -96,3 +96,22 @@ the round within 2 minutes and restores the settings.
   puppet for it and drives it along the bot's path (`mpdebug`: `car Live(...)`). The person
   puppet waits hidden under it.
 - 20 minute load test with 7 bots against the game host: running (round3-soak.log).
+- **20 minute load test** (21:01 to 21:22), the game hosting with 7 bots:
+  - no crash, and no bot dropped; each bot received about 154,800 states;
+  - all 7 puppets live in every 2 minute sample;
+  - when the bots ended their run, the game removed their puppets;
+  - the HUD showed "hosting (8 players)", all `direct`, with chat and name tags
+    (mp-r3-load-hud.png).
+- **perf under that load:** the script-thread frame cost 205 ms/s with 8 players (236 us
+  average, 867 calls/s over 1,157 s), against about 10 ms/s with one bot. Two causes:
+  - the plugin's tick ran on every frame of every script thread;
+  - the host scanned for nearby entities around each player, 10 times a second.
+
+  Fixed: the tick runs at most about 100 times a second, and players within 60 m of each other
+  share one scan. Same load afterwards: 69 ms/s (51 us average, 120 s window), all 7 puppets live.
+- **Tags vs list:** a name tag could sit on top of the player list; tags inside the list's box
+  are skipped while it shows.
+- Round ended 21:26: game closed unsaved, settings restored from the `.user-backup` copies,
+  bots and guard stopped. Installed: core = worldsmith main `259ad99`, plugin = this build.
+- **Host test flake:** `chat::tests::chat_key_setting` failed once out of 6 runs. It is an
+  existing chat test that shares the chat key with another test, not related to the plugin API.

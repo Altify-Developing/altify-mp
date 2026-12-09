@@ -170,3 +170,25 @@ all facing one way. Causes and fixes:
   puppet's own position, just above the head, and follow it.
 - worldsmith `ddc82bf`: the flaky `chat_key_setting` test is fixed (the two tests that set the
   chat key run one at a time); 5 green runs in a row.
+
+### Round 5 continued, damage, shared cars, drivers, paint (00:12 to 00:30)
+
+Resumed after the usage limit cut the session: the test game (pid 29216) still answered
+devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
+`set_vehicle_paint`, `ped_seat`) is installed.
+
+- **Damage on the host's player:** a bot (`BOT_HIT=20`) hit the host's player every 5 s; the
+  game player's health dropped (138 after a few hits).
+- **Hits on a puppet:** `mphurt 1 30` damaged the bot's puppet in the game; the plugin saw the
+  health drop, healed the puppet and sent the hit on, and the bot logged "hit by #0 for 30".
+- **Shared car:** the bot's `/mpcar` request (`BOT_CAR=f1f7ff01f23fe089`) made the host spawn
+  the car in its world (`shared cars 1`), streamed to everyone like any car.
+- **Drivers and paint:** a joiner received 64 peds and 32 cars, 7 of them with their driver
+  linked to a streamed ped and all 32 with a paint hash.
+- **Death:** a dead player's puppet must lie down. Health 0 set from our thread did not take,
+  for the same thread-ownership reason as tasks, so the puppet now plays the trainer's
+  `play_dead` action (mp-death.png, left: lying on the ground) and gets up when the player
+  respawns (mp-respawn2.png).
+- **Not tested live yet:** seating a mirrored driver in a mirrored car, and repainting the
+  mirrored car on a joiner. That needs the game as a joiner of a world with real traffic (the
+  bot host now streams seated drivers and `BOT_PAINT` for it).

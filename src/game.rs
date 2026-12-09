@@ -48,6 +48,8 @@ const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CHAT_KEEP: usize = 8;
 /// Shared cars (/mpcar) the host keeps at once.
 const SHARED_CARS: usize = 8;
+/// The action a dead player's puppet plays (from the trainer's act list).
+const DEAD_ACTION: &str = "play_dead";
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
@@ -447,15 +449,16 @@ pub fn tick(h: &Host) {
                 h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
                 r.walk = Walk::default();
             } else if r.last.is_some_and(|l| l.health == 0) {
-                // the player is dead in their world: our puppet falls (once)
+                // the player is dead in their world: our puppet lies down (the worker plays the
+                // trainer's play_dead action on it; health 0 set from here would not take)
                 if !r.dead {
                     r.dead = true;
-                    n(SET_ENTITY_HEALTH, &[e[0], e[1], 0, 0, 0, 0, 0]);
+                    r.anim = DEAD_ACTION.into();
                 }
             } else if r.dead {
-                // back from the dead: a fresh puppet (the worker remakes it)
+                // back from the dead: up again
                 r.dead = false;
-                r.puppet_model.clear();
+                r.anim.clear();
             } else {
                 let first = !r.walk.settled;
                 match steer(h, e, &r.track, t, &mut r.walk, now) {

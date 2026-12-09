@@ -154,3 +154,19 @@ all facing one way. Causes and fixes:
 - **Result** (`mpdebug`, one walker): 0 snaps, error under 1.3 m while walking, and the height
   follows the ground. Clip mp-run1.mp4 with mp-run1-zoom.png: the Jason puppet runs across the
   lot mid-stride with its shadow on the ground, and a second puppet strides in the distance.
+
+### Round 5, close clips (22:13)
+
+- New test camera, `mpcam <slot> [angle dist height]`: a scripted camera that follows a puppet,
+  yaw eased so the shot doesn't jerk.
+- **Clip a** (mp-clip-a2.mp4, sheet mp-clip-a2-sheet.png): a Jason puppet followed from 5 m
+  over 24 s, on a 30 to 40 m route. It crosses a road facing its way, passes a food truck,
+  walks across a lot, turns, stops into its idle and sets off again. At 10 fps
+  (mp-clip-a2-feet.png) the walk cycle alternates and the feet stay planted against the road
+  markings: no foot sliding, popping or facing errors seen.
+- **Clip b** (mp-pass2-sheet.png, HUD composited): two line bots walking a 30 m line from
+  opposite ends. Seen: name tags sat about a line too high and off to the side, because they
+  were drawn at the target position instead of where the puppet really is. Fixed: tags use the
+  puppet's own position, just above the head, and follow it.
+- worldsmith `ddc82bf`: the flaky `chat_key_setting` test is fixed (the two tests that set the
+  chat key run one at a time); 5 green runs in a row.

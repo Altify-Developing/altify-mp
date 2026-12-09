@@ -292,6 +292,19 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
         {
             last_state = now;
             let script = if o.script == "all" { ["circle", "run", "follow", "stand"][(alive as usize / 20) % 4] } else { o.script.as_str() };
+            if script == "line" {
+                // back and forth along a 30 m line through the centre; odd bots start at the other
+                // end, so two bots pass each other every lap (visual tests)
+                let lap = 30.0 / 1.5;
+                let t = (alive + if k % 2 == 1 { lap } else { 0.0 }) % (2.0 * lap);
+                let (x, dir) = if t < lap { (-15.0 + 1.5 * t, 1.0) } else { (15.0 - 1.5 * (t - lap), -1.0) };
+                let lane = if k % 2 == 1 { 1.2 } else { -1.2 };
+                let pos = [cn[0] + x, cn[1] + lane, cn[2]];
+                let vel = [1.5 * dir, 0.0, 0.0];
+                c.set_state(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0 });
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             if script == "person" {
                 let p = person.get_or_insert_with(|| Person::new(cn, k));
                 let (pos, vel, mv, heading, wave) = p.step(cn, 0.05, now);

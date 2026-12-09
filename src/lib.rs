@@ -166,6 +166,7 @@ pub fn verb(line: &str) -> Option<String> {
         }
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),
+        "mpcam" if !rest.is_empty() => game::cam_verb(rest),
         "mpshot" if !rest.is_empty() => {
             let w: Vec<&str> = rest.split_whitespace().collect();
             let size = match w.as_slice() {
@@ -230,6 +231,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("anim", "<action> | stop: play an action the others see"),
         ("mpname", "<name>: your name in worlds"),
         ("mpdebug", "puppets and placement, for testing"),
+        ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),
         ("mpshot", "<file.bmp>: the HUD as a picture, for screenshots"),
     ] {
         h.add_verb(v, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());

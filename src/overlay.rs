@@ -38,7 +38,7 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
                 && (0.0..=1.0).contains(&x)
                 && (0.0..=1.0).contains(&y)
             {
-                let (tx, ty) = ((x * w as f32) as i32, (y * h as f32) as i32 - line);
+                let (tx, ty) = ((x * w as f32) as i32, (y * h as f32) as i32 - line / 2);
                 if list && tx >= list_box.0 && tx <= list_box.2 && ty >= list_box.1 && ty <= list_box.3 {
                     continue;
                 }

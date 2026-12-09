@@ -136,6 +136,8 @@ pub struct Shared {
     to_delete: Vec<[u64; 2]>,
     /// place_entity results since the last /mpdebug: (ok, last error).
     pub placed: (u32, i32),
+    /// `/mpcam`: a test camera on a remote player's puppet.
+    pub cam: Option<CamFollow>,
     /// /skin by name: (probe ped, model name), its key read by the tick.
     model_probe: Option<([u64; 2], String, Option<u64>)>,
 }
@@ -146,6 +148,94 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 pub fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     f(g.get_or_insert_with(Shared::default))
+}
+
+/// A scripted camera that keeps a puppet in view: `angle` degrees off its facing, `dist` m away,
+/// `height` m up. The yaw follows the puppet's heading slowly, so the shot does not jerk.
+#[derive(Clone, Copy, Debug)]
+pub struct CamFollow {
+    pub slot: u8,
+    pub angle: f32,
+    pub dist: f32,
+    pub height: f32,
+    yaw: Option<f32>,
+    id: u64,
+    off: bool,
+}
+
+impl CamFollow {
+    pub fn new(slot: u8, angle: f32, dist: f32, height: f32) -> Self {
+        CamFollow { slot, angle, dist, height, yaw: None, id: 0, off: false }
+    }
+}
+
+const CREATE_CAM: u64 = 0x15B9_93B9_A832_0786;
+const DESTROY_CAM: u64 = 0x2802_AEBA_B198_1F49;
+const SET_CAM_COORD: u64 = 0x611B_6219_0611_82BE;
+const SET_CAM_ROT: u64 = 0xF528_78E6_9C20_597E;
+const SET_CAM_ACTIVE: u64 = 0x9EC7_FF37_78D6_A435;
+const RENDER_SCRIPT_CAMS: u64 = 0x1B6B_D1B0_CCD7_EE98;
+
+/// `/mpcam <slot> [angle dist height]` or `/mpcam off`.
+pub fn cam_verb(rest: &str) -> String {
+    let w: Vec<&str> = rest.split_whitespace().collect();
+    with(|s| match w.as_slice() {
+        ["off"] => {
+            if let Some(c) = s.cam.as_mut() {
+                c.off = true;
+            }
+            "camera back on you".into()
+        }
+        [slot, more @ ..] => {
+            let Ok(slot) = slot.parse::<u8>() else { return "mpcam <slot> [angle dist height] | off".into() };
+            let num = |i: usize, d: f32| more.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+            let id = s.cam.map_or(0, |c| c.id);
+            s.cam = Some(CamFollow { id, ..CamFollow::new(slot, num(0, 90.0), num(1, 8.0), num(2, 2.5)) });
+            format!("camera on #{slot}")
+        }
+        _ => "mpcam <slot> [angle dist height] | off".into(),
+    })
+}
+
+/// Script thread: moves the test camera, or lets it go.
+fn cam_tick(h: &Host, s: &mut Shared) {
+    let n = |id: u64, a: &[u64]| h.native(id, a).ok();
+    let Some(c) = s.cam.as_mut() else { return };
+    if c.off {
+        if c.id != 0 {
+            n(RENDER_SCRIPT_CAMS, &[0, 0, 0, 1, 0, 0]);
+            n(DESTROY_CAM, &[c.id, 0]);
+        }
+        s.cam = None;
+        return;
+    }
+    let Some(r) = s.players.get(&c.slot) else { return };
+    let (at, heading) = (r.walk.at, r.last.map_or(0.0, |l| l.heading));
+    if at == [0.0; 3] {
+        return;
+    }
+    if c.id == 0 {
+        c.id = n(CREATE_CAM, &[0x0192_86A9, 0]).map_or(0, |r| r[0] & 0xffff_ffff);
+        if c.id == 0 || c.id == 0xffff_ffff {
+            c.id = 0;
+            return;
+        }
+    }
+    let target = heading + c.angle;
+    let yaw = match c.yaw {
+        Some(y) => (y + ((target - y + 540.0).rem_euclid(360.0) - 180.0) * 0.004).rem_euclid(360.0),
+        None => target,
+    };
+    c.yaw = Some(yaw);
+    let d = yaw.to_radians();
+    let pos = [at[0] - d.sin() * c.dist, at[1] + d.cos() * c.dist, at[2] + c.height];
+    let p = crate::ws_api::v3(pos);
+    n(SET_CAM_COORD, &[c.id, p[0], p[1], 0]);
+    let pitch = -(c.height - 0.8).atan2(c.dist).to_degrees();
+    let rot = crate::ws_api::v3([pitch.to_radians(), 0.0, (yaw + 180.0).to_radians()]);
+    n(SET_CAM_ROT, &[c.id, rot[0], rot[1], 2, 0]);
+    n(SET_CAM_ACTIVE, &[c.id, 1]);
+    n(RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
 }
 
 /// Work for the worker, from verbs and keys.
@@ -284,6 +374,7 @@ pub fn tick(h: &Host) {
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
         *key = n(GET_ENTITY_MODEL, probe).map(|r| r[0]).filter(|&k| k != 0);
     }
+    cam_tick(h, s);
     let Some(role) = s.role else {
         // out of a world: the game's own weather runs again
         if std::mem::take(&mut s.weather_held) {
@@ -312,7 +403,9 @@ pub fn tick(h: &Host) {
                 }
             }
         }
-        let head = crate::ws_api::v3([p.pos[0], p.pos[1], p.pos[2] + 1.1]);
+        // the tag over the puppet where it really is (it walks a little behind or ahead of the target)
+        let base = if r.walk.at != [0.0; 3] && r.last.is_some_and(|l| l.vehicle == 0) { r.walk.at } else { p.pos };
+        let head = crate::ws_api::v3([base[0], base[1], base[2] + 1.0]);
         let (mut x, mut y) = (0f32, 0f32);
         let ok = n(GET_SCREEN_COORD_FROM_WORLD_COORD, &[head[0], head[1], &mut x as *mut f32 as u64, &mut y as *mut f32 as u64]).is_some_and(|r| r[0] & 0xff != 0);
         r.screen = (ok && x.is_finite() && y.is_finite()).then_some((x, y));

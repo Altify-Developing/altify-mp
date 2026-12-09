@@ -64,7 +64,8 @@ data, and it can't read it.
 Settings in `mods\worldsmith\plugins\altify_mp.settings.txt`:
 
 ```
-relay=default        # or off, or https://your-relay.example.com
+relay=default        # n0's public relays: default, off, or custom (only `relays`)
+relays=              # self-hosted iroh relays, comma separated (RELAY.md)
 dns=on               # n0 DNS / pkarr lookups
 dht=on               # BitTorrent mainline DHT lookups
 mdns=on              # mDNS on the LAN
@@ -75,10 +76,9 @@ lan_port=27016       # the LAN probe port
 With `relay=off`, `dns=off` and `dht=off`, the plugin runs in LAN / VPN only mode and says so.
 
 **Self-hosting a relay, later.** n0 publishes the relay server as the `iroh-relay` crate (the
-`server` feature) in the iroh repository. Run it on a host with a public IP and a TLS
-certificate, open its ports (HTTPS, plus UDP for QUIC address discovery), and set
-`relay=https://your-relay.example.com` on every player. Everyone in a world should use the same
-relay. See the iroh documentation: https://docs.rs/iroh-relay and https://www.iroh.computer/docs.
+`server` feature) in the iroh repository. RELAY.md walks through it on a small VPS; players then
+add `relays=https://your-relay.example.com`. See also https://docs.rs/iroh-relay and
+https://www.iroh.computer/docs.
 
 ### Threat model, honestly
 
@@ -103,8 +103,8 @@ relay. See the iroh documentation: https://docs.rs/iroh-relay and https://www.ir
   least 8 characters; 4 or more random words are recommended.
 - **No code or files are ever sent.** Messages are fixed binary records: positions, model names,
   chat text. They have strict length limits, character checks, bounded counts, finite floats and
-  no trailing bytes (`src/proto.rs`). Every peer has rate limits, and a world holds at most 16
-  players.
+  no trailing bytes (`src/proto.rs`). Every peer has rate limits, and a party holds at most 8
+  players (`PARTY_CAP`).
 
 ### LAN / VPN probe
 

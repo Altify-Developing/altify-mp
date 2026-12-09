@@ -456,7 +456,7 @@ impl Session {
             C_PRESENT if Some(slot) != self.me => {
                 self.peers.insert(slot, Peer::new(now));
             }
-            C_FULL => self.close("the world is full (16 players)"),
+            C_FULL => self.close(&format!("the party is full ({PARTY_CAP} players)")),
             C_GONE => {
                 if self.role == Role::Joiner && Some(slot) == self.host {
                     self.close("the host left");
@@ -477,8 +477,8 @@ impl Session {
                 if !p.misc.take(now) {
                     return;
                 }
-                if self.joined().count() + 1 >= MAX_PLAYERS {
-                    self.send(from, Msg::Refused { why: "the world is full".into() });
+                if self.joined().count() + 1 >= PARTY_CAP {
+                    self.send(from, Msg::Refused { why: format!("the party is full ({PARTY_CAP} players)") });
                     return;
                 }
                 let r = Roster { slot: from, name: clean_name(&name), model };
@@ -709,6 +709,20 @@ mod tests {
         room.pump(t + Duration::from_secs(6));
         assert!(room.s[0].is_closed());
         assert!(matches!(room.s[0].take_events().last(), Some(Event::Closed(w)) if w.contains("no host")));
+    }
+
+    #[test]
+    fn the_party_is_capped() {
+        let t = Instant::now();
+        let n = PARTY_CAP + 1;
+        let mut s = vec![Session::new(keys(), Role::Host, "H", "jason", t)];
+        s.extend((1..n).map(|i| Session::new(keys(), Role::Joiner, &format!("J{i}"), "jason", t)));
+        let mut room = Room::new(s, t);
+        room.pump(t);
+        room.pump(t + Duration::from_secs(1));
+        assert_eq!(room.s[0].roster().len(), PARTY_CAP);
+        let last = room.s[n - 1].take_events();
+        assert!(matches!(last.last(), Some(Event::Closed(w)) if w.contains("party is full")), "{last:?}");
     }
 
     #[test]

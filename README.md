@@ -7,7 +7,7 @@ tags and chat.
 
 ## Requirements
 
-- worldsmith-expanded with plugin API 1.1 or newer (Menu > Plugins lists the plugins it loaded).
+- worldsmith-expanded with plugin API 1.2 or newer (Menu > Plugins lists the plugins it loaded).
 
 ## Install
 
@@ -27,7 +27,7 @@ through a relay, or not connect at all on a LAN.
 | `/join <pass>` | Joins the world with that pass |
 | `/join <pass> <ip[:port]>` | Joins a host at that address (LAN or VPN without broadcast) |
 | `/leave` | Leaves the world (the host closing it ends it for everyone) |
-| `/players` | Who is in, and whether each link is `direct` or `relay` |
+| `/players` | Who is in, and whether each link is `direct` or `relay` (also shown on screen for 10 s) |
 | `/say <text>` | Chat (also: press **Y**, type, then Enter; Esc cancels) |
 | `/skin <model>` | Your model as everyone sees it: a ped-models name or a 16-digit key. It is remembered per world |
 | `/anim <action>`, `/anim stop` | Plays an action from the `act` list that the others see |
@@ -64,13 +64,21 @@ want a fully private setup:
    is 27015.
 4. For VPN only, set `relay=off`, `dns=off`, `dht=off` in the settings (below).
 
+## On screen
+
+Altify MP draws only small things over the game, with no background: name tags over the other
+players, the last chat lines (left), the line you are typing, and the player list for 10 s after
+`/players`. It shares the screen with the trainer and other plugins (a HUD layer, plugin API
+1.2), and draws nothing while the menu is open.
+
 ## Settings
 
 `mods\worldsmith\plugins\altify_mp.settings.txt`:
 
 ```
 name=YourName
-relay=default        # default (n0's relays), off, or https://your-relay
+relay=default        # n0's public relays: default (on), off, or custom (only your relays)
+relays=              # your own iroh relays, comma separated (RELAY.md)
 dns=on               # look the host up through n0's DNS service
 dht=on               # look the host up on the BitTorrent DHT
 mdns=on              # mDNS on the local network
@@ -82,7 +90,7 @@ skin.<world id>=...  # your skin per world (set by /skin)
 
 ## Limits
 
-- 16 players per world (the host and 15 others).
+- 8 players per party (the host and 7 others); the host answers anyone else with "the party is full".
 - Chat: 200 characters per line, about 1 line a second per player. Names: 24 bytes. Model ids:
   32 letters, digits or `_`.
 - About 20 updates a second per player; remote players are shown 100 ms behind and predicted for

@@ -14,6 +14,8 @@ pub const MAX_CHAT: usize = 200;
 pub const MAX_ANIM: usize = 32;
 pub const MAX_WHY: usize = 80;
 pub const MAX_PLAYERS: usize = 16;
+/// Players per party (the host included): the host refuses more. At most MAX_PLAYERS.
+pub const PARTY_CAP: usize = 8;
 /// Mirrored entities per frame (a snapshot is split over frames).
 pub const MAX_ENTS_PER_FRAME: usize = 32;
 /// Mirrored entity budgets.

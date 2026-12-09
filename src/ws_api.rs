@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 1;
+    pub const ABI_MINOR: u32 = 2;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -182,7 +182,19 @@ pub mod abi {
         /// Script thread: up to `max` peds (`kind` NEARBY_PEDS, the player left out) or vehicles
         /// (NEARBY_VEHICLES) within `r` m of x, y, z, into `out`. Returns how many, or an error.
         pub nearby: unsafe extern "C" fn(h: *mut c_void, kind: u32, x: f32, y: f32, z: f32, r: f32, out: *mut Nearby, max: u32) -> i32,
+
+        // ---- 1.2 ----
+        /// How this plugin's overlay shows: OVERLAY_HIDDEN, OVERLAY_FULL (takes the screen, as
+        /// `overlay_visible(1)`), or OVERLAY_HUD: drawn over the game and the menu's own corner
+        /// pictures without taking the screen. A HUD frame starts transparent; draw only what you
+        /// show and return 0 when there is nothing. HUDs of every plugin are layered together;
+        /// they are not drawn while the menu or a full overlay is up.
+        pub overlay_layer: unsafe extern "C" fn(h: *mut c_void, mode: u32),
     }
+
+    pub const OVERLAY_HIDDEN: u32 = 0;
+    pub const OVERLAY_FULL: u32 = 1;
+    pub const OVERLAY_HUD: u32 = 2;
 
     pub const NEARBY_PEDS: u32 = 0;
     pub const NEARBY_VEHICLES: u32 = 1;
@@ -390,6 +402,10 @@ impl Host {
         collect(|s, c| {
             unsafe { (self.a().ped_action)(self.h(), e[0], e[1], Str::new(name), Some(s), c) };
         })
+    }
+    /// 1.2: OVERLAY_HIDDEN, OVERLAY_FULL or OVERLAY_HUD.
+    pub fn overlay_layer(&self, mode: u32) {
+        unsafe { (self.a().overlay_layer)(self.h(), mode) }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

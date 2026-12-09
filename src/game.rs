@@ -7,7 +7,7 @@
 
 use crate::client::Client;
 use crate::interp::{Pose, Track};
-use crate::net::{NetConfig, Relay};
+use crate::net::NetConfig;
 use crate::proto::{EntPed, EntVeh, MAX_PEDS, MAX_VEHS, Move, NO_DRIVER, PlayerState};
 use crate::session::{Event, Role};
 use crate::world::{Candidate, Ids, RADIUS, pick};
@@ -41,6 +41,10 @@ const WORLD_EVERY: Duration = Duration::from_secs(1);
 const MIRROR_GONE: Duration = Duration::from_millis(1500);
 const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CHAT_KEEP: usize = 8;
+/// Name tags follow the players: the HUD is redrawn this often while in a world.
+const REDRAW_EVERY: Duration = Duration::from_millis(50);
+/// How long `/players` keeps the list on screen.
+pub const LIST_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Puppet {
@@ -92,6 +96,8 @@ pub struct Shared {
     world_applied: Option<(u8, u32)>,
     pub chat: VecDeque<(String, String, Instant)>,
     pub typing: Option<String>,
+    /// The player list shows until then (/players, or the chat key's list).
+    pub list_until: Option<Instant>,
     pub paths: BTreeMap<u8, &'static str>,
     to_delete: Vec<[u64; 2]>,
     /// /skin by name: (probe ped, model name), its key read by the tick.
@@ -146,11 +152,9 @@ fn pose(s: &PlayerState) -> Pose {
 pub fn net_config(h: &Host) -> NetConfig {
     let mut c = NetConfig::default();
     let on = |k: &str, d: bool| h.setting(k).map_or(d, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
-    c.relay = match h.setting("relay").as_deref().map(str::trim) {
-        None | Some("" | "default") => Relay::Default,
-        Some("off") => Relay::Off,
-        Some(u) => Relay::Custom(u.to_string()),
-    };
+    // relay=default|off (n0's public relays), relays=https://a,https://b (self-hosted, added)
+    c.n0_relays = on("relay", true) && h.setting("relay").is_none_or(|v| v.trim() != "custom");
+    c.relays = h.setting("relays").map(|v| v.split([',', ' ']).map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect()).unwrap_or_default();
     c.n0_dns = on("dns", true);
     c.dht = on("dht", true);
     c.mdns = on("mdns", true);
@@ -318,6 +322,7 @@ pub struct Worker {
     client: Option<Client>,
     last_state: Instant,
     last_world: Instant,
+    last_redraw: Instant,
     room: String,
 }
 
@@ -333,7 +338,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), room: String::new() }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), room: String::new() }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -383,7 +388,10 @@ impl Worker {
         }
         self.puppets(h, now);
         self.skin_probe(h);
-        h.request_redraw();
+        if now.duration_since(self.last_redraw) >= REDRAW_EVERY {
+            self.last_redraw = now;
+            h.request_redraw();
+        }
     }
 
     fn command(&mut self, h: &Host, c: Cmd) {
@@ -456,7 +464,8 @@ impl Worker {
             s.found_by = found;
             s.status = if role == Role::Host { "hosting".into() } else { "joining".into() };
         });
-        h.overlay_visible(true);
+        // a HUD layer: drawn over the game only where we show something
+        h.overlay_layer(OVERLAY_HUD);
         // the skin we used last time in this world
         if let Some(m) = h.setting(&skin_key(&self.room)).filter(|m| crate::proto::ident_ok(m)) {
             self.skin(h, &m);
@@ -481,7 +490,7 @@ impl Worker {
             s.typing = None;
         });
         self.cleanup_puppets(h);
-        h.overlay_visible(false);
+        h.overlay_layer(OVERLAY_HIDDEN);
     }
 
     /// Deletes what is queued for deletion (blocking host calls: worker only).
@@ -693,6 +702,7 @@ pub fn push_chat(s: &mut Shared, name: &str, text: &str) {
 /// `/players`.
 pub fn players_text() -> String {
     with(|s| {
+        s.list_until = Some(Instant::now() + LIST_FOR);
         let Some(role) = s.role else { return "not in a world (/host <pass> or /join <pass>)".into() };
         let mut out = format!("{} ({}), {} players", s.status, if role == Role::Host { "host" } else { s.found_by }, s.players.len() + 1);
         out.push_str("\n  you");

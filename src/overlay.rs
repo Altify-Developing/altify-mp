@@ -1,6 +1,8 @@
-//! What Altify MP draws over the game while in a world: name tags over the remote players, the
-//! player list (top right), the chat log and the chat line (bottom left). GDI text on the host's
-//! frame; every pixel the text touched is made opaque (GDI leaves alpha at 0).
+//! What Altify MP draws over the game while in a world, as a host HUD layer (plugin API 1.2): name
+//! tags over the remote players, the player list for a while after `/players`, the last chat lines
+//! and the chat line being typed. No background: only text with a shadow, so the game and the
+//! other plugins stay visible; with nothing to show, nothing is drawn at all. Every pixel the text
+//! touched is made opaque (GDI leaves alpha at 0).
 
 use crate::game;
 use crate::ws_api::*;
@@ -35,23 +37,26 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
                 out.push(Text { s: r.name.clone(), x: (x * w as f32) as i32, y: (y * h as f32) as i32 - line, colour: 0xffffff, centre: true });
             }
         }
-        // player list
-        let (px, mut py) = (w - 280, 20);
-        out.push(Text { s: format!("Altify MP: {} ({} players)", s.status, s.players.len() + 1), x: px, y: py, colour: 0x7fd4ff, centre: false });
-        for r in s.players.values() {
-            py += line;
-            out.push(Text { s: r.name.clone(), x: px, y: py, colour: 0xffffff, centre: false });
+        // the player list, on demand (top right)
+        if s.list_until.is_some_and(|t| std::time::Instant::now() < t) {
+            let (px, mut py) = (w - 300, h / 6);
+            out.push(Text { s: format!("Altify MP: {} ({} players)", s.status, s.players.len() + 1), x: px, y: py, colour: 0x7fd4ff, centre: false });
+            for (slot, r) in &s.players {
+                py += line;
+                let path = s.paths.get(slot).copied().unwrap_or("");
+                out.push(Text { s: format!("{}  {path}", r.name), x: px, y: py, colour: 0xffffff, centre: false });
+            }
         }
-        // chat
-        let mut cy = h - 120 - line * (s.chat.len() as i32);
+        // chat, left, above the middle: clear of the host's chat box in the bottom left corner
+        let (cx, mut cy) = (20, h * 2 / 5);
         for (name, text, at) in &s.chat {
             if at.elapsed() < CHAT_FADE {
-                out.push(Text { s: format!("{name}: {text}"), x: 20, y: cy, colour: 0xffffff, centre: false });
+                out.push(Text { s: format!("{name}: {text}"), x: cx, y: cy, colour: 0xffffff, centre: false });
+                cy += line;
             }
-            cy += line;
         }
         if let Some(t) = &s.typing {
-            out.push(Text { s: format!("say> {t}_"), x: 20, y: h - 110, colour: 0xffe080, centre: false });
+            out.push(Text { s: format!("say> {t}_"), x: cx, y: cy + line / 2, colour: 0xffe080, centre: false });
         }
         out
     })
@@ -63,7 +68,7 @@ pub fn draw(f: &mut Frame) -> bool {
     if w <= 0 || h <= 0 || f.bits.is_null() || f.hdc.is_null() {
         return false;
     }
-    let size = (h / 45).clamp(14, 28);
+    let size = (h / 54).clamp(13, 24);
     let texts = layout(w, h, size + 4);
     if texts.is_empty() {
         return false;

@@ -16,7 +16,7 @@
 use crate::crypto::Keys;
 use crate::session::{BROADCAST, CONTROL, C_FULL, C_GONE, C_PRESENT, C_YOU};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::mpsc;
@@ -27,21 +27,17 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 pub const ALPN: &[u8] = b"altify-mp/1";
 pub const DEFAULT_PORT: u16 = 27015;
 const MAX_FRAME: usize = 8192;
-const MAX_JOINERS: u8 = 15;
+const MAX_JOINERS: u8 = crate::proto::PARTY_CAP as u8 - 1;
 /// The joiner's first frame: a QUIC stream reaches the other side only once data is written.
 const HELLO: &[u8] = b"altify-mp hello";
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Relay {
-    /// n0's public relays (rate limited, best effort).
-    Default,
-    Off,
-    Custom(String),
-}
 
 #[derive(Clone, Debug)]
 pub struct NetConfig {
-    pub relay: Relay,
+    /// Use n0's public relays (rate limited, best effort).
+    pub n0_relays: bool,
+    /// More relays (self-hosted iroh relays), https URLs.
+    pub relays: Vec<String>,
     /// Publish / look up through n0's DNS and pkarr servers.
     pub n0_dns: bool,
     /// Publish / look up through the BitTorrent mainline DHT.
@@ -57,19 +53,19 @@ pub struct NetConfig {
 
 impl Default for NetConfig {
     fn default() -> Self {
-        NetConfig { relay: Relay::Default, n0_dns: true, dht: true, mdns: true, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25) }
+        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25) }
     }
 }
 
 impl NetConfig {
     /// Loopback only: no relay, no lookups (tests, and a LAN/VPN-only setup).
     pub fn local_only() -> Self {
-        NetConfig { relay: Relay::Off, n0_dns: false, dht: false, mdns: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10) }
+        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10) }
     }
 
     /// No way to reach anyone off this network.
     pub fn lan_only(&self) -> bool {
-        self.relay == Relay::Off && !self.n0_dns && !self.dht
+        !self.n0_relays && self.relays.is_empty() && !self.n0_dns && !self.dht
     }
 }
 
@@ -99,13 +95,24 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("altify-mp net").enable_all().build().map_err(|e| e.to_string())
 }
 
+/// n0's relays, ours, both or none.
+pub fn relay_mode(cfg: &NetConfig) -> Result<RelayMode, String> {
+    let ours = cfg.relays.iter().map(|u| u.trim().parse::<RelayUrl>().map_err(|e| format!("relay url {u}: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    Ok(match (cfg.n0_relays, ours.is_empty()) {
+        (true, true) => RelayMode::Default,
+        (false, true) => RelayMode::Disabled,
+        (false, false) => RelayMode::Custom(RelayMap::from_iter(ours)),
+        (true, false) => {
+            let map = iroh::defaults::prod::default_relay_map();
+            map.extend(&RelayMap::from_iter(ours));
+            RelayMode::Custom(map)
+        }
+    })
+}
+
 fn builder(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<iroh::endpoint::Builder, String> {
     let mut b = Endpoint::builder(presets::Minimal).secret_key(secret);
-    b = b.relay_mode(match &cfg.relay {
-        Relay::Default => RelayMode::Default,
-        Relay::Off => RelayMode::Disabled,
-        Relay::Custom(u) => RelayMode::Custom(u.parse::<RelayUrl>().map_err(|e| format!("relay url {u}: {e}"))?.into()),
-    });
+    b = b.relay_mode(relay_mode(cfg)?);
     if cfg.n0_dns {
         b = b.address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns()).address_lookup(iroh::address_lookup::PkarrResolver::n0_dns()).address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns());
     }
@@ -392,4 +399,26 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: mps
     }
     lock(&paths).clear();
     conn.close(0u32.into(), b"bye");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_settings() {
+        let mut c = NetConfig::default();
+        assert!(matches!(relay_mode(&c), Ok(RelayMode::Default)));
+        c.relays = vec!["https://relay.example.com".into()];
+        let Ok(RelayMode::Custom(m)) = relay_mode(&c) else { panic!() };
+        assert!(m.len() > 1, "n0's and ours");
+        c.n0_relays = false;
+        let Ok(RelayMode::Custom(m)) = relay_mode(&c) else { panic!() };
+        assert_eq!(m.len(), 1);
+        c.relays.clear();
+        assert!(matches!(relay_mode(&c), Ok(RelayMode::Disabled)));
+        c.relays = vec!["not a url".into()];
+        assert!(relay_mode(&c).is_err());
+        assert!(NetConfig::local_only().lan_only());
+    }
 }

@@ -256,3 +256,11 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
   whose drivers are peds 0 and 1, with paint `feca9f48`. On the game: 4 of 4 peds and 2 of 2
   cars live, both drivers seated in their cars, both cars painted `feca9f48`. The overhead shots
   (mp-traffic-top.png) cannot tell mirrored cars from local traffic, so the counts are the proof.
+- **Name tags no longer overlap:** tags that would cover each other stack a line apart (unit
+  tested).
+- **Riding a shared car together:** a player reports the streamed car they sit in (its stream id
+  and seat), and everyone seats that player's puppet in their own copy of the car (the host in
+  the real shared car, joiners in their mirror) instead of making a separate car puppet. Getting
+  out remakes the puppet on foot. Live: the game hosted and spawned a shared car (`mpcar`); a bot
+  rode it in seat 0; the game seated the bot's puppet there (`ride Some((1, 0))`, mp-ride.png:
+  the puppet sitting at the car's seat, a dark foggy night).

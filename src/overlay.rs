@@ -42,6 +42,8 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
                 if list && tx >= list_box.0 && tx <= list_box.2 && ty >= list_box.1 && ty <= list_box.3 {
                     continue;
                 }
+                // players standing close: their tags stack instead of covering each other
+                let ty = stack(&out, tx, ty, &r.name, line);
                 out.push(Text { s: r.name.clone(), x: tx, y: ty, colour: 0xffffff, centre: true });
             }
         }
@@ -68,6 +70,20 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
         }
         out
     })
+}
+
+/// The height for a centred tag at (x, y) that clears the tags placed so far: moved up a line at a
+/// time while it would overlap one (about the text's width apart sideways, a line apart up and down).
+fn stack(placed: &[Text], x: i32, mut y: i32, name: &str, line: i32) -> i32 {
+    let half = |s: &str| (s.chars().count() as i32 * line) / 3;
+    for _ in 0..placed.len() {
+        let hit = placed.iter().filter(|t| t.centre).any(|t| (t.x - x).abs() < half(&t.s) + half(name) && (t.y - y).abs() < line);
+        if !hit {
+            break;
+        }
+        y -= line;
+    }
+    y
 }
 
 /// Draws into the host's frame. False when there is nothing to show.
@@ -167,3 +183,19 @@ pub fn save_bmp(path: &str, size: Option<(i32, i32)>) -> Result<String, String> 
 
 /// The client size the host last asked the HUD for.
 static LAST_SIZE: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_tags_stack() {
+        let t = |s: &str, x, y| Text { s: s.into(), x, y, colour: 0, centre: true };
+        let mut placed = vec![t("Ann", 500, 300)];
+        let y = stack(&placed, 505, 302, "Bob", 20);
+        assert_eq!(y, 282, "one line up");
+        placed.push(t("Bob", 505, y));
+        assert_eq!(stack(&placed, 498, 300, "Cy", 20), 260, "two lines up");
+        assert_eq!(stack(&placed, 900, 300, "Far", 20), 300, "far apart: unchanged");
+    }
+}

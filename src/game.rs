@@ -87,6 +87,8 @@ pub struct Remote {
     walk: Walk,
     /// The outfit our puppet wears (0 none put on yet).
     outfit_applied: u32,
+    /// The car (stream id + 1) and seat our puppet was put in.
+    seated_in: Option<(u16, i8)>,
     /// The player's look (sizes and clothes) and the one our puppet has.
     look: String,
     look_applied: String,
@@ -434,7 +436,20 @@ pub fn tick(h: &Host) {
                 n(GET_EQUIPPED_OUTFIT_FOR_PED, &me).map_or(0, |r| r[0] as u32)
             }
         };
-        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit });
+        // riding in a car the others have too (a shared or streamed one): which, and the seat
+        let (ride, seat) = match veh {
+            Some(v) => {
+                let seat = (-1i64..=6).find(|&k| n(GET_PED_IN_VEHICLE_SEAT, &[v[0], v[1], k as u64]).is_some_and(|r| [r[0], r[1]] == me)).unwrap_or(-1) as i8;
+                let id = match s.role {
+                    Some(Role::Host) => s.veh_handles.iter().find(|(_, h)| **h == v).map(|(id, _)| *id),
+                    Some(Role::Joiner) => s.mirrors.iter().find(|(k, m)| k.0 && m.puppet == Puppet::Live(v)).map(|(k, _)| k.1),
+                    None => None,
+                };
+                (id.map_or(0, |i| i + 1), seat)
+            }
+            None => (0, -1),
+        };
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit, ride, seat });
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -459,12 +474,15 @@ pub fn tick(h: &Host) {
     // puppets of remote players, and their name tags
     for (slot, r) in s.players.iter_mut() {
         let Some(p) = r.track.at(t) else { continue };
-        let driving = r.last.is_some_and(|l| l.vehicle != 0);
+        let riding = r.last.is_some_and(|l| l.ride != 0);
+        let driving = r.last.is_some_and(|l| l.vehicle != 0) && !riding;
         if let (Puppet::Live(c), true) = (r.car, driving) {
             h.place_entity(c, p.pos, p.heading, Some(p.vel));
         }
         if let Puppet::Live(e) = r.puppet {
-            if driving {
+            if riding {
+                // seated in our copy of the car they ride (the worker seats them); the car moves them
+            } else if driving {
                 // while driving the person waits out of sight under the car
                 h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
                 r.walk = Walk::default();
@@ -953,7 +971,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new() });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -1080,7 +1098,7 @@ impl Worker {
         // player vehicles: a vehicle puppet while the player drives, gone when they get out
         let car = with(|s| {
             s.players.iter_mut().find_map(|(slot, r)| {
-                let want = r.last.map_or(0, |l| l.vehicle);
+                let want = r.last.map_or(0, |l| if l.ride != 0 { 0 } else { l.vehicle });
                 if want == r.car_model {
                     return None;
                 }
@@ -1108,6 +1126,36 @@ impl Worker {
                     h.delete_entity(e);
                 }
             }
+        }
+        // riders: seat the puppet in our copy of the car its player rides; off again on foot
+        let ride = with(|s| {
+            let host = s.role == Some(Role::Host);
+            let handles = s.veh_handles.clone();
+            let cars: HashMap<u16, [u64; 2]> = s.mirrors.iter().filter(|(k, _)| k.0).filter_map(|(k, m)| if let Puppet::Live(h) = m.puppet { Some((k.1, h)) } else { None }).collect();
+            s.players.values_mut().find_map(|r| {
+                let Puppet::Live(e) = r.puppet else { return None };
+                let want = r.last.map(|l| (l.ride, l.seat)).filter(|w| w.0 != 0);
+                if want == r.seated_in {
+                    return None;
+                }
+                match want {
+                    Some((ride, seat)) => {
+                        let id = ride - 1;
+                        let car = if host { handles.get(&id).copied() } else { cars.get(&id).copied() }?;
+                        r.seated_in = want;
+                        Some((e, Some((car, seat))))
+                    }
+                    None => {
+                        // got out: a fresh puppet on foot where they are
+                        r.seated_in = None;
+                        r.puppet_model.clear();
+                        Some((e, None))
+                    }
+                }
+            })
+        });
+        if let Some((e, Some((car, seat)))) = ride {
+            h.ped_seat(e, car, i32::from(seat));
         }
         // looks: a puppet gets its player's sizes and clothes (one per step, it blocks a while)
         let look = with(|s| {
@@ -1297,7 +1345,7 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied));
         }
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();

@@ -75,6 +75,9 @@ pub struct PlayerState {
     pub vehicle: u64,
     /// The outfit the player wears (the game's outfit hash), 0 unknown.
     pub outfit: u32,
+    /// Riding in a streamed car: its stream id + 1 (0 = not in one), and the seat (-1 driver).
+    pub ride: u16,
+    pub seat: i8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -218,6 +221,8 @@ impl W {
         self.u32(s.weapon);
         self.u64(s.vehicle);
         self.u32(s.outfit);
+        self.u16(s.ride);
+        self.u8(s.seat as u8);
     }
     fn roster(&mut self, r: &Roster) {
         self.u8(r.slot);
@@ -459,7 +464,10 @@ impl<'a> R<'a> {
         self.str(MAX_MODEL, Text::Ident, false)
     }
     fn state(&mut self) -> Result<PlayerState, Bad> {
-        Ok(PlayerState { pos: self.v3(WORLD)?, heading: self.heading()?, vel: self.v3(MAX_SPEED)?, mv: self.mv()?, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()?, outfit: self.u32()? })
+        Ok(PlayerState { pos: self.v3(WORLD)?, heading: self.heading()?, vel: self.v3(MAX_SPEED)?, mv: self.mv()?, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()?, outfit: self.u32()?, ride: self.u16()?, seat: {
+            let s = self.u8()? as i8;
+            if (-1..=8).contains(&s) { s } else { return Err(Bad("seat")) }
+        } })
     }
     fn roster(&mut self) -> Result<Roster, Bad> {
         Ok(Roster { slot: self.slot()?, name: self.name()?, model: self.model()? })
@@ -542,7 +550,7 @@ mod tests {
     use super::*;
 
     fn st() -> PlayerState {
-        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678 }
+        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0 }
     }
 
     fn all() -> Vec<Msg> {

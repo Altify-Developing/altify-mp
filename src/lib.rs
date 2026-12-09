@@ -141,6 +141,10 @@ pub fn verb(line: &str) -> Option<String> {
     let (verb, rest) = split(line);
     let h = host();
     Some(match verb.as_str() {
+        "host" | "join" if game::with(|s| s.role.is_some()) => {
+            let what = game::with(|s| if s.role == Some(session::Role::Host) { "you are hosting a world" } else { "you are in a world" });
+            format!("{what}: /leave first, then /{verb} again")
+        }
         "host" => {
             if let Err(e) = crypto::check_pass(rest) {
                 return Some(format!("/host <pass>: {e}"));
@@ -197,7 +201,20 @@ pub fn verb(line: &str) -> Option<String> {
             game::queue(game::Cmd::Anim(if rest == "stop" { String::new() } else { rest.to_string() }));
             String::new()
         }
-        "mpname" if !rest.is_empty() => {
+        "kick" if !rest.is_empty() => {
+            game::queue(game::Cmd::Kick(rest.to_string()));
+            String::new()
+        }
+        // an /e line: noted for the others, then left to the trainer to play here
+        "e" | "emote" => {
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if game::with(|s| s.role.is_some()) && !rest.is_empty() && first != "list" {
+                let name = if matches!(first, "stop" | "c" | "cancel") { String::new() } else { rest.to_string() };
+                game::queue(game::Cmd::Emote(name));
+            }
+            return None;
+        }
+        "mpname" | "name" if !rest.is_empty() => {
             let n = session::clean_name(rest);
             h?.set_setting("name", &n);
             format!("your name in worlds you join from now: {n}")
@@ -239,13 +256,19 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("skin", "<model>: your model, as the others see it"),
         ("anim", "<action> | stop: play an action the others see"),
         ("mpname", "<name>: your name in worlds"),
+        ("name", "<name>: your name in worlds (saved)"),
+        ("kick", "<name>: remove a player from your world (host)"),
+        ("e", ""),
+        ("emote", ""),
         ("mpcar", "[model key]: a car for everyone, from the host's world"),
         ("mpdebug", "puppets and placement, for testing"),
         ("mphurt", "<slot> <amount>: damage a puppet, for testing"),
         ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),
         ("mpshot", "<file.bmp>: the HUD as a picture, for screenshots"),
     ] {
-        h.add_verb(v, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());
+        // e / emote only watch: the trainer's own /e must still run (chat only, no help line of ours)
+        let flags = if matches!(v, "e" | "emote") { VERB_CHAT } else { VERB_CHAT | VERB_DEVCMD };
+        h.add_verb(v, flags, help, on_verb, std::ptr::null_mut());
     }
     *WORKER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::thread::spawn(|| {
         let mut w = game::Worker::new();
@@ -290,7 +313,7 @@ mod tests {
     fn refuses_a_null_host_and_matches_the_abi() {
         assert!(unsafe { worldsmith_plugin_init(std::ptr::null()) }.is_null());
         assert_eq!(INFO.0.abi_version, ABI_VERSION);
-        assert_eq!(ABI_VERSION, 1 << 16 | 6, "needs the 1.6 host API (looks)");
+        assert_eq!(ABI_VERSION, 1 << 16 | 7, "needs the 1.7 host API (weapons, emotes)");
     }
 
     #[test]

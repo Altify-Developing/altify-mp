@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 6;
+    pub const ABI_MINOR: u32 = 7;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -222,6 +222,12 @@ pub mod abi {
         /// sets its own body and face sizes (other peds of the model keep theirs), `S=` empty takes
         /// them away; `K=` undresses it and puts those kits on. A part left out is left alone.
         pub ped_look: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, look: Str) -> i32,
+
+        // ---- 1.7 ----
+        /// Any thread: a ped this plugin spawned holds that weapon (the game's weapon hash, 0
+        /// unarmed). Queued to the ped's own thread; the first time it is given the guards' weapon
+        /// collections so most weapons are at hand.
+        pub ped_weapon: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, weapon: u32) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -469,6 +475,10 @@ impl Host {
     /// 1.6, not on the script thread: give a plugin ped a look (sizes and clothes).
     pub fn ped_look(&self, e: [u64; 2], look: &str) -> bool {
         unsafe { (self.a().ped_look)(self.h(), e[0], e[1], Str::new(look)) == OK }
+    }
+    /// 1.7, any thread: a plugin ped holds that weapon (0 unarmed).
+    pub fn ped_weapon(&self, e: [u64; 2], weapon: u32) -> bool {
+        unsafe { (self.a().ped_weapon)(self.h(), e[0], e[1], weapon) == OK }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

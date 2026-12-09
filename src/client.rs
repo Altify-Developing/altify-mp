@@ -108,6 +108,14 @@ impl Client {
         self.sess.send_entities(peds, vehs);
         self.flush();
     }
+    pub fn kick(&mut self, name: &str) -> Result<String, String> {
+        let slot = self.sess.slot_of(name).ok_or_else(|| format!("no player called {name}"))?;
+        if !self.sess.kick(slot) {
+            return Err("only the host can kick".into());
+        }
+        self.flush();
+        Ok(format!("{name} was removed from the party"))
+    }
     pub fn set_look(&mut self, look: &str) {
         self.sess.set_look(look);
         self.flush();

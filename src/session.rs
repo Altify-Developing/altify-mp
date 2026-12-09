@@ -333,6 +333,21 @@ impl Session {
         }
     }
 
+    /// Host: removes a player (they are told why and leave; their frames are ignored).
+    pub fn kick(&mut self, slot: u8) -> bool {
+        if self.role != Role::Host || !self.peers.get(&slot).is_some_and(|p| p.info.is_some()) {
+            return false;
+        }
+        self.send(slot, Msg::Refused { why: "kicked by the host".into() });
+        self.drop_peer(slot, true);
+        true
+    }
+
+    /// The slot of a player by name (case ignored).
+    pub fn slot_of(&self, name: &str) -> Option<u8> {
+        self.peers.iter().find(|(_, p)| p.info.as_ref().is_some_and(|r| r.name.eq_ignore_ascii_case(name.trim()))).map(|(s, _)| *s)
+    }
+
     /// Our look (sizes and clothes); sent now and to everyone who joins later.
     pub fn set_look(&mut self, look: &str) {
         if !look_ok(look) || self.own_look.as_deref() == Some(look) {
@@ -796,6 +811,19 @@ mod tests {
         room.pump(t + Duration::from_secs(6));
         assert!(room.s[0].is_closed());
         assert!(matches!(room.s[0].take_events().last(), Some(Event::Closed(w)) if w.contains("no host")));
+    }
+
+    #[test]
+    fn the_host_can_kick() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "Joe", "jason", t)], t);
+        room.pump(t);
+        let slot = room.s[0].slot_of("joe").expect("found by name");
+        assert!(room.s[0].kick(slot));
+        room.pump(t);
+        assert!(matches!(room.s[1].take_events().last(), Some(Event::Closed(w)) if w.contains("kicked")));
+        assert_eq!(room.s[0].roster().len(), 1);
+        assert!(!room.s[1].kick(0), "only the host kicks");
     }
 
     #[test]

@@ -87,6 +87,8 @@ pub struct Remote {
     walk: Walk,
     /// The outfit our puppet wears (0 none put on yet).
     outfit_applied: u32,
+    /// The weapon our puppet was given.
+    weapon_applied: Option<u32>,
     /// The car (stream id + 1) and seat our puppet was put in.
     seated_in: Option<(u16, i8)>,
     /// The player's look (sizes and clothes) and the one our puppet has.
@@ -299,6 +301,10 @@ pub enum Cmd {
     Anim(String),
     /// `/mpcar [model key]`: a car for everyone, from the host's world.
     Car(Option<u64>),
+    /// `/kick <name>` (host).
+    Kick(String),
+    /// An `/e` line the player typed (the trainer plays it here; the others see it on our puppet).
+    Emote(String),
 }
 
 pub static CMDS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -349,6 +355,14 @@ const NEUTRAL_KEY: u64 = 0x3fdc_a8bf_d9f8_00ae;
 /// Jason's story player model, by its name in the host's ped-models list (resolved on the
 /// player's machine; verified live: it spawns Jason).
 const JASON_MODEL: &str = "player_story000_01";
+
+/// The leads' model keys (Jason's story model, Lucia's), as players send them.
+const STORY_KEYS: [&str; 2] = ["fbf1dae41545b75d", "6b13b6b43f959856"];
+
+/// A story character's model ("jason" or a lead's key): heavy, capped.
+fn is_story(model: &str) -> bool {
+    model == crate::DEFAULT_MODEL || STORY_KEYS.contains(&model)
+}
 
 /// What "jason" spawns as: the `jason_key` setting (hex), else Jason's model name.
 fn jason_model(h: &Host) -> String {
@@ -737,6 +751,10 @@ pub struct Worker {
     last_redraw: Instant,
     last_look: Option<Instant>,
     room: String,
+    /// A skin was picked (/skin or the saved one for this world): the real model is not sent.
+    skin_chosen: bool,
+    /// The model key sent as our skin (our real model).
+    sent_model: u64,
 }
 
 fn say(h: &Host, text: &str) {
@@ -751,7 +769,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new() }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0 }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -784,6 +802,12 @@ impl Worker {
             s.in_vehicle = in_vehicle;
             (s.own, if role == Role::Host { s.snapshot.take() } else { None }, s.world_now)
         });
+        // our real model (Jason, Lucia, a Play-as body) as our skin, unless one was chosen
+        let real = with(|s| s.own_model_key);
+        if !self.skin_chosen && real != 0 && real != self.sent_model {
+            self.sent_model = real;
+            let _ = c.set_skin(&format!("{real:016x}"));
+        }
         // our look, every few seconds: sent when it changed
         if self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
             self.last_look = Some(now);
@@ -878,7 +902,19 @@ impl Worker {
                     }
                 }
             }
-            Cmd::Skin(model) => self.skin(h, &model),
+            Cmd::Skin(model) => {
+                self.skin_chosen = true;
+                self.skin(h, &model)
+            }
+            Cmd::Kick(name) => match self.client.as_mut() {
+                Some(c) => say(h, &c.kick(&name).unwrap_or_else(|e| e)),
+                None => say(h, "not in a world"),
+            },
+            Cmd::Emote(name) => {
+                if let Some(c) = self.client.as_mut() {
+                    let _ = c.set_anim(&name);
+                }
+            }
             Cmd::Car(model) => {
                 let Some(c) = self.client.as_mut() else { return say(h, "not in a world") };
                 let own = with(|s| s.own);
@@ -922,8 +958,11 @@ impl Worker {
         });
         // a HUD layer: drawn over the game only where we show something
         h.overlay_layer(OVERLAY_HUD);
-        // the skin we used last time in this world
+        // the skin we used last time in this world (else our real model is sent)
+        self.skin_chosen = false;
+        self.sent_model = 0;
         if let Some(m) = h.setting(&skin_key(&self.room)).filter(|m| crate::proto::ident_ok(m)) {
+            self.skin_chosen = true;
             self.skin(h, &m);
         }
     }
@@ -971,7 +1010,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -1070,12 +1109,12 @@ impl Worker {
             // spawn falls back to the neutral person
             // Jason is a story character, heavy for the game (the trainer allows 5 near at once;
             // 7 at once crashed the game in a soak): past MAX_STORY_PUPPETS, the neutral person
-            let jasons = with(|s| s.players.iter().filter(|(k, r)| **k != slot && matches!(r.puppet, Puppet::Live(_)) && r.puppet_model == crate::DEFAULT_MODEL).count());
+            let jasons = with(|s| s.players.iter().filter(|(k, r)| **k != slot && matches!(r.puppet, Puppet::Live(_)) && is_story(&r.puppet_model)).count());
             // the `story_puppets` setting overrides the cap (crash tests)
             let cap = h.setting("story_puppets").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(MAX_STORY_PUPPETS);
             let name = match model.as_str() {
                 crate::DEFAULT_MODEL if jasons < cap => jason_model(h),
-                crate::DEFAULT_MODEL => format!("{NEUTRAL_KEY:016x}"),
+                m if is_story(m) && jasons >= cap => format!("{NEUTRAL_KEY:016x}"),
                 _ => model.clone(),
             };
             let mut got = h.spawn_ped(&name, p.pos, p.heading);
@@ -1089,6 +1128,7 @@ impl Worker {
                     r.anim_applied.clear();
                     r.outfit_applied = 0;
                     r.look_applied.clear();
+                    r.weapon_applied = None;
                     None
                 }
                 None => got.ok(), // left meanwhile
@@ -1158,6 +1198,19 @@ impl Worker {
         });
         if let Some((e, Some((car, seat)))) = ride {
             h.ped_seat(e, car, i32::from(seat));
+        }
+        // weapons: a puppet holds what its player holds
+        let arm = with(|s| {
+            s.players.values_mut().find_map(|r| match (r.puppet, r.last.map(|l| l.weapon)) {
+                (Puppet::Live(e), Some(w)) if Some(w) != r.weapon_applied => {
+                    r.weapon_applied = Some(w);
+                    Some((e, w))
+                }
+                _ => None,
+            })
+        });
+        if let Some((e, w)) = arm {
+            h.ped_weapon(e, w);
         }
         // looks: a puppet gets its player's sizes and clothes (one per step, it blocks a while)
         let look = with(|s| {

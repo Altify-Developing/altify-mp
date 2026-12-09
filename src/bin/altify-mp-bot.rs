@@ -211,6 +211,7 @@ impl Person {
 }
 
 fn joiner(o: Opts, k: usize, t0: Instant) {
+    BOT_K.with(|c| c.set(k));
     let end = t0 + Duration::from_secs(o.secs);
     let Some(mut c) = connect(&o, t0) else { return };
     let mut host_pos: Option<[f32; 3]> = None;
@@ -267,7 +268,6 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                         let mut r = RIDE.lock().unwrap();
                         if r.0 == 0 {
                             *r = (car.id + 1, 0);
-                            log(&o.name, t0, &format!("riding streamed car {} in seat 0", car.id));
                         }
                     }
                     drivers.extend(v.iter().filter(|p| p.driver != NO_DRIVER).map(|p| p.id));
@@ -496,11 +496,17 @@ fn bot_outfit() -> u32 {
 /// The streamed car the bot rides (id + 1, seat), from BOT_RIDE_MODEL.
 static RIDE: std::sync::Mutex<(u16, i8)> = std::sync::Mutex::new((0, -1));
 
+thread_local! {
+    /// The bot's number in its swarm (its seat in a shared car: 0, 1, 2, ...).
+    static BOT_K: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// BOT_RIDE=<stream id>,<seat>: the bot says it sits in that streamed car (riding tests).
 fn bot_ride() -> (u16, i8) {
     let r = *RIDE.lock().unwrap();
     if r.0 != 0 {
-        return r;
+        // a seat each: bot 1 seat 0 (front passenger), bot 2 seat 1, ...
+        return (r.0, (BOT_K.with(|k| k.get()).max(1) as i8 - 1) % 7);
     }
     std::env::var("BOT_RIDE").ok().and_then(|v| {
         let (a, b) = v.split_once(',')?;

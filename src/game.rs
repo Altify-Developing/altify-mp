@@ -82,6 +82,11 @@ const SHOT_EVERY: Duration = Duration::from_millis(110);
 const FIRE_POSE: Duration = Duration::from_millis(350);
 const PUPPET_SHOT_EVERY: Duration = Duration::from_millis(80);
 const MAX_SHOTS_DUE: u8 = 10;
+/// While a puppet has shots to fire, its standing aim is given again only when the point moved
+/// this far (m) or after this long. Every aiming order starts the game's aiming task over, and a
+/// task that has just started does not fire: the shot itself goes to the newest point anyway.
+const AIM_MOVE_FIRING: f32 = 6.0;
+const AIM_AGAIN_FIRING: Duration = Duration::from_millis(3000);
 /// A puppet aims only while its player moves slower than this (m/s) and it is not this far (m)
 /// behind.
 const AIM_MAX_SPEED: f32 = 2.6;
@@ -142,6 +147,9 @@ pub struct Remote {
     /// Shots our puppet fired (for /mpdebug); ticks the game said the puppet itself was shooting,
     /// and ticks a bullet was in the air near it (testing, counted while it aims).
     pub shots_fired: u32,
+    /// Shots the trainer did not take yet (asked again), and shots given up (the weapon was down).
+    pub shots_refused: u32,
+    pub shots_forgot: u32,
     pub seen_shooting: u32,
     pub seen_bullets: u32,
     /// The vehicle puppet's last placed spot and time, and since the last /mpdebug the worst
@@ -414,6 +422,17 @@ fn clock_ms(now: Instant) -> u32 {
 
 /// `snap_log=1` in the settings: every snap of a puppet on foot is logged with its numbers (testing).
 static SNAP_LOG: AtomicBool = AtomicBool::new(false);
+/// `shot_gap_ms` in the settings (testing): how far apart a puppet fires its waiting shots.
+static SHOT_GAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PUPPET_SHOT_EVERY.as_millis() as u32);
+
+fn shot_gap() -> Duration {
+    Duration::from_millis(u64::from(SHOT_GAP_MS.load(Ordering::Relaxed)))
+}
+
+/// The `shot_gap_ms` setting: 40 to 1000 ms, else the default.
+fn shot_gap_setting(v: Option<&str>) -> u32 {
+    v.and_then(|v| v.trim().parse::<u32>().ok()).filter(|ms| (40..=1000).contains(ms)).unwrap_or(PUPPET_SHOT_EVERY.as_millis() as u32)
+}
 
 /// Whether we are in someone else's world: read on every script frame, before any lock.
 static JOINED: AtomicBool = AtomicBool::new(false);
@@ -697,6 +716,8 @@ pub fn tick(h: &Host) {
                 // getting out of a car: the game's leave task runs, not ours
             } else {
                 r.leaving = None;
+                // the shots first: the aim below is not given again under a shot that waits
+                count_shots(r);
                 aim_puppet(h, e, r, now);
                 shoot_puppet(h, e, r, now);
                 if r.aim_applied.is_some() {
@@ -789,13 +810,14 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     // player's (it pauses at every new order), so a puppet that kept it up would trail its player
     let moving = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_STAND_SPEED);
     let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0 && !running && (!moving || l.aim == 2)).map(|l| (l.aim_at, l.aim == 2));
+    let firing = r.shots_due > 0 || r.shot_last.is_some_and(|at| now.duration_since(at) < FIRE_POSE);
     let again = match (want, r.aim_applied) {
         (None, None) => false,
         (None, Some(_)) | (Some(_), None) => true,
         // a walking puppet's aim is carried by its move orders: only a clear change is sent
-        (Some((p, f)), Some((q, g))) => {
+        (Some((p, _)), Some((q, _))) => {
             let moved = (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2]);
-            if r.walk.pace == 0 { f != g || moved > AIM_MOVE || r.aim_at.is_none_or(|t| now.duration_since(t) > AIM_AGAIN) } else { moved > AIM_MOVE_WALKING }
+            if r.walk.pace == 0 { aim_again_standing(moved, r.aim_at.map(|t| now.duration_since(t)), firing) } else { moved > AIM_MOVE_WALKING }
         }
     };
     let switched = want.is_some() != r.aim_applied.is_some();
@@ -817,39 +839,85 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     }
 }
 
-/// Script thread: the puppet fires the shots its player fired since the last state: the game's
-/// own shot from the puppet's weapon (host API 1.9), one per shot counted, a little apart. The
+/// Whether a standing puppet's aim is given again: its point moved `moved` m since the aim was
+/// last given, `since` ago. The firing flag alone is no reason (the aiming task ignores it, and
+/// it flips at the start and the end of every burst), and while shots wait the aim is left alone
+/// unless it is far off: a fresh aiming task swallowed the shots given right after it.
+fn aim_again_standing(moved: f32, since: Option<Duration>, firing: bool) -> bool {
+    let (far, old) = if firing { (AIM_MOVE_FIRING, AIM_AGAIN_FIRING) } else { (AIM_MOVE, AIM_AGAIN) };
+    moved > far || since.is_none_or(|d| d > old)
+}
+
+/// The shots our puppet owes after its player's count went from `seen` to `now_count`: the old
+/// debt plus the new shots, at most MAX_SHOTS_DUE. A jump back or a long gap is not a burst to
+/// replay.
+fn shots_owed(due: u8, seen: Option<u8>, now_count: u8) -> u8 {
+    match seen.map(|s| now_count.wrapping_sub(s)) {
+        Some(n) if n <= 40 => due.saturating_add(n).min(MAX_SHOTS_DUE),
+        _ => due,
+    }
+}
+
+/// Script thread: counts the shots the player fired since the last state we looked at.
+fn count_shots(r: &mut Remote) {
+    let Some(l) = r.last else { return };
+    r.shots_due = shots_owed(r.shots_due, r.shots_seen, l.shots);
+    r.shots_seen = Some(l.shots);
+}
+
+/// What to do with a puppet's waiting shots this tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShotStep {
+    /// Nothing to fire, the last shot was a moment ago, or the aim is not ready yet.
+    Wait,
+    /// Not armed or not aiming: the shots are given up, not saved up.
+    Forget,
+    Fire,
+}
+
+/// `since_shot`: since the last shot (or try); `aiming`: the puppet was told to aim and its
+/// player is armed; `raised`, `given`: since the weapon first came up and since the aim was last
+/// given. The aiming task has to be running before it can fire, after every aiming order and not
+/// only the first.
+fn shot_step(due: u8, since_shot: Option<Duration>, gap: Duration, aiming: bool, raised: Option<Duration>, given: Option<Duration>) -> ShotStep {
+    if due == 0 || since_shot.is_some_and(|d| d < gap) {
+        ShotStep::Wait
+    } else if !aiming {
+        ShotStep::Forget
+    } else if raised.is_none_or(|d| d < AIM_SETTLE) || given.is_none_or(|d| d < AIM_SETTLE) {
+        ShotStep::Wait
+    } else {
+        ShotStep::Fire
+    }
+}
+
+/// Script thread: the puppet fires the shots its player fired (`count_shots`): the game's own
+/// shot from the puppet's weapon (host API 1.9), one per shot counted, a little apart. The
 /// bullets are harmless: hits are decided in the shooter's own world and travel as hit messages.
 /// A puppet shoots only while it aims, so a shot waits until the aim was given a moment ago.
 fn shoot_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     let Some(l) = r.last else { return };
-    match r.shots_seen {
-        Some(seen) if seen != l.shots => {
-            let n = l.shots.wrapping_sub(seen);
-            // a jump back or a long gap is not a burst to replay
-            if n <= 40 {
-                r.shots_due = r.shots_due.saturating_add(n).min(MAX_SHOTS_DUE);
-            }
-            r.shots_seen = Some(l.shots);
+    let ago = |at: Option<Instant>| at.map(|at| now.duration_since(at));
+    let aim = r.aim_applied.filter(|_| l.weapon != 0);
+    match shot_step(r.shots_due, ago(r.shot_last), shot_gap(), aim.is_some(), ago(r.aim_since), ago(r.aim_at)) {
+        ShotStep::Wait => {}
+        ShotStep::Forget => {
+            r.shots_forgot += u32::from(r.shots_due);
+            r.shots_due = 0;
         }
-        None => r.shots_seen = Some(l.shots),
-        _ => {}
-    }
-    if r.shots_due == 0 || r.shot_last.is_some_and(|at| now.duration_since(at) < PUPPET_SHOT_EVERY) {
-        return;
-    }
-    // not armed or not aiming any more: the shots are forgotten, not saved up
-    let Some((aim, _)) = r.aim_applied.filter(|_| l.weapon != 0) else {
-        r.shots_due = 0;
-        return;
-    };
-    if r.aim_since.is_none_or(|at| now.duration_since(at) < AIM_SETTLE) {
-        return;
-    }
-    r.shots_due -= 1;
-    r.shot_last = Some(now);
-    if h.ped_shoot(e, aim) {
-        r.shots_fired += 1;
+        ShotStep::Fire => {
+            r.shot_last = Some(now);
+            // at where the player aims now (the aim order itself may be a little older)
+            let at = if l.aim != 0 { l.aim_at } else { aim.map_or(l.aim_at, |a| a.0) };
+            // a shot the trainer did not take (its few places for this puppet are full) stays
+            // owed and is asked for again: it used to be counted off and lost
+            if h.ped_shoot(e, at) {
+                r.shots_due -= 1;
+                r.shots_fired += 1;
+            } else {
+                r.shots_refused += 1;
+            }
+        }
     }
 }
 
@@ -1346,6 +1414,7 @@ impl Worker {
         self.was_ready = false;
         JOINED.store(role == Role::Joiner, Ordering::Relaxed);
         SNAP_LOG.store(h.setting("snap_log").is_some_and(|v| v.trim() == "1"), Ordering::Relaxed);
+        SHOT_GAP_MS.store(shot_gap_setting(h.setting("shot_gap_ms").as_deref()), Ordering::Relaxed);
         with(|s| {
             s.role = Some(role);
             s.my_name = name;
@@ -1437,7 +1506,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));
@@ -1868,7 +1937,7 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
         }
         s.players.values_mut().for_each(|r| r.car_lurch = 0.0);
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
@@ -1945,6 +2014,56 @@ mod tests {
         assert_eq!(snap_at(40.0), 12.0, "never more than 12 m");
         // and it runs faster to close the gap
         assert!(catch_up(2.0, 3.0) > 2.9 && catch_up(1.0, 0.5) == 1.0);
+    }
+
+    #[test]
+    fn a_refused_or_early_shot_stays_owed() {
+        let ms = Duration::from_millis;
+        let gap = PUPPET_SHOT_EVERY;
+        let ready = Some(ms(1000));
+        // nothing owed, or the last shot was a moment ago
+        assert_eq!(shot_step(0, None, gap, true, ready, ready), ShotStep::Wait);
+        assert_eq!(shot_step(3, Some(ms(20)), gap, true, ready, ready), ShotStep::Wait);
+        // the weapon just came up, or the aim was just given again: the shot waits, it is not lost
+        assert_eq!(shot_step(3, None, gap, true, Some(ms(100)), Some(ms(100))), ShotStep::Wait);
+        assert_eq!(shot_step(3, None, gap, true, ready, Some(ms(100))), ShotStep::Wait, "an aim given again starts the task over");
+        assert_eq!(shot_step(3, Some(gap), gap, true, ready, Some(AIM_SETTLE)), ShotStep::Fire);
+        // not aiming: given up
+        assert_eq!(shot_step(3, None, gap, false, None, None), ShotStep::Forget);
+    }
+
+    #[test]
+    fn shots_are_counted_from_the_players_counter() {
+        assert_eq!(shots_owed(0, None, 7), 0, "the first state seen is where the count starts");
+        assert_eq!(shots_owed(0, Some(7), 7), 0);
+        assert_eq!(shots_owed(1, Some(7), 9), 3, "states lost in between do not lose their shots");
+        assert_eq!(shots_owed(0, Some(250), 3), 9, "the counter wraps");
+        assert_eq!(shots_owed(8, Some(0), 5), MAX_SHOTS_DUE);
+        assert_eq!(shots_owed(2, Some(100), 20), 2, "a jump is not a burst to replay");
+    }
+
+    #[test]
+    fn a_firing_puppet_keeps_its_aim_order() {
+        let ms = Duration::from_millis;
+        // not firing: a metre of movement or 700 ms
+        assert!(aim_again_standing(1.5, Some(ms(100)), false));
+        assert!(aim_again_standing(0.0, Some(ms(800)), false));
+        assert!(!aim_again_standing(0.5, Some(ms(100)), false));
+        // firing: the same changes leave the running aiming task alone
+        assert!(!aim_again_standing(1.5, Some(ms(100)), true));
+        assert!(!aim_again_standing(0.0, Some(ms(800)), true));
+        assert!(aim_again_standing(AIM_MOVE_FIRING + 0.1, Some(ms(100)), true), "a clearly new target");
+        assert!(aim_again_standing(0.0, Some(AIM_AGAIN_FIRING + ms(1)), true));
+        assert!(aim_again_standing(0.0, None, true));
+    }
+
+    #[test]
+    fn the_shot_gap_setting_has_limits() {
+        let d = PUPPET_SHOT_EVERY.as_millis() as u32;
+        assert_eq!(shot_gap_setting(None), d);
+        assert_eq!(shot_gap_setting(Some(" 150 ")), 150);
+        assert_eq!(shot_gap_setting(Some("5")), d);
+        assert_eq!(shot_gap_setting(Some("fast")), d);
     }
 
     #[test]

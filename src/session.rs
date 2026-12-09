@@ -82,6 +82,8 @@ pub enum Event {
     Peds(Vec<EntPed>),
     Vehs(Vec<EntVeh>),
     Request { slot: u8, req: Request },
+    /// A player's look changed (sizes and clothes).
+    Look { slot: u8, look: String },
     /// Someone hit our puppet in their world: our player takes `amount`.
     Hurt { by: u8, amount: u16, weapon: u32 },
     /// Not fatal (a refused frame, a second host).
@@ -102,11 +104,13 @@ struct Peer {
     misc: Bucket,
     states: Bucket,
     hits: Bucket,
+    /// Host: the player's last look, for newcomers.
+    look: Option<String>,
 }
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now) }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None }
     }
 }
 
@@ -125,6 +129,7 @@ pub struct Session {
     /// Relay slots present, with what we know of them.
     peers: BTreeMap<u8, Peer>,
     own: Option<PlayerState>,
+    own_look: Option<String>,
     started: Instant,
     last_hello: Option<Instant>,
     last_states: Instant,
@@ -163,6 +168,7 @@ impl Session {
             counter: 0,
             peers: BTreeMap::new(),
             own: None,
+            own_look: None,
             started: now,
             last_hello: None,
             last_states: now,
@@ -324,6 +330,25 @@ impl Session {
         }
         for c in vehs.chunks(MAX_ENTS_PER_FRAME).take(MAX_VEHS.div_ceil(MAX_ENTS_PER_FRAME)) {
             self.send(BROADCAST, Msg::Vehs(c.to_vec()));
+        }
+    }
+
+    /// Our look (sizes and clothes); sent now and to everyone who joins later.
+    pub fn set_look(&mut self, look: &str) {
+        if !look_ok(look) || self.own_look.as_deref() == Some(look) {
+            return;
+        }
+        self.own_look = Some(look.to_string());
+        if !self.ready {
+            return;
+        }
+        match (self.role, self.host) {
+            (Role::Host, _) => {
+                let slot = self.me.unwrap_or(0);
+                self.send(BROADCAST, Msg::LookOf { slot, look: look.to_string() });
+            }
+            (Role::Joiner, Some(h)) => self.send(h, Msg::Look { look: look.to_string() }),
+            _ => {}
         }
     }
 
@@ -522,6 +547,11 @@ impl Session {
                 let roster = self.roster();
                 self.send(from, Msg::Welcome { roster });
                 self.send(BROADCAST, Msg::PeerJoin(r.clone()));
+                // everyone's look so far, ours included
+                let looks: Vec<(u8, String)> = self.peers.iter().filter_map(|(s, p)| Some((*s, p.look.clone()?))).chain(self.own_look.clone().map(|l| (self.me.unwrap_or(0), l))).collect();
+                for (slot, look) in looks {
+                    self.send(from, Msg::LookOf { slot, look });
+                }
                 self.events.push(Event::Joined(r));
             }
             Msg::Join { .. } => {
@@ -562,6 +592,13 @@ impl Session {
             Msg::Request(req) => {
                 if p.misc.take(now) {
                     self.events.push(Event::Request { slot: from, req });
+                }
+            }
+            Msg::Look { look } => {
+                if p.misc.take(now) {
+                    p.look = Some(look.clone());
+                    self.events.push(Event::Look { slot: from, look: look.clone() });
+                    self.send(BROADCAST, Msg::LookOf { slot: from, look });
                 }
             }
             Msg::Hit { target, amount, weapon } => {
@@ -608,6 +645,9 @@ impl Session {
                 if !self.ready {
                     self.ready = true;
                     self.events.push(Event::Ready { slot: me });
+                    if let (Some(l), Some(h)) = (self.own_look.clone(), self.host) {
+                        self.send(h, Msg::Look { look: l });
+                    }
                 }
             }
             Msg::Refused { why } => self.close(&format!("the host refused: {why}")),
@@ -638,6 +678,7 @@ impl Session {
             }
             Msg::World { hour, minute, second, weather } => self.events.push(Event::World { hour, minute, second, weather }),
             Msg::HitYou { by, amount, weapon } if by != self.me.unwrap_or(u8::MAX) => self.events.push(Event::Hurt { by, amount, weapon }),
+            Msg::LookOf { slot, look } if Some(slot) != self.me => self.events.push(Event::Look { slot, look }),
             Msg::Peds(v) => self.events.push(Event::Peds(v)),
             Msg::Vehs(v) => self.events.push(Event::Vehs(v)),
             Msg::Bye => self.close("the host closed the world"),
@@ -755,6 +796,21 @@ mod tests {
         room.pump(t + Duration::from_secs(6));
         assert!(room.s[0].is_closed());
         assert!(matches!(room.s[0].take_events().last(), Some(Event::Closed(w)) if w.contains("no host")));
+    }
+
+    #[test]
+    fn looks_reach_everyone_and_newcomers() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.s[0].set_look("S=7/5;K=1:2");
+        room.pump(t);
+        assert!(room.s[1].take_events().contains(&Event::Look { slot: 0, look: "S=7/5;K=1:2".into() }), "a newcomer gets the host's look");
+        room.s[1].set_look("K=3:4");
+        room.pump(t);
+        assert!(room.s[0].take_events().contains(&Event::Look { slot: 1, look: "K=3:4".into() }));
+        room.s[1].set_look("K=<script>");
+        room.pump(t);
+        assert!(!room.s[0].take_events().iter().any(|e| matches!(e, Event::Look { .. })), "bad text never sent");
     }
 
     #[test]

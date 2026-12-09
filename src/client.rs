@@ -108,6 +108,10 @@ impl Client {
         self.sess.send_entities(peds, vehs);
         self.flush();
     }
+    pub fn set_look(&mut self, look: &str) {
+        self.sess.set_look(look);
+        self.flush();
+    }
     pub fn report_hit(&mut self, target: u8, amount: u16, weapon: u32) {
         self.sess.report_hit(target, amount, weapon);
         self.flush();

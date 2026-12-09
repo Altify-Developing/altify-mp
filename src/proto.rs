@@ -144,6 +144,18 @@ pub enum Msg {
     Hit { target: u8, amount: u16, weapon: u32 },
     /// Host to a player: `by` hit you for `amount`.
     HitYou { by: u8, amount: u16, weapon: u32 },
+    /// Joiner to host: my look (body and face sizes, worn kits: `S=...;K=...`).
+    Look { look: String },
+    /// Host to all: the look of `slot`.
+    LookOf { slot: u8, look: String },
+}
+
+/// Longest look text (sizes and up to 96 kits).
+pub const MAX_LOOK: usize = 2048;
+
+/// A look holds only hex digits and the separators of `S=<sizes>;K=<kit:var,...>`.
+pub fn look_ok(s: &str) -> bool {
+    s.len() <= MAX_LOOK && s.bytes().all(|b| b.is_ascii_hexdigit() || b"SK=;:,/".contains(&b))
 }
 
 /// Most health one reported hit may take.
@@ -189,6 +201,12 @@ impl W {
         }
         self.u8(end as u8);
         self.0.extend_from_slice(&s.as_bytes()[..end]);
+    }
+    /// A long text: u16 length (cut to `max`, ASCII only).
+    fn str16(&mut self, s: &str, max: usize) {
+        let s = &s.as_bytes()[..s.len().min(max)];
+        self.u16(s.len() as u16);
+        self.0.extend_from_slice(s);
     }
     fn state(&mut self, s: &PlayerState) {
         self.v3(s.pos);
@@ -328,6 +346,15 @@ pub fn encode(e: &Envelope) -> Vec<u8> {
             w.u16(*amount);
             w.u32(*weapon);
         }
+        Msg::Look { look } => {
+            w.u8(22);
+            w.str16(look, MAX_LOOK);
+        }
+        Msg::LookOf { slot, look } => {
+            w.u8(23);
+            w.u8(*slot);
+            w.str16(look, MAX_LOOK);
+        }
         Msg::HitYou { by, amount, weapon } => {
             w.u8(21);
             w.u8(*by);
@@ -417,6 +444,14 @@ impl<'a> R<'a> {
         };
         if ok { Ok(s.to_string()) } else { Err(Bad("characters")) }
     }
+    fn look(&mut self) -> Result<String, Bad> {
+        let n = usize::from(self.u16()?);
+        if n > MAX_LOOK {
+            return Err(Bad("long string"));
+        }
+        let s = std::str::from_utf8(self.take(n)?).map_err(|_| Bad("utf8"))?;
+        if look_ok(s) { Ok(s.to_string()) } else { Err(Bad("characters")) }
+    }
     fn name(&mut self) -> Result<String, Bad> {
         self.str(MAX_NAME, Text::Free, false)
     }
@@ -485,6 +520,8 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
             _ => return Err(Bad("request")),
         },
         19 => Msg::Bye,
+        22 => Msg::Look { look: r.look()? },
+        23 => Msg::LookOf { slot: r.slot()?, look: r.look()? },
         20 | 21 => {
             let (slot, amount, weapon) = (r.slot()?, r.u16()?, r.u32()?);
             if amount == 0 || amount > MAX_HIT {
@@ -532,6 +569,8 @@ mod tests {
             Msg::Bye,
             Msg::Hit { target: 0, amount: 25, weapon: 7 },
             Msg::HitYou { by: 3, amount: 1000, weapon: 0 },
+            Msg::Look { look: format!("S=7444/5555;K={}", vec!["1a:2"; 96].join(",")) },
+            Msg::LookOf { slot: 2, look: "K=".into() },
         ]
     }
 
@@ -585,6 +624,7 @@ mod tests {
         assert_eq!(with(Msg::Request(Request::SpawnCar { model: 1, pos: [0.0; 3], heading: 0.0 }), |b| b[H + 1] = 2), Err(Bad("request")));
         assert_eq!(decode(&vec![0; MAX_PLAIN + 1]), Err(Bad("too big")));
         assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&0u16.to_le_bytes())), Err(Bad("hit")), "no damage");
+        assert_eq!(with(Msg::Look { look: "K=1:1".into() }, |b| b[H + 3] = b'<'), Err(Bad("characters")), "look text checked");
         assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&5000u16.to_le_bytes())), Err(Bad("hit")), "too much");
     }
 

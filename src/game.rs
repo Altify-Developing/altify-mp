@@ -38,6 +38,8 @@ const PED_DENSITY: [u64; 3] = [0x20E1_0293_D13A_DD21, 0x1DF5_91DA_54F2_AAC0, 0x5
 const TRAFFIC_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB, 0x48E2_4B32_73B0_167D];
 
 const STATE_EVERY: Duration = Duration::from_millis(50);
+/// How often our look (sizes and clothes) is read for changes.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
 /// The script-thread tick runs at most this often.
 const TICK_EVERY: Duration = Duration::from_millis(9);
 /// Players nearer than this (m) to an earlier one add no scan of their own; the radius grows by it.
@@ -85,6 +87,9 @@ pub struct Remote {
     walk: Walk,
     /// The outfit our puppet wears (0 none put on yet).
     outfit_applied: u32,
+    /// The player's look (sizes and clothes) and the one our puppet has.
+    look: String,
+    look_applied: String,
     /// The puppet's full health (read once), and whether it was laid down for a dead player.
     health_base: Option<u32>,
     dead: bool,
@@ -712,6 +717,7 @@ pub struct Worker {
     last_state: Instant,
     last_world: Instant,
     last_redraw: Instant,
+    last_look: Option<Instant>,
     room: String,
 }
 
@@ -727,7 +733,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), room: String::new() }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new() }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -760,6 +766,13 @@ impl Worker {
             s.in_vehicle = in_vehicle;
             (s.own, if role == Role::Host { s.snapshot.take() } else { None }, s.world_now)
         });
+        // our look, every few seconds: sent when it changed
+        if self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
+            self.last_look = Some(now);
+            if let Some(l) = h.player_look() {
+                c.set_look(&l);
+            }
+        }
         if now.duration_since(self.last_state) >= STATE_EVERY
             && let Some(o) = own
         {
@@ -940,7 +953,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new() });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -993,6 +1006,11 @@ impl Worker {
             Event::Request { slot, req: crate::proto::Request::SpawnCar { model, pos, heading } } => {
                 say(h, &format!("{} asked for a car", s.players.get(&slot).map_or("someone", |r| r.name.as_str())));
                 s.car_requests.push((model, pos, heading));
+            }
+            Event::Look { slot, look } => {
+                if let Some(r) = s.players.get_mut(&slot) {
+                    r.look = look;
+                }
             }
             Event::Hurt { by, amount, .. } => {
                 s.pending_hurt += u32::from(amount);
@@ -1050,6 +1068,7 @@ impl Worker {
                     r.puppet_model = model.clone();
                     r.anim_applied.clear();
                     r.outfit_applied = 0;
+                    r.look_applied.clear();
                     None
                 }
                 None => got.ok(), // left meanwhile
@@ -1089,6 +1108,19 @@ impl Worker {
                     h.delete_entity(e);
                 }
             }
+        }
+        // looks: a puppet gets its player's sizes and clothes (one per step, it blocks a while)
+        let look = with(|s| {
+            s.players.values_mut().find_map(|r| match r.puppet {
+                Puppet::Live(e) if !r.look.is_empty() && r.look != r.look_applied => {
+                    r.look_applied = r.look.clone();
+                    Some((e, r.look.clone()))
+                }
+                _ => None,
+            })
+        });
+        if let Some((e, l)) = look {
+            h.ped_look(e, &l);
         }
         // outfits: a puppet wears what its player wears (one change per step, it blocks a while)
         let dress = with(|s| {

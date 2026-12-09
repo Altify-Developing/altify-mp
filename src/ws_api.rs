@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 5;
+    pub const ABI_MINOR: u32 = 6;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -212,6 +212,16 @@ pub mod abi {
         /// Not on the script thread: dresses a ped this plugin spawned in an outfit (the game's
         /// outfit hash, as GET_EQUIPPED_OUTFIT_FOR_PED gives it).
         pub ped_outfit: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, outfit: u32) -> i32,
+
+        // ---- 1.6 ----
+        /// Not on the script thread: the player's look to `sink`, as `S=<sizes>;K=<kits>`: the
+        /// body and face slider code (bodyscale) and the worn kits `kit:variant,...` (hex), body
+        /// parts left out (so clothes taken off are simply missing).
+        pub player_look: unsafe extern "C" fn(h: *mut c_void, sink: Sink, ctx: *mut c_void) -> i32,
+        /// Not on the script thread: gives a ped this plugin spawned a look in that form. `S=`
+        /// sets its own body and face sizes (other peds of the model keep theirs), `S=` empty takes
+        /// them away; `K=` undresses it and puts those kits on. A part left out is left alone.
+        pub ped_look: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, look: Str) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -449,6 +459,16 @@ impl Host {
     /// 1.5, not on the script thread: dress a plugin ped in an outfit hash.
     pub fn ped_outfit(&self, e: [u64; 2], outfit: u32) -> bool {
         unsafe { (self.a().ped_outfit)(self.h(), e[0], e[1], outfit) == OK }
+    }
+    /// 1.6, not on the script thread: the player's look (`S=<sizes>;K=<kits>`).
+    pub fn player_look(&self) -> Option<String> {
+        let mut ok = false;
+        let v = collect(|s, c| ok = unsafe { (self.a().player_look)(self.h(), s, c) } == OK);
+        ok.then_some(v)
+    }
+    /// 1.6, not on the script thread: give a plugin ped a look (sizes and clothes).
+    pub fn ped_look(&self, e: [u64; 2], look: &str) -> bool {
+        unsafe { (self.a().ped_look)(self.h(), e[0], e[1], Str::new(look)) == OK }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

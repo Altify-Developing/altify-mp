@@ -126,7 +126,11 @@ fn main() {
 
 fn connect(o: &Opts, t0: Instant) -> Option<Client> {
     match Client::join(&o.pass, &o.name, "jason", &o.cfg, o.lan_port, o.addr) {
-        Ok(c) => {
+        Ok(mut c) => {
+            // BOT_LOOK=<look>: the sizes and clothes the bot says it has (look tests)
+            if let Ok(l) = std::env::var("BOT_LOOK") {
+                c.set_look(&l);
+            }
             log(&o.name, t0, &format!("dialing ({})", c.found_by));
             Some(c)
         }
@@ -246,6 +250,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 Event::Joined(r) => log(&o.name, t0, &format!("{} joined ({})", r.name, r.model)),
                 Event::Left { name, .. } => log(&o.name, t0, &format!("{name} left")),
                 Event::Hurt { by, amount, .. } => log(&o.name, t0, &format!("hit by #{by} for {amount}")),
+                Event::Look { slot, look } => log(&o.name, t0, &format!("look of #{slot}: {} ({} bytes)", &look[..look.len().min(60)], look.len())),
                 Event::World { hour, minute, weather, .. } => {
                     if stats.1.is_multiple_of(30) {
                         log(&o.name, t0, &format!("world {hour:02}:{minute:02} weather {weather:08x}"));

@@ -1,0 +1,146 @@
+//! One player in one world: the pass keys, the transport (net.rs), the LAN responder or probe
+//! (lan.rs) and the session (session.rs), driven by `poll` from one thread.
+//!
+//! Join order: a typed `ip:port` first; else the LAN / VPN probe (about 2 s); then iroh's own
+//! lookups (n0 DNS / pkarr, mainline DHT, mDNS), direct by hole punching, relay as the fallback.
+
+use crate::crypto::Keys;
+use crate::lan;
+use crate::net::{Link, NetConfig};
+use crate::proto::{EntPed, EntVeh, PlayerState, Request, Roster};
+use crate::session::{Event, Role, Session};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+pub struct Client {
+    sess: Session,
+    link: Option<Link>,
+    _lan: Option<lan::Responder>,
+    /// How the joiner found the host, for /players.
+    pub found_by: &'static str,
+}
+
+/// `ip`, `ip:port` (port defaults to the host port).
+pub fn parse_addr(s: &str) -> Result<SocketAddr, String> {
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    s.parse::<Ipv4Addr>().map(|ip| SocketAddr::from((ip, crate::net::DEFAULT_PORT))).map_err(|_| format!("{s} is not an IPv4 address or ip:port"))
+}
+
+impl Client {
+    pub fn host(pass: &str, name: &str, model: &str, cfg: &NetConfig, lan_port: u16) -> Result<Client, String> {
+        let keys = Keys::derive(pass)?;
+        let link = Link::host(&keys, cfg)?;
+        let lan = lan::Responder::start(keys.clone(), lan_port, link.local_port).ok();
+        let sess = Session::new(keys, Role::Host, name, model, Instant::now());
+        Ok(Client { sess, link: Some(link), _lan: lan, found_by: "host" })
+    }
+
+    pub fn join(pass: &str, name: &str, model: &str, cfg: &NetConfig, lan_port: u16, manual: Option<SocketAddr>) -> Result<Client, String> {
+        let keys = Keys::derive(pass)?;
+        let mut cfg = cfg.clone();
+        let found_by = if let Some(a) = manual {
+            cfg.direct.insert(0, a);
+            "typed address"
+        } else if let Some(a) = lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2)) {
+            cfg.direct.insert(0, SocketAddr::V4(a));
+            "LAN / VPN"
+        } else if cfg.lan_only() && cfg.direct.is_empty() {
+            return Err("no host with that pass on this network (LAN / VPN only mode: no relay and no lookups configured)".into());
+        } else {
+            "internet lookup"
+        };
+        let link = Link::join(&keys, &cfg)?;
+        let sess = Session::new(keys, Role::Joiner, name, model, Instant::now());
+        Ok(Client { sess, link: Some(link), _lan: None, found_by })
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.sess
+    }
+
+    /// Moves frames both ways and runs the timers; what happened comes back.
+    pub fn poll(&mut self, now: Instant) -> Vec<Event> {
+        if let Some(l) = &self.link {
+            for f in l.poll() {
+                self.sess.on_frame(&f, now);
+            }
+        }
+        self.sess.tick(now);
+        self.flush();
+        self.sess.take_events()
+    }
+
+    fn flush(&mut self) {
+        if let Some(l) = &self.link {
+            for f in self.sess.take_out() {
+                l.send(f);
+            }
+        }
+    }
+
+    pub fn set_state(&mut self, s: PlayerState) {
+        self.sess.set_state(s);
+        self.flush();
+    }
+    pub fn chat(&mut self, text: &str) -> Result<(), String> {
+        let r = self.sess.chat(text);
+        self.flush();
+        r
+    }
+    pub fn set_skin(&mut self, model: &str) -> Result<(), String> {
+        let r = self.sess.set_skin(model);
+        self.flush();
+        r
+    }
+    pub fn set_anim(&mut self, name: &str) -> Result<(), String> {
+        let r = self.sess.set_anim(name);
+        self.flush();
+        r
+    }
+    pub fn send_world(&mut self, h: u8, m: u8, s: u8, weather: u32) {
+        self.sess.send_world(h, m, s, weather);
+        self.flush();
+    }
+    pub fn send_entities(&mut self, peds: &[EntPed], vehs: &[EntVeh]) {
+        self.sess.send_entities(peds, vehs);
+        self.flush();
+    }
+    pub fn request(&mut self, r: Request) {
+        self.sess.request(r);
+        self.flush();
+    }
+    pub fn roster(&self) -> Vec<Roster> {
+        self.sess.roster()
+    }
+    /// Per slot: "direct", "relay" or "connecting" (the joiner sees only the host, slot 0).
+    pub fn paths(&self) -> BTreeMap<u8, &'static str> {
+        self.link.as_ref().map(Link::paths).unwrap_or_default()
+    }
+    pub fn node_id(&self) -> String {
+        self.link.as_ref().map(Link::node_id).unwrap_or_default()
+    }
+    pub fn local_port(&self) -> u16 {
+        self.link.as_ref().map_or(0, |l| l.local_port)
+    }
+
+    /// Says goodbye and shuts the network down (blocks up to about 3 s: not on the game threads).
+    pub fn leave(&mut self) {
+        self.sess.leave();
+        self.flush();
+        if let Some(l) = self.link.take() {
+            std::thread::sleep(Duration::from_millis(100));
+            l.close();
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self.link.is_some() {
+            self.leave();
+        }
+    }
+}

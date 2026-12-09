@@ -1,0 +1,729 @@
+//! One player's side of a room, without sockets: relay frames in, relay frames and events out.
+//!
+//! Slots are the relay's. The host is the authority: joiners talk only to the host, the host
+//! keeps the roster, relays chat, skins and actions, batches everyone's state and streams the
+//! world. Every frame is sealed with the pass key and carries the sender's session id and a
+//! counter that must rise, so a relay replaying old frames gets nowhere.
+
+use crate::crypto::{Keys, random_u32};
+use crate::proto::*;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+pub const BROADCAST: u8 = 0xff;
+pub const CONTROL: u8 = 0xfe;
+pub const C_YOU: u8 = 0;
+pub const C_PRESENT: u8 = 1;
+pub const C_GONE: u8 = 2;
+pub const C_FULL: u8 = 3;
+
+/// A token bucket (rate limits per peer).
+#[derive(Debug)]
+pub struct Bucket {
+    tokens: f64,
+    rate: f64,
+    burst: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    pub fn new(rate: f64, burst: f64, now: Instant) -> Self {
+        Bucket { tokens: burst, rate, burst, at: now }
+    }
+    pub fn take(&mut self, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.tokens = (self.tokens + dt * self.rate).min(self.burst);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Host,
+    Joiner,
+}
+
+#[derive(Clone, Debug)]
+pub struct Timing {
+    pub hello_every: Duration,
+    pub join_every: Duration,
+    /// A joiner gives up when no host answers in this long.
+    pub no_host: Duration,
+    /// Nothing from the host (joiner) or a joiner (host) for this long: gone.
+    pub silence: Duration,
+    pub state_every: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing { hello_every: Duration::from_secs(2), join_every: Duration::from_secs(1), no_host: Duration::from_secs(30), silence: Duration::from_secs(15), state_every: Duration::from_millis(50) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Joiner: the host took us in. Host: the room is open. `slot` is ours.
+    Ready { slot: u8 },
+    Joined(Roster),
+    Left { slot: u8, name: String },
+    Chat { slot: u8, name: String, text: String },
+    Skin { slot: u8, model: String },
+    Anim { slot: u8, name: String },
+    State { slot: u8, state: PlayerState },
+    World { hour: u8, minute: u8, second: u8, weather: u32 },
+    Peds(Vec<EntPed>),
+    Vehs(Vec<EntVeh>),
+    Request { slot: u8, req: Request },
+    /// Not fatal (a refused frame, a second host).
+    Note(String),
+    /// The session is over.
+    Closed(String),
+}
+
+#[derive(Debug)]
+struct Peer {
+    /// The sender's (session, last counter), fixed by its first good frame.
+    seen: Option<(u32, u64)>,
+    /// In the roster (host: after Join; joiner: from the host's roster).
+    info: Option<Roster>,
+    heard: Instant,
+    state: Option<PlayerState>,
+    chat: Bucket,
+    misc: Bucket,
+    states: Bucket,
+}
+
+impl Peer {
+    fn new(now: Instant) -> Self {
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now) }
+    }
+}
+
+pub struct Session {
+    keys: Keys,
+    pub role: Role,
+    pub timing: Timing,
+    name: String,
+    model: String,
+    me: Option<u8>,
+    host: Option<u8>,
+    ready: bool,
+    closed: bool,
+    sid: u32,
+    counter: u64,
+    /// Relay slots present, with what we know of them.
+    peers: BTreeMap<u8, Peer>,
+    own: Option<PlayerState>,
+    started: Instant,
+    last_hello: Option<Instant>,
+    last_states: Instant,
+    /// Frames that failed to open or parse.
+    pub refused: u32,
+    out: Vec<Vec<u8>>,
+    events: Vec<Event>,
+}
+
+/// Cleans a name for the roster: printable, trimmed, at most MAX_NAME bytes.
+pub fn clean_name(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).collect();
+    let s = s.trim();
+    let mut end = s.len().min(MAX_NAME);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let s = s[..end].trim();
+    if s.is_empty() || !text_ok(s) { "Player".into() } else { s.into() }
+}
+
+impl Session {
+    pub fn new(keys: Keys, role: Role, name: &str, model: &str, now: Instant) -> Self {
+        let model = if ident_ok(model) && model.len() <= MAX_MODEL { model.to_string() } else { crate::DEFAULT_MODEL.to_string() };
+        Session {
+            keys,
+            role,
+            timing: Timing::default(),
+            name: clean_name(name),
+            model,
+            me: None,
+            host: None,
+            ready: false,
+            closed: false,
+            sid: random_u32(),
+            counter: 0,
+            peers: BTreeMap::new(),
+            own: None,
+            started: now,
+            last_hello: None,
+            last_states: now,
+            refused: 0,
+            out: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn room(&self) -> String {
+        self.keys.room()
+    }
+    pub fn me(&self) -> Option<u8> {
+        self.me
+    }
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Everyone in the world (us included), slot order.
+    pub fn roster(&self) -> Vec<Roster> {
+        let mut v: Vec<Roster> = self.peers.values().filter_map(|p| p.info.clone()).collect();
+        if let Some(me) = self.me.filter(|_| self.ready) {
+            v.push(Roster { slot: me, name: self.name.clone(), model: self.model.clone() });
+        }
+        v.sort_by_key(|r| r.slot);
+        v
+    }
+
+    /// Frames for the relay (`[to][sealed]`).
+    pub fn take_out(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.out)
+    }
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn send(&mut self, to: u8, msg: Msg) {
+        if self.closed {
+            return;
+        }
+        self.counter += 1;
+        let plain = encode(&Envelope { session: self.sid, counter: self.counter, msg });
+        let mut f = Vec::with_capacity(plain.len() + 64);
+        f.push(to);
+        f.extend_from_slice(&self.keys.seal(&plain));
+        self.out.push(f);
+    }
+
+    fn close(&mut self, why: &str) {
+        if !self.closed {
+            self.closed = true;
+            self.events.push(Event::Closed(why.into()));
+        }
+    }
+
+    fn joined(&self) -> impl Iterator<Item = u8> + '_ {
+        self.peers.iter().filter(|p| p.1.info.is_some()).map(|p| *p.0)
+    }
+
+    fn name_of(&self, slot: u8) -> String {
+        if Some(slot) == self.me {
+            return self.name.clone();
+        }
+        self.peers.get(&slot).and_then(|p| p.info.as_ref()).map_or_else(|| format!("#{slot}"), |r| r.name.clone())
+    }
+
+    // ---- what the game sends ----
+
+    /// Our latest state; the joiner sends it at once, the host batches it.
+    pub fn set_state(&mut self, s: PlayerState) {
+        self.own = Some(s);
+        if self.role == Role::Joiner
+            && self.ready
+            && let Some(h) = self.host
+        {
+            self.send(h, Msg::State(s));
+        }
+    }
+
+    pub fn chat(&mut self, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.is_empty() || !text_ok(text) {
+            return Err("nothing to send".into());
+        }
+        if !self.ready {
+            return Err("not connected".into());
+        }
+        match (self.role, self.host) {
+            (Role::Host, _) => {
+                let slot = self.me.unwrap_or(0);
+                self.send(BROADCAST, Msg::ChatFrom { slot, text: text.into() });
+            }
+            (Role::Joiner, Some(h)) => self.send(h, Msg::Chat { text: text.into() }),
+            _ => return Err("no host".into()),
+        }
+        Ok(())
+    }
+
+    pub fn set_skin(&mut self, model: &str) -> Result<(), String> {
+        if !ident_ok(model) || model.len() > MAX_MODEL {
+            return Err("a model id is letters, digits and _".into());
+        }
+        self.model = model.into();
+        if self.ready {
+            match (self.role, self.host) {
+                (Role::Host, _) => {
+                    let slot = self.me.unwrap_or(0);
+                    self.send(BROADCAST, Msg::SkinOf { slot, model: model.into() });
+                }
+                (Role::Joiner, Some(h)) => self.send(h, Msg::Skin { model: model.into() }),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_anim(&mut self, name: &str) -> Result<(), String> {
+        if !(name.is_empty() || ident_ok(name)) || name.len() > MAX_ANIM {
+            return Err("an action name is letters, digits and _".into());
+        }
+        match (self.role, self.host) {
+            (Role::Host, _) if self.ready => {
+                let slot = self.me.unwrap_or(0);
+                self.send(BROADCAST, Msg::AnimOf { slot, name: name.into() });
+            }
+            (Role::Joiner, Some(h)) if self.ready => self.send(h, Msg::Anim { name: name.into() }),
+            _ => return Err("not connected".into()),
+        }
+        Ok(())
+    }
+
+    /// Host: the clock and weather, to everyone.
+    pub fn send_world(&mut self, hour: u8, minute: u8, second: u8, weather: u32) {
+        if self.role == Role::Host && self.ready && hour < 24 && minute < 60 && second < 60 {
+            self.send(BROADCAST, Msg::World { hour, minute, second, weather });
+        }
+    }
+
+    /// Host: the mirrored ambient world, split into frames.
+    pub fn send_entities(&mut self, peds: &[EntPed], vehs: &[EntVeh]) {
+        if self.role != Role::Host || !self.ready || self.joined().next().is_none() {
+            return;
+        }
+        for c in peds.chunks(MAX_ENTS_PER_FRAME).take(MAX_PEDS.div_ceil(MAX_ENTS_PER_FRAME)) {
+            self.send(BROADCAST, Msg::Peds(c.to_vec()));
+        }
+        for c in vehs.chunks(MAX_ENTS_PER_FRAME).take(MAX_VEHS.div_ceil(MAX_ENTS_PER_FRAME)) {
+            self.send(BROADCAST, Msg::Vehs(c.to_vec()));
+        }
+    }
+
+    /// Joiner: ask the host for something.
+    pub fn request(&mut self, req: Request) {
+        if let (Role::Joiner, Some(h), true) = (self.role, self.host, self.ready) {
+            self.send(h, Msg::Request(req));
+        }
+    }
+
+    pub fn leave(&mut self) {
+        if self.ready {
+            self.send(BROADCAST, Msg::Bye);
+        }
+        self.close("you left");
+    }
+
+    /// Timers: hellos, join retries, state batches, timeouts.
+    pub fn tick(&mut self, now: Instant) {
+        if self.closed || self.me.is_none() {
+            if !self.closed && now.duration_since(self.started) > self.timing.no_host {
+                self.close("could not reach a host with that pass");
+            }
+            return;
+        }
+        match self.role {
+            Role::Host => {
+                if self.last_hello.is_none_or(|t| now.duration_since(t) >= self.timing.hello_every) {
+                    self.last_hello = Some(now);
+                    let (name, model) = (self.name.clone(), self.model.clone());
+                    self.send(BROADCAST, Msg::HostHello { name, model });
+                }
+                if now.duration_since(self.last_states) >= self.timing.state_every {
+                    self.last_states = now;
+                    let mut v: Vec<(u8, PlayerState)> = self.peers.iter().filter(|p| p.1.info.is_some()).filter_map(|(s, p)| p.state.map(|st| (*s, st))).collect();
+                    if let (Some(me), Some(st)) = (self.me, self.own) {
+                        v.push((me, st));
+                    }
+                    if !v.is_empty() && self.joined().next().is_some() {
+                        self.send(BROADCAST, Msg::States(v));
+                    }
+                }
+                let silent: Vec<u8> = self.peers.iter().filter(|p| p.1.info.is_some() && now.duration_since(p.1.heard) > self.timing.silence).map(|p| *p.0).collect();
+                for s in silent {
+                    self.drop_peer(s, true);
+                }
+            }
+            Role::Joiner => {
+                if !self.ready {
+                    if now.duration_since(self.started) > self.timing.no_host {
+                        self.close("no host answered with that pass");
+                        return;
+                    }
+                    if let Some(h) = self.host
+                        && self.last_hello.is_none_or(|t| now.duration_since(t) >= self.timing.join_every)
+                    {
+                        self.last_hello = Some(now);
+                        let (name, model) = (self.name.clone(), self.model.clone());
+                        self.send(h, Msg::Join { name, model });
+                    }
+                } else if self.host.and_then(|h| self.peers.get(&h)).is_none_or(|p| now.duration_since(p.heard) > self.timing.silence) {
+                    self.close("the host went quiet");
+                }
+            }
+        }
+    }
+
+    /// Host: a joiner is gone; tell the others.
+    fn drop_peer(&mut self, slot: u8, tell: bool) {
+        let Some(p) = self.peers.get_mut(&slot) else { return };
+        p.seen = None;
+        p.state = None;
+        let Some(info) = p.info.take() else { return };
+        self.events.push(Event::Left { slot, name: info.name });
+        if tell && self.role == Role::Host {
+            self.send(BROADCAST, Msg::PeerLeave { slot });
+        }
+    }
+
+    /// A frame from the relay (`[from][payload]`).
+    pub fn on_frame(&mut self, frame: &[u8], now: Instant) {
+        if self.closed {
+            return;
+        }
+        let Some((&from, body)) = frame.split_first() else { return };
+        if from == CONTROL {
+            if let Some(why) = crate::net::closed_reason(frame) {
+                self.close(&why);
+                return;
+            }
+            if let [kind, slot] = *body
+                && usize::from(slot) < MAX_PLAYERS
+            {
+                self.on_control(kind, slot, now);
+            }
+            return;
+        }
+        if usize::from(from) >= MAX_PLAYERS || Some(from) == self.me || !self.peers.contains_key(&from) {
+            return;
+        }
+        let Some(plain) = self.keys.open(body) else {
+            self.refused += 1;
+            return;
+        };
+        let env = match decode(&plain) {
+            Ok(e) => e,
+            Err(Bad(why)) => {
+                self.refused += 1;
+                self.events.push(Event::Note(format!("refused a frame from #{from}: {why}")));
+                return;
+            }
+        };
+        let p = self.peers.get_mut(&from).expect("checked");
+        match p.seen {
+            Some((sid, last)) if sid != env.session || env.counter <= last => {
+                self.refused += 1;
+                return;
+            }
+            _ => p.seen = Some((env.session, env.counter)),
+        }
+        p.heard = now;
+        match self.role {
+            Role::Host => self.host_msg(from, env.msg, now),
+            Role::Joiner => self.joiner_msg(from, env.msg),
+        }
+    }
+
+    fn on_control(&mut self, kind: u8, slot: u8, now: Instant) {
+        match kind {
+            C_YOU => {
+                self.me = Some(slot);
+                if self.role == Role::Host {
+                    self.ready = true;
+                    self.host = Some(slot);
+                    self.events.push(Event::Ready { slot });
+                }
+            }
+            C_PRESENT if Some(slot) != self.me => {
+                self.peers.insert(slot, Peer::new(now));
+            }
+            C_FULL => self.close("the world is full (16 players)"),
+            C_GONE => {
+                if self.role == Role::Joiner && Some(slot) == self.host {
+                    self.close("the host left");
+                    return;
+                }
+                self.drop_peer(slot, true);
+                self.peers.remove(&slot);
+            }
+            _ => {}
+        }
+    }
+
+    fn host_msg(&mut self, from: u8, msg: Msg, now: Instant) {
+        let joined = self.peers.get(&from).is_some_and(|p| p.info.is_some());
+        let p = self.peers.get_mut(&from).expect("checked");
+        match msg {
+            Msg::Join { name, model } if !joined => {
+                if !p.misc.take(now) {
+                    return;
+                }
+                if self.joined().count() + 1 >= MAX_PLAYERS {
+                    self.send(from, Msg::Refused { why: "the world is full".into() });
+                    return;
+                }
+                let r = Roster { slot: from, name: clean_name(&name), model };
+                let p = self.peers.get_mut(&from).expect("checked");
+                p.info = Some(r.clone());
+                let roster = self.roster();
+                self.send(from, Msg::Welcome { roster });
+                self.send(BROADCAST, Msg::PeerJoin(r.clone()));
+                self.events.push(Event::Joined(r));
+            }
+            Msg::Join { .. } => {
+                // our welcome was lost or it retried early: send the roster again
+                if p.misc.take(now) {
+                    let roster = self.roster();
+                    self.send(from, Msg::Welcome { roster });
+                }
+            }
+            _ if !joined => {}
+            Msg::State(s) => {
+                if p.states.take(now) {
+                    p.state = Some(s);
+                    self.events.push(Event::State { slot: from, state: s });
+                }
+            }
+            Msg::Chat { text } => {
+                if p.chat.take(now) {
+                    self.events.push(Event::Chat { slot: from, name: self.name_of(from), text: text.clone() });
+                    self.send(BROADCAST, Msg::ChatFrom { slot: from, text });
+                }
+            }
+            Msg::Skin { model } => {
+                if p.misc.take(now) {
+                    if let Some(i) = p.info.as_mut() {
+                        i.model = model.clone();
+                    }
+                    self.events.push(Event::Skin { slot: from, model: model.clone() });
+                    self.send(BROADCAST, Msg::SkinOf { slot: from, model });
+                }
+            }
+            Msg::Anim { name } => {
+                if p.misc.take(now) {
+                    self.events.push(Event::Anim { slot: from, name: name.clone() });
+                    self.send(BROADCAST, Msg::AnimOf { slot: from, name });
+                }
+            }
+            Msg::Request(req) => {
+                if p.misc.take(now) {
+                    self.events.push(Event::Request { slot: from, req });
+                }
+            }
+            Msg::Bye => self.drop_peer(from, true),
+            Msg::HostHello { .. } => self.events.push(Event::Note(format!("#{from} also claims to host this room: ignored"))),
+            // host-only messages from a joiner
+            _ => self.refused += 1,
+        }
+    }
+
+    fn joiner_msg(&mut self, from: u8, msg: Msg) {
+        if let Msg::HostHello { .. } = msg {
+            if self.host.is_none() {
+                self.host = Some(from);
+                self.last_hello = None;
+            }
+            return;
+        }
+        if Some(from) != self.host {
+            // joiners never talk to each other
+            self.refused += 1;
+            return;
+        }
+        match msg {
+            Msg::Welcome { roster } => {
+                let Some(me) = self.me else { return };
+                for r in roster.into_iter().filter(|r| r.slot != me) {
+                    if let Some(p) = self.peers.get_mut(&r.slot)
+                        && p.info.is_none()
+                    {
+                        p.info = Some(r.clone());
+                        self.events.push(Event::Joined(r));
+                    }
+                }
+                if !self.ready {
+                    self.ready = true;
+                    self.events.push(Event::Ready { slot: me });
+                }
+            }
+            Msg::Refused { why } => self.close(&format!("the host refused: {why}")),
+            Msg::PeerJoin(r) if Some(r.slot) != self.me => {
+                if let Some(p) = self.peers.get_mut(&r.slot) {
+                    p.info = Some(r.clone());
+                    self.events.push(Event::Joined(r));
+                }
+            }
+            Msg::PeerLeave { slot } if Some(slot) != self.me => self.drop_peer(slot, false),
+            Msg::ChatFrom { slot, text } if Some(slot) != self.me => {
+                let name = self.name_of(slot);
+                self.events.push(Event::Chat { slot, name, text });
+            }
+            Msg::SkinOf { slot, model } if Some(slot) != self.me => {
+                if let Some(i) = self.peers.get_mut(&slot).and_then(|p| p.info.as_mut()) {
+                    i.model = model.clone();
+                }
+                self.events.push(Event::Skin { slot, model });
+            }
+            Msg::AnimOf { slot, name } if Some(slot) != self.me => self.events.push(Event::Anim { slot, name }),
+            Msg::States(v) => {
+                for (slot, state) in v.into_iter().filter(|s| Some(s.0) != self.me) {
+                    if self.peers.get(&slot).is_some_and(|p| p.info.is_some()) {
+                        self.events.push(Event::State { slot, state });
+                    }
+                }
+            }
+            Msg::World { hour, minute, second, weather } => self.events.push(Event::World { hour, minute, second, weather }),
+            Msg::Peds(v) => self.events.push(Event::Peds(v)),
+            Msg::Vehs(v) => self.events.push(Event::Vehs(v)),
+            Msg::Bye => self.close("the host closed the world"),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A relay in memory: routes `[to][payload]` between sessions by slot.
+    struct Room {
+        s: Vec<Session>,
+    }
+
+    impl Room {
+        fn new(s: Vec<Session>, now: Instant) -> Room {
+            let mut r = Room { s };
+            for i in 0..r.s.len() {
+                r.s[i].on_frame(&[CONTROL, C_YOU, i as u8], now);
+                for j in 0..r.s.len() {
+                    if j != i {
+                        r.s[i].on_frame(&[CONTROL, C_PRESENT, j as u8], now);
+                    }
+                }
+            }
+            r
+        }
+        fn pump(&mut self, now: Instant) {
+            for _ in 0..10 {
+                let mut moved = false;
+                for i in 0..self.s.len() {
+                    self.s[i].tick(now);
+                    for f in self.s[i].take_out() {
+                        moved = true;
+                        for j in 0..self.s.len() {
+                            if j != i && (f[0] == BROADCAST || f[0] as usize == j) {
+                                let mut g = vec![i as u8];
+                                g.extend_from_slice(&f[1..]);
+                                self.s[j].on_frame(&g, now);
+                            }
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn keys() -> Keys {
+        Keys::derive("test pass 123").unwrap()
+    }
+
+    #[test]
+    fn join_chat_state_and_leave_in_memory() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "Hosty", "jason", t), Session::new(keys(), Role::Joiner, "Joe", "lucia", t)], t);
+        room.pump(t);
+        let ev = room.s[1].take_events();
+        assert!(ev.contains(&Event::Ready { slot: 1 }), "{ev:?}");
+        assert!(ev.contains(&Event::Joined(Roster { slot: 0, name: "Hosty".into(), model: "jason".into() })));
+        assert!(room.s[0].take_events().iter().any(|e| matches!(e, Event::Joined(r) if r.name == "Joe")));
+        room.s[1].chat("hello").unwrap();
+        room.s[1].set_state(PlayerState { health: 150, ..PlayerState::default() });
+        room.s[0].set_state(PlayerState { health: 99, ..PlayerState::default() });
+        room.pump(t + Duration::from_millis(60));
+        let host_ev = room.s[0].take_events();
+        assert!(host_ev.contains(&Event::Chat { slot: 1, name: "Joe".into(), text: "hello".into() }));
+        assert!(host_ev.iter().any(|e| matches!(e, Event::State { slot: 1, state } if state.health == 150)));
+        let ev = room.s[1].take_events();
+        assert!(ev.iter().any(|e| matches!(e, Event::State { slot: 0, state } if state.health == 99)), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, Event::Chat { .. })), "no echo of our own chat");
+        room.s[1].leave();
+        room.pump(t + Duration::from_millis(100));
+        assert!(room.s[0].take_events().iter().any(|e| matches!(e, Event::Left { slot: 1, .. })));
+    }
+
+    #[test]
+    fn replays_and_joiner_forgeries_are_refused() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
+        room.pump(t);
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+        });
+        // J sends a chat; capture its frame and replay it to the host
+        room.s[1].chat("once").unwrap();
+        let f = room.s[1].take_out().pop().unwrap();
+        let mut g = vec![1u8];
+        g.extend_from_slice(&f[1..]);
+        room.s[0].on_frame(&g, t);
+        room.s[0].on_frame(&g, t);
+        let chats = room.s[0].take_events().into_iter().filter(|e| matches!(e, Event::Chat { .. })).count();
+        assert_eq!(chats, 1, "the replay is dropped");
+        // J pretends to be the host towards K: K only listens to the host
+        let before = room.s[2].refused;
+        room.s[1].counter += 1;
+        let plain = encode(&Envelope { session: room.s[1].sid, counter: room.s[1].counter, msg: Msg::ChatFrom { slot: 0, text: "fake".into() } });
+        let mut g = vec![1u8];
+        g.extend_from_slice(&room.s[1].keys.seal(&plain));
+        room.s[2].on_frame(&g, t);
+        assert_eq!(room.s[2].refused, before + 1);
+        assert!(room.s[2].take_events().is_empty());
+    }
+
+    #[test]
+    fn a_joiner_without_a_host_gives_up() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.s[0].timing.no_host = Duration::from_secs(5);
+        room.pump(t + Duration::from_secs(6));
+        assert!(room.s[0].is_closed());
+        assert!(matches!(room.s[0].take_events().last(), Some(Event::Closed(w)) if w.contains("no host")));
+    }
+
+    #[test]
+    fn bucket_limits_the_rate() {
+        let t = Instant::now();
+        let mut b = Bucket::new(10.0, 3.0, t);
+        assert!((0..3).all(|_| b.take(t)));
+        assert!(!b.take(t));
+        assert!(b.take(t + Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  Bob\u{7}  "), "Bob");
+        assert_eq!(clean_name(""), "Player");
+        assert_eq!(clean_name(&"é".repeat(30)).len(), 24);
+    }
+}

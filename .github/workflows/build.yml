@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: SHA-256 hashes
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash target/release/altify_mp.dll -Algorithm SHA256).Hash.ToLower()
+          "$h  altify_mp.dll" | Out-File -Encoding ascii SHA-256SUMS.txt
+          Get-Content SHA-256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: altify_mp
+          path: |
+            target/release/altify_mp.dll
+            SHA-256SUMS.txt
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" target/release/altify_mp.dll SHA-256SUMS.txt --clobber

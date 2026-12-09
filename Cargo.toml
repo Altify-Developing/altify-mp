@@ -1,0 +1,35 @@
+[package]
+name = "altify-mp"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Altify MP: multiplayer sync for worldsmith-expanded, peer to peer over iroh with an end to end encrypted pass"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Exact versions, all from crates.io. Licences: iroh and its lookups MIT OR Apache-2.0, tokio MIT,
+# chacha20poly1305 and argon2 MIT OR Apache-2.0, if-addrs MIT OR BSD-3-Clause.
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring", "portmapper"] }
+iroh-mdns-address-lookup = "=0.6.1"
+iroh-mainline-address-lookup = "=0.6.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "io-util", "macros"] }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+getrandom = "0.3"
+if-addrs = "=0.16.0"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# the pass key derivation is slow unoptimised: keep tests quick
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

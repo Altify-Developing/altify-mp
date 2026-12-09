@@ -1,0 +1,577 @@
+//! The messages inside a sealed frame, and their strict parser. Data only: positions, names,
+//! model ids, chat text. Nothing in a message is ever run, loaded or written to a file.
+//!
+//! Plaintext: `"AM"`, version, sender session (u32), counter (u64), message type, body. Little
+//! endian. The parser checks every length, count, enum, float and string, and refuses trailing
+//! bytes.
+
+pub const MAGIC: [u8; 2] = *b"AM";
+pub const VERSION: u8 = 1;
+pub const MAX_PLAIN: usize = 4096;
+pub const MAX_NAME: usize = 24;
+pub const MAX_MODEL: usize = 32;
+pub const MAX_CHAT: usize = 200;
+pub const MAX_ANIM: usize = 32;
+pub const MAX_WHY: usize = 80;
+pub const MAX_PLAYERS: usize = 16;
+/// Mirrored entities per frame (a snapshot is split over frames).
+pub const MAX_ENTS_PER_FRAME: usize = 32;
+/// Mirrored entity budgets.
+pub const MAX_PEDS: usize = 64;
+pub const MAX_VEHS: usize = 32;
+/// Coordinates beyond this are refused (the map is far smaller).
+const WORLD: f32 = 50_000.0;
+const MAX_SPEED: f32 = 500.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Move {
+    #[default]
+    Idle = 0,
+    Walk,
+    Run,
+    Sprint,
+    Crouch,
+    InVehicle,
+}
+
+impl Move {
+    fn from_u8(b: u8) -> Option<Move> {
+        Some(match b {
+            0 => Move::Idle,
+            1 => Move::Walk,
+            2 => Move::Run,
+            3 => Move::Sprint,
+            4 => Move::Crouch,
+            5 => Move::InVehicle,
+            _ => return None,
+        })
+    }
+
+    /// On foot, from the ground speed (m/s).
+    pub fn from_speed(v: f32) -> Move {
+        match v {
+            v if v < 0.3 => Move::Idle,
+            v if v < 2.5 => Move::Walk,
+            v if v < 5.5 => Move::Run,
+            _ => Move::Sprint,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct PlayerState {
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub vel: [f32; 3],
+    pub mv: Move,
+    /// joaat of the action or scenario playing, 0 for none.
+    pub anim: u32,
+    pub health: u16,
+    pub weapon: u32,
+    /// Model key of the vehicle the player is in, 0 on foot.
+    pub vehicle: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct EntPed {
+    pub id: u16,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub vel: [f32; 3],
+    pub mv: Move,
+}
+
+pub const NO_DRIVER: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct EntVeh {
+    pub id: u16,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub vel: [f32; 3],
+    /// The mirrored ped driving it, or NO_DRIVER.
+    pub driver: u16,
+    /// Primary and secondary colour, 0xRRGGBB (0 = not known).
+    pub colour: [u32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Roster {
+    pub slot: u8,
+    pub name: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// A car the joiner spawned, for the host to make in its world (later phase).
+    SpawnCar { model: u64, pos: [f32; 3], heading: f32 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    /// Host, broadcast every 2 s: here is the world.
+    HostHello { name: String, model: String },
+    /// Joiner to host.
+    Join { name: String, model: String },
+    /// Host to a joiner: everyone in the world, the host first.
+    Welcome { roster: Vec<Roster> },
+    Refused { why: String },
+    PeerJoin(Roster),
+    PeerLeave { slot: u8 },
+    Chat { text: String },
+    ChatFrom { slot: u8, text: String },
+    Skin { model: String },
+    SkinOf { slot: u8, model: String },
+    /// An action name from the host's `act` list, "" to stop.
+    Anim { name: String },
+    AnimOf { slot: u8, name: String },
+    State(PlayerState),
+    States(Vec<(u8, PlayerState)>),
+    World { hour: u8, minute: u8, second: u8, weather: u32 },
+    Peds(Vec<EntPed>),
+    Vehs(Vec<EntVeh>),
+    Request(Request),
+    Bye,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Envelope {
+    pub session: u32,
+    pub counter: u64,
+    pub msg: Msg,
+}
+
+// ---------------------------------------------------------------------------------------------
+// writing
+
+#[derive(Default)]
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn v3(&mut self, v: [f32; 3]) {
+        v.iter().for_each(|&c| self.f32(c));
+    }
+    /// Cut to `max` bytes on a char boundary.
+    fn str(&mut self, s: &str, max: usize) {
+        let mut end = s.len().min(max);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.u8(end as u8);
+        self.0.extend_from_slice(&s.as_bytes()[..end]);
+    }
+    fn state(&mut self, s: &PlayerState) {
+        self.v3(s.pos);
+        self.f32(s.heading);
+        self.v3(s.vel);
+        self.u8(s.mv as u8);
+        self.u32(s.anim);
+        self.u16(s.health);
+        self.u32(s.weapon);
+        self.u64(s.vehicle);
+    }
+    fn roster(&mut self, r: &Roster) {
+        self.u8(r.slot);
+        self.str(&r.name, MAX_NAME);
+        self.str(&r.model, MAX_MODEL);
+    }
+}
+
+pub fn encode(e: &Envelope) -> Vec<u8> {
+    let mut w = W::default();
+    w.0.extend_from_slice(&MAGIC);
+    w.u8(VERSION);
+    w.u32(e.session);
+    w.u64(e.counter);
+    match &e.msg {
+        Msg::HostHello { name, model } => {
+            w.u8(1);
+            w.str(name, MAX_NAME);
+            w.str(model, MAX_MODEL);
+        }
+        Msg::Join { name, model } => {
+            w.u8(2);
+            w.str(name, MAX_NAME);
+            w.str(model, MAX_MODEL);
+        }
+        Msg::Welcome { roster } => {
+            w.u8(3);
+            w.u8(roster.len().min(MAX_PLAYERS) as u8);
+            roster.iter().take(MAX_PLAYERS).for_each(|r| w.roster(r));
+        }
+        Msg::Refused { why } => {
+            w.u8(4);
+            w.str(why, MAX_WHY);
+        }
+        Msg::PeerJoin(r) => {
+            w.u8(5);
+            w.roster(r);
+        }
+        Msg::PeerLeave { slot } => {
+            w.u8(6);
+            w.u8(*slot);
+        }
+        Msg::Chat { text } => {
+            w.u8(7);
+            w.str(text, MAX_CHAT);
+        }
+        Msg::ChatFrom { slot, text } => {
+            w.u8(8);
+            w.u8(*slot);
+            w.str(text, MAX_CHAT);
+        }
+        Msg::Skin { model } => {
+            w.u8(9);
+            w.str(model, MAX_MODEL);
+        }
+        Msg::SkinOf { slot, model } => {
+            w.u8(10);
+            w.u8(*slot);
+            w.str(model, MAX_MODEL);
+        }
+        Msg::Anim { name } => {
+            w.u8(11);
+            w.str(name, MAX_ANIM);
+        }
+        Msg::AnimOf { slot, name } => {
+            w.u8(12);
+            w.u8(*slot);
+            w.str(name, MAX_ANIM);
+        }
+        Msg::State(s) => {
+            w.u8(13);
+            w.state(s);
+        }
+        Msg::States(v) => {
+            w.u8(14);
+            w.u8(v.len().min(MAX_PLAYERS) as u8);
+            for (slot, s) in v.iter().take(MAX_PLAYERS) {
+                w.u8(*slot);
+                w.state(s);
+            }
+        }
+        Msg::World { hour, minute, second, weather } => {
+            w.u8(15);
+            w.u8(*hour);
+            w.u8(*minute);
+            w.u8(*second);
+            w.u32(*weather);
+        }
+        Msg::Peds(v) => {
+            w.u8(16);
+            w.u8(v.len().min(MAX_ENTS_PER_FRAME) as u8);
+            for p in v.iter().take(MAX_ENTS_PER_FRAME) {
+                w.u16(p.id);
+                w.u64(p.model);
+                w.v3(p.pos);
+                w.f32(p.heading);
+                w.v3(p.vel);
+                w.u8(p.mv as u8);
+            }
+        }
+        Msg::Vehs(v) => {
+            w.u8(17);
+            w.u8(v.len().min(MAX_ENTS_PER_FRAME) as u8);
+            for p in v.iter().take(MAX_ENTS_PER_FRAME) {
+                w.u16(p.id);
+                w.u64(p.model);
+                w.v3(p.pos);
+                w.f32(p.heading);
+                w.v3(p.vel);
+                w.u16(p.driver);
+                w.u32(p.colour[0]);
+                w.u32(p.colour[1]);
+            }
+        }
+        Msg::Request(Request::SpawnCar { model, pos, heading }) => {
+            w.u8(18);
+            w.u8(1);
+            w.u64(*model);
+            w.v3(*pos);
+            w.f32(*heading);
+        }
+        Msg::Bye => w.u8(19),
+    }
+    w.0
+}
+
+// ---------------------------------------------------------------------------------------------
+// reading
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Bad(pub &'static str);
+
+struct R<'a>(&'a [u8]);
+
+/// Which characters a string field allows.
+#[derive(Clone, Copy)]
+enum Text {
+    /// Names and chat: printable, no control characters.
+    Free,
+    /// Model ids: ASCII letters, digits, underscore.
+    Ident,
+}
+
+pub fn text_ok(s: &str) -> bool {
+    !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+pub fn ident_ok(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Bad> {
+        if self.0.len() < n {
+            return Err(Bad("short"));
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, Bad> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, Bad> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, Bad> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, Bad> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32(&mut self, lim: f32) -> Result<f32, Bad> {
+        let v = f32::from_le_bytes(self.take(4)?.try_into().unwrap());
+        if v.is_finite() && v.abs() <= lim { Ok(v) } else { Err(Bad("float")) }
+    }
+    fn v3(&mut self, lim: f32) -> Result<[f32; 3], Bad> {
+        Ok([self.f32(lim)?, self.f32(lim)?, self.f32(lim)?])
+    }
+    fn heading(&mut self) -> Result<f32, Bad> {
+        self.f32(720.0)
+    }
+    fn mv(&mut self) -> Result<Move, Bad> {
+        Move::from_u8(self.u8()?).ok_or(Bad("move"))
+    }
+    fn slot(&mut self) -> Result<u8, Bad> {
+        let s = self.u8()?;
+        if usize::from(s) < MAX_PLAYERS { Ok(s) } else { Err(Bad("slot")) }
+    }
+    fn count(&mut self, max: usize) -> Result<usize, Bad> {
+        let n = usize::from(self.u8()?);
+        if n <= max { Ok(n) } else { Err(Bad("count")) }
+    }
+    fn str(&mut self, max: usize, kind: Text, empty_ok: bool) -> Result<String, Bad> {
+        let n = usize::from(self.u8()?);
+        if n > max {
+            return Err(Bad("long string"));
+        }
+        let s = std::str::from_utf8(self.take(n)?).map_err(|_| Bad("utf8"))?;
+        let ok = match kind {
+            Text::Free => text_ok(s) && (empty_ok || !s.trim().is_empty()),
+            Text::Ident => (empty_ok && s.is_empty()) || ident_ok(s),
+        };
+        if ok { Ok(s.to_string()) } else { Err(Bad("characters")) }
+    }
+    fn name(&mut self) -> Result<String, Bad> {
+        self.str(MAX_NAME, Text::Free, false)
+    }
+    fn model(&mut self) -> Result<String, Bad> {
+        self.str(MAX_MODEL, Text::Ident, false)
+    }
+    fn state(&mut self) -> Result<PlayerState, Bad> {
+        Ok(PlayerState { pos: self.v3(WORLD)?, heading: self.heading()?, vel: self.v3(MAX_SPEED)?, mv: self.mv()?, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()? })
+    }
+    fn roster(&mut self) -> Result<Roster, Bad> {
+        Ok(Roster { slot: self.slot()?, name: self.name()?, model: self.model()? })
+    }
+}
+
+pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
+    if b.len() > MAX_PLAIN {
+        return Err(Bad("too big"));
+    }
+    let mut r = R(b);
+    if r.take(2)? != MAGIC {
+        return Err(Bad("magic"));
+    }
+    if r.u8()? != VERSION {
+        return Err(Bad("version"));
+    }
+    let (session, counter) = (r.u32()?, r.u64()?);
+    let msg = match r.u8()? {
+        1 => Msg::HostHello { name: r.name()?, model: r.model()? },
+        2 => Msg::Join { name: r.name()?, model: r.model()? },
+        3 => {
+            let n = r.count(MAX_PLAYERS)?;
+            Msg::Welcome { roster: (0..n).map(|_| r.roster()).collect::<Result<_, _>>()? }
+        }
+        4 => Msg::Refused { why: r.str(MAX_WHY, Text::Free, true)? },
+        5 => Msg::PeerJoin(r.roster()?),
+        6 => Msg::PeerLeave { slot: r.slot()? },
+        7 => Msg::Chat { text: r.str(MAX_CHAT, Text::Free, false)? },
+        8 => Msg::ChatFrom { slot: r.slot()?, text: r.str(MAX_CHAT, Text::Free, false)? },
+        9 => Msg::Skin { model: r.model()? },
+        10 => Msg::SkinOf { slot: r.slot()?, model: r.model()? },
+        11 => Msg::Anim { name: r.str(MAX_ANIM, Text::Ident, true)? },
+        12 => Msg::AnimOf { slot: r.slot()?, name: r.str(MAX_ANIM, Text::Ident, true)? },
+        13 => Msg::State(r.state()?),
+        14 => {
+            let n = r.count(MAX_PLAYERS)?;
+            Msg::States((0..n).map(|_| Ok((r.slot()?, r.state()?))).collect::<Result<_, _>>()?)
+        }
+        15 => {
+            let (hour, minute, second, weather) = (r.u8()?, r.u8()?, r.u8()?, r.u32()?);
+            if hour > 23 || minute > 59 || second > 59 {
+                return Err(Bad("clock"));
+            }
+            Msg::World { hour, minute, second, weather }
+        }
+        16 => {
+            let n = r.count(MAX_ENTS_PER_FRAME)?;
+            Msg::Peds((0..n).map(|_| Ok(EntPed { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, mv: r.mv()? })).collect::<Result<_, _>>()?)
+        }
+        17 => {
+            let n = r.count(MAX_ENTS_PER_FRAME)?;
+            Msg::Vehs((0..n).map(|_| Ok(EntVeh { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.u16()?, colour: [r.u32()? & 0xff_ffff, r.u32()? & 0xff_ffff] })).collect::<Result<_, _>>()?)
+        }
+        18 => match r.u8()? {
+            1 => Msg::Request(Request::SpawnCar { model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
+            _ => return Err(Bad("request")),
+        },
+        19 => Msg::Bye,
+        _ => return Err(Bad("type")),
+    };
+    if !r.0.is_empty() {
+        return Err(Bad("trailing bytes"));
+    }
+    Ok(Envelope { session, counter, msg })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st() -> PlayerState {
+        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0 }
+    }
+
+    fn all() -> Vec<Msg> {
+        let r = Roster { slot: 3, name: "Zed ünï".into(), model: "jason".into() };
+        vec![
+            Msg::HostHello { name: "Host".into(), model: "jason".into() },
+            Msg::Join { name: "Joe".into(), model: "a_m_y_x".into() },
+            Msg::Welcome { roster: vec![r.clone(), Roster { slot: 0, ..r.clone() }] },
+            Msg::Refused { why: "full".into() },
+            Msg::PeerJoin(r),
+            Msg::PeerLeave { slot: 15 },
+            Msg::Chat { text: "hi there".into() },
+            Msg::ChatFrom { slot: 1, text: "yo".into() },
+            Msg::Skin { model: "lucia".into() },
+            Msg::SkinOf { slot: 2, model: "lucia".into() },
+            Msg::Anim { name: "wave".into() },
+            Msg::AnimOf { slot: 2, name: String::new() },
+            Msg::State(st()),
+            Msg::States(vec![(0, st()), (5, st())]),
+            Msg::World { hour: 23, minute: 59, second: 0, weather: 42 },
+            Msg::Peds(vec![EntPed { id: 9, model: 1, pos: [1.0; 3], heading: 0.0, vel: [0.0; 3], mv: Move::Run }]),
+            Msg::Vehs(vec![EntVeh { id: 4, model: 2, pos: [1.0; 3], heading: 180.0, vel: [9.0, 0.0, 0.0], driver: 9, colour: [0xff0000, 0x00ff00] }]),
+            Msg::Request(Request::SpawnCar { model: 5, pos: [0.0; 3], heading: 1.0 }),
+            Msg::Bye,
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        for (i, msg) in all().into_iter().enumerate() {
+            let e = Envelope { session: 0x1234_5678, counter: i as u64 + 1, msg };
+            assert_eq!(decode(&encode(&e)), Ok(e));
+        }
+    }
+
+    #[test]
+    fn every_truncation_and_extension_is_refused() {
+        for msg in all() {
+            let b = encode(&Envelope { session: 1, counter: 1, msg });
+            for n in 0..b.len() {
+                assert!(decode(&b[..n]).is_err(), "truncated to {n}");
+            }
+            let mut long = b.clone();
+            long.push(0);
+            assert_eq!(decode(&long), Err(Bad("trailing bytes")));
+        }
+    }
+
+    fn with(msg: Msg, patch: impl FnOnce(&mut Vec<u8>)) -> Result<Envelope, Bad> {
+        let mut b = encode(&Envelope { session: 1, counter: 1, msg });
+        patch(&mut b);
+        decode(&b)
+    }
+
+    #[test]
+    fn bad_fields_are_refused() {
+        const H: usize = 2 + 1 + 4 + 8; // header before the type byte
+        assert_eq!(with(Msg::Bye, |b| b[0] = b'X'), Err(Bad("magic")));
+        assert_eq!(with(Msg::Bye, |b| b[2] = 9), Err(Bad("version")));
+        assert_eq!(with(Msg::Bye, |b| b[H] = 200), Err(Bad("type")));
+        assert_eq!(with(Msg::PeerLeave { slot: 1 }, |b| b[H + 1] = 16), Err(Bad("slot")));
+        // NaN x in a state
+        assert_eq!(with(Msg::State(st()), |b| b[H + 1..H + 5].copy_from_slice(&f32::NAN.to_le_bytes())), Err(Bad("float")));
+        assert_eq!(with(Msg::State(st()), |b| b[H + 1..H + 5].copy_from_slice(&1e9f32.to_le_bytes())), Err(Bad("float")));
+        // move state byte is after pos, heading, vel
+        assert_eq!(with(Msg::State(st()), |b| b[H + 1 + 28] = 6), Err(Bad("move")));
+        assert_eq!(with(Msg::World { hour: 1, minute: 2, second: 3, weather: 0 }, |b| b[H + 1] = 24), Err(Bad("clock")));
+        assert_eq!(with(Msg::States(vec![]), |b| b[H + 1] = 17), Err(Bad("count")));
+        assert_eq!(with(Msg::Peds(vec![]), |b| b[H + 1] = 33), Err(Bad("count")));
+        assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0x07), Err(Bad("characters")), "control char");
+        assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0xff), Err(Bad("utf8")));
+        assert_eq!(with(Msg::Chat { text: " ".into() }, |_| {}), Err(Bad("characters")), "blank chat");
+        assert_eq!(with(Msg::Skin { model: "ab".into() }, |b| b[H + 2] = b'/'), Err(Bad("characters")), "model path");
+        assert_eq!(with(Msg::Skin { model: "ab".into() }, |b| b[H + 1] = 33), Err(Bad("long string")));
+        assert_eq!(with(Msg::Request(Request::SpawnCar { model: 1, pos: [0.0; 3], heading: 0.0 }), |b| b[H + 1] = 2), Err(Bad("request")));
+        assert_eq!(decode(&vec![0; MAX_PLAIN + 1]), Err(Bad("too big")));
+    }
+
+    #[test]
+    fn long_text_is_cut_on_a_char_boundary() {
+        let e = Envelope { session: 1, counter: 1, msg: Msg::Chat { text: "é".repeat(150) } };
+        let Msg::Chat { text } = decode(&encode(&e)).unwrap().msg else { panic!() };
+        assert_eq!(text, "é".repeat(100));
+        assert!(!text_ok("bidi \u{202e}trick"));
+    }
+
+    #[test]
+    fn full_frames_fit() {
+        let peds = (0..MAX_ENTS_PER_FRAME as u16).map(|id| EntPed { id, ..EntPed::default() }).collect();
+        let vehs = (0..MAX_ENTS_PER_FRAME as u16).map(|id| EntVeh { id, ..EntVeh::default() }).collect();
+        let states = (0..MAX_PLAYERS as u8).map(|s| (s, st())).collect();
+        for msg in [Msg::Peds(peds), Msg::Vehs(vehs), Msg::States(states)] {
+            let n = encode(&Envelope { session: 1, counter: 1, msg }).len();
+            assert!(n + crate::crypto::OVERHEAD + 1 < 4200, "{n} bytes");
+        }
+        assert_eq!(Move::from_speed(0.0), Move::Idle);
+        assert_eq!(Move::from_speed(1.5), Move::Walk);
+        assert_eq!(Move::from_speed(4.0), Move::Run);
+        assert_eq!(Move::from_speed(7.0), Move::Sprint);
+    }
+}

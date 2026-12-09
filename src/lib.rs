@@ -1,0 +1,287 @@
+// Altify MP, a worldsmith-expanded plugin (GPL-3.0-or-later). Uses the worldsmith plugin API
+// (ws_api.rs, copied from "worldsmith by worldsmithh": see the README's credits).
+
+//! Multiplayer sync: each player runs their own world, the host's world is the reference.
+//! `/host <pass>` and `/join <pass>` are all a player needs (see README.md, NETWORKING.md).
+
+#![allow(clippy::missing_safety_doc)]
+
+pub mod client;
+pub mod crypto;
+pub mod game;
+pub mod interp;
+pub mod lan;
+pub mod net;
+pub mod overlay;
+pub mod proto;
+pub mod session;
+pub mod world;
+pub mod ws_api;
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use ws_api::*;
+
+/// The model remote players get until they pick a skin.
+pub const DEFAULT_MODEL: &str = "jason";
+
+macro_rules! log {
+    ($($t:tt)*) => {
+        if let Some(h) = $crate::ws_api::host() {
+            h.log(&format!($($t)*));
+        }
+    };
+}
+
+/// Panics must not unwind into the host (extern "C").
+pub(crate) fn guard<R: Default>(what: &'static str, f: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|e| {
+        let msg = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        log!("error: {what} panicked (caught): {msg}");
+        R::default()
+    })
+}
+
+struct Info(PluginInfo);
+unsafe impl Sync for Info {}
+
+static INFO: Info = Info(PluginInfo {
+    abi_version: ABI_VERSION,
+    size: std::mem::size_of::<PluginInfo>() as u32,
+    name: cstr!("Altify MP"),
+    version: cstr!(env!("CARGO_PKG_VERSION")),
+    description: cstr!("Multiplayer: /host <pass>, /join <pass> [ip[:port]], /leave, /players, /say, /skin, /anim, /mpname"),
+    shutdown: Some(shutdown),
+    unloading: Some(unloading),
+});
+
+static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The chat-mode key (default Y), 0 for none.
+static CHAT_KEY: AtomicU32 = AtomicU32::new(0x59);
+static SHIFT: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn on_tick(_: *mut c_void) {
+    if let Some(h) = host() {
+        guard("mp tick", || game::tick(h));
+    }
+}
+
+unsafe extern "C" fn on_draw(_: *mut c_void, frame: *mut Frame) -> i32 {
+    guard("mp draw", || {
+        let Some(f) = (unsafe { frame.as_mut() }) else { return 0 };
+        i32::from(overlay::draw(f))
+    })
+}
+
+unsafe extern "C" fn on_key(_: *mut c_void, vk: u32, down: i32, _alt: i32) -> i32 {
+    i32::from(guard("mp key", || key(vk as u16, down != 0)))
+}
+
+/// Chat mode: the chat key opens a line on the overlay; Enter sends it, Esc drops it.
+fn key(vk: u16, down: bool) -> bool {
+    const SHIFTS: [u16; 3] = [0x10, 0xa0, 0xa1];
+    if SHIFTS.contains(&vk) {
+        SHIFT.store(down, Ordering::Relaxed);
+        return false;
+    }
+    let Some(h) = host() else { return false };
+    let typing = game::with(|s| s.typing.is_some());
+    if !typing {
+        let ui = h.ui_state();
+        let free = ui & (UI_MENU_OPEN | UI_CHAT_TYPING | UI_OTHER_OVERLAY) == 0 && ui & UI_GAME_FOCUSED != 0;
+        let connected = game::with(|s| s.role.is_some());
+        if down && connected && free && u32::from(vk) == CHAT_KEY.load(Ordering::Relaxed) {
+            game::with(|s| s.typing = Some(String::new()));
+            h.request_redraw();
+            return true;
+        }
+        return false;
+    }
+    if !down {
+        return true;
+    }
+    let line = game::with(|s| {
+        let t = s.typing.as_mut()?;
+        match vk {
+            0x0d => return s.typing.take().filter(|l| !l.trim().is_empty()),
+            0x1b => s.typing = None,
+            0x08 => {
+                t.pop();
+            }
+            _ => {
+                if let Some(c) = char_of(vk, SHIFT.load(Ordering::Relaxed))
+                    && t.len() < proto::MAX_CHAT
+                {
+                    t.push(c);
+                }
+            }
+        }
+        None
+    });
+    if let Some(l) = line {
+        game::queue(game::Cmd::Say(l));
+    }
+    h.request_redraw();
+    true
+}
+
+fn split(line: &str) -> (String, &str) {
+    let line = line.trim().trim_start_matches('/');
+    match line.split_once(char::is_whitespace) {
+        Some((v, r)) => (v.to_ascii_lowercase(), r.trim()),
+        None => (line.to_ascii_lowercase(), ""),
+    }
+}
+
+/// A verb line: the reply.
+pub fn verb(line: &str) -> Option<String> {
+    let (verb, rest) = split(line);
+    let h = host();
+    Some(match verb.as_str() {
+        "host" => {
+            if let Err(e) = crypto::check_pass(rest) {
+                return Some(format!("/host <pass>: {e}"));
+            }
+            game::queue(game::Cmd::Host(rest.to_string()));
+            "opening your world...".into()
+        }
+        "join" => {
+            // the pass may have spaces; a last word that reads as an address is the address
+            let (pass, addr) = match rest.rsplit_once(char::is_whitespace) {
+                Some((p, a)) if client::parse_addr(a).is_ok() && crypto::check_pass(p.trim()).is_ok() => (p.trim(), client::parse_addr(a).ok()),
+                _ => (rest, None),
+            };
+            if let Err(e) = crypto::check_pass(pass) {
+                return Some(format!("/join <pass> [ip[:port]]: {e}"));
+            }
+            game::queue(game::Cmd::Join(pass.to_string(), addr));
+            "joining...".into()
+        }
+        "leave" => {
+            game::queue(game::Cmd::Leave);
+            "leaving".into()
+        }
+        "players" => game::players_text(),
+        "say" if !rest.is_empty() => {
+            game::queue(game::Cmd::Say(rest.to_string()));
+            String::new()
+        }
+        "skin" if !rest.is_empty() => {
+            game::queue(game::Cmd::Skin(rest.to_string()));
+            format!("skin: {rest}")
+        }
+        "anim" => {
+            game::queue(game::Cmd::Anim(if rest == "stop" { String::new() } else { rest.to_string() }));
+            String::new()
+        }
+        "mpname" if !rest.is_empty() => {
+            let n = session::clean_name(rest);
+            h?.set_setting("name", &n);
+            format!("your name in worlds you join from now: {n}")
+        }
+        _ => return None,
+    })
+}
+
+unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_void) -> i32 {
+    let line = unsafe { line.to_string_lossy() };
+    guard("mp verb", || match verb(&line) {
+        Some(r) => {
+            reply(sink, ctx, &r);
+            1
+        }
+        None => 0,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const PluginInfo {
+    if !install(api) {
+        return std::ptr::null();
+    }
+    let Some(h) = host() else { return std::ptr::null() };
+    game::STOP.store(false, Ordering::SeqCst);
+    if let Some(k) = h.setting("chat_key").and_then(|k| u32::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok()) {
+        CHAT_KEY.store(k, Ordering::Relaxed);
+    }
+    h.on_tick(on_tick, std::ptr::null_mut());
+    h.on_overlay(on_draw, std::ptr::null_mut());
+    h.on_key(on_key, std::ptr::null_mut());
+    for (v, help) in [
+        ("host", "<pass>: open your world to friends with the pass"),
+        ("join", "<pass> [ip[:port]]: join the world with that pass"),
+        ("leave", "leave the world"),
+        ("players", "who is in the world, direct or relay"),
+        ("say", "<text>: chat to the world"),
+        ("skin", "<model>: your model, as the others see it"),
+        ("anim", "<action> | stop: play an action the others see"),
+        ("mpname", "<name>: your name in worlds"),
+    ] {
+        h.add_verb(v, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());
+    }
+    *WORKER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::thread::spawn(|| {
+        let mut w = game::Worker::new();
+        while !game::STOP.load(Ordering::SeqCst) {
+            if let Some(h) = host() {
+                guard("mp worker", || w.step(h));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // leave the world before the code goes away
+        if let Some(h) = host() {
+            guard("mp leave", || {
+                game::queue(game::Cmd::Leave);
+                w.step(h);
+            });
+        }
+    }));
+    log!("Altify MP {} on worldsmith {}", env!("CARGO_PKG_VERSION"), h.host_version());
+    &INFO.0
+}
+
+/// Unload, the script thread still running: delete every puppet.
+unsafe extern "C" fn unloading() {
+    if let Some(h) = host() {
+        guard("mp unloading", || game::unloading(h));
+    }
+}
+
+/// Unload: no callback runs any more. Leave the world and stop the network threads.
+unsafe extern "C" fn shutdown() {
+    game::STOP.store(true, Ordering::SeqCst);
+    if let Some(t) = WORKER.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let _ = t.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_a_null_host_and_matches_the_abi() {
+        assert!(unsafe { worldsmith_plugin_init(std::ptr::null()) }.is_null());
+        assert_eq!(INFO.0.abi_version, ABI_VERSION);
+        assert_eq!(ABI_VERSION, 1 << 16 | 1, "needs the 1.1 host API");
+    }
+
+    #[test]
+    fn verbs_check_their_arguments() {
+        assert!(verb("/host short").unwrap().contains("at least 8"));
+        assert!(verb("join").unwrap().contains("at least 8"));
+        assert_eq!(verb("/nothing here"), None);
+        assert!(verb("/players").unwrap().contains("not in a world"));
+        game::CMDS.lock().unwrap().clear();
+        verb("/join my long pass 10.0.0.5:27015");
+        verb("/join my long pass");
+        verb("/host my long pass");
+        assert_eq!(
+            *game::CMDS.lock().unwrap(),
+            [game::Cmd::Join("my long pass".into(), Some("10.0.0.5:27015".parse().unwrap())), game::Cmd::Join("my long pass".into(), None), game::Cmd::Host("my long pass".into())]
+        );
+        game::CMDS.lock().unwrap().clear();
+    }
+}

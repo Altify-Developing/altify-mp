@@ -1,0 +1,724 @@
+//! The game side: our own state, the puppets for remote players and the mirrored world, and what
+//! the overlay shows. Three threads touch it:
+//! - the script thread (`tick`): natives only, never blocks;
+//! - the plugin worker (`worker`): the network, and the host calls that block (spawn, delete,
+//!   actions, Play-as);
+//! - the overlay thread (`draw`): reads a snapshot.
+
+use crate::client::Client;
+use crate::interp::{Pose, Track};
+use crate::net::{NetConfig, Relay};
+use crate::proto::{EntPed, EntVeh, MAX_PEDS, MAX_VEHS, Move, NO_DRIVER, PlayerState};
+use crate::session::{Event, Role};
+use crate::world::{Candidate, Ids, RADIUS, pick};
+use crate::ws_api::*;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+// natives (ids from the worldsmith host)
+const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
+const GET_ENTITY_VELOCITY: u64 = 0x2730_6B56_B7FA_2D4E;
+const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
+const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
+const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
+const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
+const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
+const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
+const GET_PREV_WEATHER_TYPE_HASH: u64 = 0x09D5_557C_AEFD_E2C9;
+const SET_WEATHER_TYPE: u64 = 0x01F6_A4A5_A6E8_B0E5;
+const SET_WEATHER_TYPE_FROZEN: u64 = 0x247E_EB50_28B5_3208;
+const PED_DENSITY: [u64; 3] = [0x20E1_0293_D13A_DD21, 0x1DF5_91DA_54F2_AAC0, 0x5E3F_C767_85AA_9EBC];
+const TRAFFIC_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB, 0x48E2_4B32_73B0_167D];
+
+const STATE_EVERY: Duration = Duration::from_millis(50);
+const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
+const WORLD_EVERY: Duration = Duration::from_secs(1);
+const MIRROR_GONE: Duration = Duration::from_millis(1500);
+const RESPAWN_AFTER: Duration = Duration::from_secs(5);
+const CHAT_KEEP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Puppet {
+    None,
+    Live([u64; 2]),
+    Failed(Instant),
+}
+
+pub struct Remote {
+    pub name: String,
+    pub model: String,
+    track: Track,
+    pub last: Option<PlayerState>,
+    puppet: Puppet,
+    /// The model the puppet was made from (respawn when the skin changes).
+    puppet_model: String,
+    anim: String,
+    anim_applied: String,
+    pub screen: Option<(f32, f32)>,
+}
+
+struct Mirror {
+    vehicle: bool,
+    model: u64,
+    track: Track,
+    seen: Instant,
+    puppet: Puppet,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    pub role: Option<Role>,
+    pub me: Option<u8>,
+    pub status: String,
+    pub found_by: &'static str,
+    pub own: Option<PlayerState>,
+    pub own_ped: [u64; 2],
+    /// The model key we started with (the default character), for "jason".
+    pub own_model_key: u64,
+    pub in_vehicle: bool,
+    pub players: BTreeMap<u8, Remote>,
+    mirrors: HashMap<(bool, u16), Mirror>,
+    /// Host: the latest mirrored world, built by the tick.
+    snapshot: Option<(Vec<EntPed>, Vec<EntVeh>)>,
+    /// Host: the clock and weather read by the tick.
+    world_now: Option<(u8, u8, u8, u32)>,
+    /// Joiner: the host's clock and weather, and what was applied.
+    world: Option<(u8, u8, u8, u32)>,
+    world_applied: Option<(u8, u32)>,
+    pub chat: VecDeque<(String, String, Instant)>,
+    pub typing: Option<String>,
+    pub paths: BTreeMap<u8, &'static str>,
+    to_delete: Vec<[u64; 2]>,
+    /// /skin by name: (probe ped, model name), its key read by the tick.
+    model_probe: Option<([u64; 2], String, Option<u64>)>,
+}
+
+pub static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+pub static STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
+    let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    f(g.get_or_insert_with(Shared::default))
+}
+
+/// Work for the worker, from verbs and keys.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    Host(String),
+    Join(String, Option<std::net::SocketAddr>),
+    Leave,
+    Say(String),
+    Skin(String),
+    Anim(String),
+}
+
+pub static CMDS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
+
+pub fn queue(c: Cmd) {
+    CMDS.lock().unwrap_or_else(|p| p.into_inner()).push(c);
+}
+
+fn secs(t0: Instant, t: Instant) -> f64 {
+    t.duration_since(t0).as_secs_f64()
+}
+
+fn epoch() -> Instant {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *T0.get_or_init(Instant::now)
+}
+
+fn f(x: f32) -> u64 {
+    u64::from(x.to_bits())
+}
+
+fn pose(s: &PlayerState) -> Pose {
+    Pose { pos: s.pos, heading: s.heading, vel: s.vel }
+}
+
+// ---------------------------------------------------------------------------------------------
+// settings
+
+pub fn net_config(h: &Host) -> NetConfig {
+    let mut c = NetConfig::default();
+    let on = |k: &str, d: bool| h.setting(k).map_or(d, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
+    c.relay = match h.setting("relay").as_deref().map(str::trim) {
+        None | Some("" | "default") => Relay::Default,
+        Some("off") => Relay::Off,
+        Some(u) => Relay::Custom(u.to_string()),
+    };
+    c.n0_dns = on("dns", true);
+    c.dht = on("dht", true);
+    c.mdns = on("mdns", true);
+    c.port = h.setting("port").and_then(|p| p.trim().parse().ok()).unwrap_or(crate::net::DEFAULT_PORT);
+    c
+}
+
+fn lan_port(h: &Host) -> u16 {
+    h.setting("lan_port").and_then(|p| p.trim().parse().ok()).unwrap_or(crate::lan::LAN_PORT)
+}
+
+pub fn my_name(h: &Host) -> String {
+    crate::session::clean_name(&h.setting("name").unwrap_or_else(|| "Player".into()))
+}
+
+fn skin_key(room: &str) -> String {
+    format!("skin.{}", &room[..16.min(room.len())])
+}
+
+// ---------------------------------------------------------------------------------------------
+// script thread
+
+/// Per frame on the script thread.
+pub fn tick(h: &Host) {
+    let now = Instant::now();
+    let n = |id: u64, a: &[u64]| h.native(id, a).ok();
+    let Some(me) = n(PLAYER_PED_ID, &[]).map(|r| [r[0], r[1]]).filter(|m| m[0] != 0) else { return };
+    let pos = n(GET_ENTITY_COORDS, &[me[0], me[1], 0]).map(|r| to_v3(&r));
+    let heading = n(GET_ENTITY_HEADING, &me).map_or(0.0, |r| f32::from_bits(r[0] as u32));
+    let vel = n(GET_ENTITY_VELOCITY, &[me[0], me[1], 0]).map_or([0.0; 3], |r| to_v3(&r));
+    let health = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32).min(u32::from(u16::MAX)) as u16;
+    let weapon = n(GET_SELECTED_PED_WEAPON, &me).map_or(0, |r| r[0] as u32);
+    let model = n(GET_ENTITY_MODEL, &me).map_or(0, |r| r[0]);
+
+    let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    let s = g.get_or_insert_with(Shared::default);
+    if s.own_model_key == 0 {
+        s.own_model_key = model;
+    }
+    s.own_ped = me;
+    if let Some(pos) = pos.filter(|p| p.iter().all(|c| c.is_finite())) {
+        let speed = (vel[0] * vel[0] + vel[1] * vel[1]).sqrt();
+        let mv = if s.in_vehicle { Move::InVehicle } else { Move::from_speed(speed) };
+        let anim = s.own.map_or(0, |o| o.anim);
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: 0 });
+    }
+    // /skin by name: the probe ped's model key
+    if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
+        *key = n(GET_ENTITY_MODEL, probe).map(|r| r[0]).filter(|&k| k != 0);
+    }
+    let Some(role) = s.role else { return };
+    let t = secs(epoch(), now);
+
+    // puppets of remote players, and their name tags
+    for r in s.players.values_mut() {
+        let Some(p) = r.track.at(t) else { continue };
+        if let Puppet::Live(e) = r.puppet {
+            h.place_entity(e, p.pos, p.heading, Some(p.vel));
+        }
+        let head = crate::ws_api::v3([p.pos[0], p.pos[1], p.pos[2] + 1.1]);
+        let (mut x, mut y) = (0f32, 0f32);
+        let ok = n(GET_SCREEN_COORD_FROM_WORLD_COORD, &[head[0], head[1], &mut x as *mut f32 as u64, &mut y as *mut f32 as u64]).is_some_and(|r| r[0] & 0xff != 0);
+        r.screen = (ok && x.is_finite() && y.is_finite()).then_some((x, y));
+    }
+
+    match role {
+        Role::Joiner => {
+            // the host's world: no people or traffic of our own
+            for id in PED_DENSITY.iter().chain(&TRAFFIC_DENSITY) {
+                n(*id, &[f(0.0)]);
+            }
+            for m in s.mirrors.values() {
+                if let (Puppet::Live(e), Some(p)) = (m.puppet, m.track.at(t)) {
+                    h.place_entity(e, p.pos, p.heading, Some(p.vel));
+                }
+            }
+            if let Some((hh, mm, ss, w)) = s.world
+                && s.world_applied != Some((hh, w))
+            {
+                n(SET_CLOCK_TIME, &[u64::from(hh), u64::from(mm), u64::from(ss), 0]);
+                if w != 0 {
+                    n(SET_WEATHER_TYPE, &[u64::from(w), 1, 1, 0, f(0.0), 0, 1]);
+                    n(SET_WEATHER_TYPE_FROZEN, &[1]);
+                }
+                s.world_applied = Some((hh, w));
+            }
+        }
+        Role::Host => host_world(h, s, now),
+    }
+}
+
+/// Host: the clock, the weather and the ambient entities near any player.
+fn host_world(h: &Host, s: &mut Shared, now: Instant) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static IDS: Mutex<Option<(Ids, Ids)>> = Mutex::new(None);
+    {
+        let mut l = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if l.is_some_and(|t| now.duration_since(t) < SNAPSHOT_EVERY) {
+            return;
+        }
+        *l = Some(now);
+    }
+    let n = |id: u64, a: &[u64]| h.native(id, a).ok();
+    let hh = n(GET_CLOCK_HOURS, &[]).map_or(12, |r| r[0] as u8 % 24);
+    let mm = n(GET_CLOCK_MINUTES, &[]).map_or(0, |r| r[0] as u8 % 60);
+    let w = n(GET_PREV_WEATHER_TYPE_HASH, &[]).map_or(0, |r| r[0] as u32);
+    s.world_now = Some((hh, mm, 0, w));
+
+    let mut players: Vec<[f32; 3]> = s.players.values().filter_map(|r| r.last.map(|l| l.pos)).collect();
+    players.extend(s.own.map(|o| o.pos));
+    if players.len() < 2 {
+        s.snapshot = None; // nobody else to stream to
+        return;
+    }
+    let ours: Vec<[u64; 2]> = s.players.values().filter_map(|r| if let Puppet::Live(e) = r.puppet { Some(e) } else { None }).collect();
+    let scan = |kind: u32, max: usize| -> Vec<Nearby> {
+        let mut all: Vec<Nearby> = Vec::new();
+        for p in &players {
+            for e in h.nearby(kind, *p, RADIUS, max) {
+                if !ours.contains(&e.handle) && e.handle != s.own_ped && !all.iter().any(|a| a.handle == e.handle) {
+                    all.push(e);
+                }
+            }
+        }
+        let cands: Vec<Candidate> = all.iter().map(|e| Candidate { key: e.handle, pos: e.pos }).collect();
+        pick(&cands, &players, RADIUS, max).into_iter().map(|i| all[i]).collect()
+    };
+    let peds = scan(NEARBY_PEDS, MAX_PEDS);
+    let vehs = scan(NEARBY_VEHICLES, MAX_VEHS);
+    let t = secs(epoch(), now);
+    let mut ids = IDS.lock().unwrap_or_else(|p| p.into_inner());
+    let (pid, vid) = ids.get_or_insert_with(|| (Ids::new(MAX_PEDS as u16), Ids::new(MAX_VEHS as u16)));
+    let pk: Vec<[u64; 2]> = peds.iter().map(|e| e.handle).collect();
+    let vk: Vec<[u64; 2]> = vehs.iter().map(|e| e.handle).collect();
+    let (pi, vi) = (pid.assign(&pk, t), vid.assign(&vk, t));
+    let hv = |e: &Nearby| {
+        let hd = n(GET_ENTITY_HEADING, &e.handle).map_or(0.0, |r| f32::from_bits(r[0] as u32)).rem_euclid(360.0);
+        let v = n(GET_ENTITY_VELOCITY, &[e.handle[0], e.handle[1], 0]).map_or([0.0; 3], |r| to_v3(&r));
+        let v = if v.iter().all(|c| c.is_finite() && c.abs() < 400.0) { v } else { [0.0; 3] };
+        (if hd.is_finite() { hd } else { 0.0 }, v)
+    };
+    let ped_out: Vec<EntPed> = peds
+        .iter()
+        .zip(pi)
+        .filter_map(|(e, id)| {
+            let (heading, vel) = hv(e);
+            Some(EntPed { id: id?, model: e.model, pos: e.pos, heading, vel, mv: Move::from_speed((vel[0] * vel[0] + vel[1] * vel[1]).sqrt()) })
+        })
+        .collect();
+    let veh_out: Vec<EntVeh> = vehs
+        .iter()
+        .zip(vi)
+        .filter_map(|(e, id)| {
+            let (heading, vel) = hv(e);
+            Some(EntVeh { id: id?, model: e.model, pos: e.pos, heading, vel, driver: NO_DRIVER, colour: [0, 0] })
+        })
+        .collect();
+    s.snapshot = Some((ped_out, veh_out));
+}
+
+// ---------------------------------------------------------------------------------------------
+// worker thread
+
+pub struct Worker {
+    client: Option<Client>,
+    last_state: Instant,
+    last_world: Instant,
+    room: String,
+}
+
+fn say(h: &Host, text: &str) {
+    h.say(&format!("[MP] {text}"));
+}
+
+impl Default for Worker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Worker {
+    pub fn new() -> Self {
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), room: String::new() }
+    }
+
+    /// Every few ms on the plugin's own thread.
+    pub fn step(&mut self, h: &Host) {
+        let cmds = std::mem::take(&mut *CMDS.lock().unwrap_or_else(|p| p.into_inner()));
+        for c in cmds {
+            self.command(h, c);
+        }
+        let now = Instant::now();
+        let Some(c) = self.client.as_mut() else {
+            self.cleanup_puppets(h);
+            return;
+        };
+        let events = c.poll(now);
+        let paths = c.paths();
+        let role = c.session().role;
+        for e in events {
+            if let Event::Closed(why) = &e {
+                say(h, &format!("disconnected: {why}"));
+                self.end(h);
+                return;
+            }
+            self.event(h, e);
+        }
+        let c = self.client.as_mut().expect("still connected");
+        let in_vehicle = h.player().is_some_and(|p| p.vehicle != 0);
+        let (own, snap, world) = with(|s| {
+            s.paths = paths;
+            s.in_vehicle = in_vehicle;
+            (s.own, if role == Role::Host { s.snapshot.take() } else { None }, s.world_now)
+        });
+        if now.duration_since(self.last_state) >= STATE_EVERY
+            && let Some(o) = own
+        {
+            self.last_state = now;
+            c.set_state(o);
+        }
+        if let Some((p, v)) = snap {
+            c.send_entities(&p, &v);
+        }
+        if role == Role::Host
+            && now.duration_since(self.last_world) >= WORLD_EVERY
+            && let Some((hh, mm, ss, w)) = world
+        {
+            self.last_world = now;
+            c.send_world(hh, mm, ss, w);
+        }
+        self.puppets(h, now);
+        self.skin_probe(h);
+        h.request_redraw();
+    }
+
+    fn command(&mut self, h: &Host, c: Cmd) {
+        match c {
+            Cmd::Host(pass) | Cmd::Join(pass, _) if self.client.is_some() => {
+                let _ = pass;
+                say(h, "already in a world: /leave first");
+            }
+            Cmd::Host(pass) => {
+                let cfg = net_config(h);
+                match Client::host(&pass, &my_name(h), crate::DEFAULT_MODEL, &cfg, lan_port(h)) {
+                    Ok(c) => {
+                        let id = c.node_id();
+                        say(h, &format!("hosting. Friends type /join with the same pass. UDP port {} (LAN probe {}), node {}", c.local_port(), lan_port(h), &id[..12.min(id.len())]));
+                        if cfg.lan_only() {
+                            say(h, "LAN / VPN only mode: relay and lookups are off in the settings");
+                        }
+                        self.start(h, c, Role::Host);
+                    }
+                    Err(e) => say(h, &format!("could not host: {e}")),
+                }
+            }
+            Cmd::Join(pass, addr) => {
+                say(h, "looking for the host...");
+                let cfg = net_config(h);
+                match Client::join(&pass, &my_name(h), crate::DEFAULT_MODEL, &cfg, lan_port(h), addr) {
+                    Ok(c) => {
+                        say(h, &format!("connecting ({})", c.found_by));
+                        self.start(h, c, Role::Joiner);
+                    }
+                    Err(e) => say(h, &format!("could not join: {e}")),
+                }
+            }
+            Cmd::Leave => {
+                if self.client.is_some() {
+                    say(h, "left the world");
+                    self.end(h);
+                }
+            }
+            Cmd::Say(text) => {
+                if let Some(c) = self.client.as_mut() {
+                    match c.chat(&text) {
+                        Ok(()) => with(|s| push_chat(s, &my_name(h), &text)),
+                        Err(e) => say(h, &e),
+                    }
+                }
+            }
+            Cmd::Skin(model) => self.skin(h, &model),
+            Cmd::Anim(name) => {
+                if let Some(c) = self.client.as_mut()
+                    && let Err(e) = c.set_anim(&name)
+                {
+                    say(h, &e);
+                }
+                // the same `act` list the puppets play from
+                let r = if name.is_empty() { h.run_line(LINE_CHAT, "stop") } else { h.run_line(LINE_DEVCMD, &format!("act {name}")) };
+                if !r.is_empty() {
+                    say(h, &r);
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, h: &Host, c: Client, role: Role) {
+        self.room = c.session().room();
+        let found = c.found_by;
+        self.client = Some(c);
+        with(|s| {
+            s.role = Some(role);
+            s.found_by = found;
+            s.status = if role == Role::Host { "hosting".into() } else { "joining".into() };
+        });
+        h.overlay_visible(true);
+        // the skin we used last time in this world
+        if let Some(m) = h.setting(&skin_key(&self.room)).filter(|m| crate::proto::ident_ok(m)) {
+            self.skin(h, &m);
+        }
+    }
+
+    fn end(&mut self, h: &Host) {
+        if let Some(mut c) = self.client.take() {
+            c.leave();
+        }
+        with(|s| {
+            s.role = None;
+            s.me = None;
+            s.status.clear();
+            let gone: Vec<[u64; 2]> = s.players.values().map(|r| r.puppet).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
+            s.to_delete.extend(gone);
+            s.players.clear();
+            s.mirrors.clear();
+            s.world = None;
+            s.world_applied = None;
+            s.snapshot = None;
+            s.typing = None;
+        });
+        self.cleanup_puppets(h);
+        h.overlay_visible(false);
+    }
+
+    /// Deletes what is queued for deletion (blocking host calls: worker only).
+    pub fn cleanup_puppets(&mut self, h: &Host) {
+        let del = with(|s| std::mem::take(&mut s.to_delete));
+        for e in del {
+            h.delete_entity(e);
+        }
+    }
+
+    fn event(&mut self, h: &Host, e: Event) {
+        let now = Instant::now();
+        let t = secs(epoch(), now);
+        with(|s| match e {
+            Event::Ready { slot } => {
+                s.me = Some(slot);
+                s.status = if s.role == Some(Role::Host) { "hosting".into() } else { "in the world".into() };
+                if s.role == Some(Role::Joiner) {
+                    say(h, "joined the world");
+                }
+            }
+            Event::Joined(r) => {
+                say(h, &format!("{} joined", r.name));
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None });
+            }
+            Event::Left { slot, name } => {
+                say(h, &format!("{name} left"));
+                if let Some(r) = s.players.remove(&slot)
+                    && let Puppet::Live(e) = r.puppet
+                {
+                    s.to_delete.push(e);
+                }
+            }
+            Event::Chat { name, text, .. } => {
+                say(h, &format!("{name}: {text}"));
+                push_chat(s, &name, &text);
+            }
+            Event::Skin { slot, model } => {
+                if let Some(r) = s.players.get_mut(&slot) {
+                    r.model = model;
+                }
+            }
+            Event::Anim { slot, name } => {
+                if let Some(r) = s.players.get_mut(&slot) {
+                    r.anim = name;
+                }
+            }
+            Event::State { slot, state } => {
+                if let Some(r) = s.players.get_mut(&slot) {
+                    r.track.push(t, pose(&state));
+                    r.last = Some(state);
+                }
+            }
+            Event::World { hour, minute, second, weather } => s.world = Some((hour, minute, second, weather)),
+            Event::Peds(v) => {
+                for p in v {
+                    let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror { vehicle: false, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None });
+                    mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                }
+            }
+            Event::Vehs(v) => {
+                for p in v {
+                    let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror { vehicle: true, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None });
+                    mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                }
+            }
+            Event::Request { slot, .. } => say(h, &format!("#{slot} asked for a car: player vehicles come in a later phase")),
+            Event::Note(n) => h.log(&n),
+            Event::Closed(_) => {}
+        });
+    }
+
+    /// Spawns and despawns puppets, at most a couple per step (each spawn blocks for a while).
+    fn puppets(&mut self, h: &Host, now: Instant) {
+        // players first
+        let want = with(|s| {
+            let fallback = s.own_model_key;
+            s.players.iter().find_map(|(slot, r)| {
+                let needs = match r.puppet {
+                    Puppet::None => true,
+                    Puppet::Failed(t) => now.duration_since(t) > RESPAWN_AFTER,
+                    Puppet::Live(_) => r.puppet_model != r.model,
+                };
+                let p = r.track.newest()?.1;
+                needs.then(|| (*slot, r.model.clone(), p, fallback, r.puppet))
+            })
+        });
+        if let Some((slot, model, p, fallback, old)) = want {
+            if let Puppet::Live(e) = old {
+                h.delete_entity(e);
+            }
+            let mut got = h.spawn_ped(&model, p.pos, p.heading);
+            if got.is_err() && fallback != 0 {
+                got = h.spawn_ped(&format!("{fallback:016x}"), p.pos, p.heading);
+            }
+            let spare = with(|s| match s.players.get_mut(&slot) {
+                Some(r) => {
+                    r.puppet = got.map_or(Puppet::Failed(now), Puppet::Live);
+                    r.puppet_model = model.clone();
+                    r.anim_applied.clear();
+                    None
+                }
+                None => got.ok(), // left meanwhile
+            });
+            if let Some(e) = spare {
+                h.delete_entity(e);
+            }
+        }
+        // actions on player puppets
+        let act = with(|s| s.players.values_mut().find_map(|r| if let (Puppet::Live(e), true) = (r.puppet, r.anim != r.anim_applied) { r.anim_applied = r.anim.clone(); Some((e, r.anim.clone())) } else { None }));
+        if let Some((e, name)) = act {
+            h.ped_action(e, &name);
+        }
+        // mirrored world (joiners): drop the stale, make one new
+        let (stale, make) = with(|s| {
+            let gone: Vec<(bool, u16)> = s.mirrors.iter().filter(|m| now.duration_since(m.1.seen) > MIRROR_GONE).map(|m| *m.0).collect();
+            let mut stale = Vec::new();
+            for k in gone {
+                if let Some(Mirror { puppet: Puppet::Live(e), .. }) = s.mirrors.remove(&k) {
+                    stale.push(e);
+                }
+            }
+            let make = s.mirrors.iter().find(|m| matches!(m.1.puppet, Puppet::None)).and_then(|(k, m)| Some((*k, m.vehicle, m.model, m.track.newest()?.1)));
+            (stale, make)
+        });
+        for e in stale {
+            h.delete_entity(e);
+        }
+        if let Some((k, vehicle, model, p)) = make {
+            let got = if vehicle { h.spawn_vehicle(model, p.pos, p.heading) } else { h.spawn_ped(&format!("{model:016x}"), p.pos, p.heading) };
+            let spare = with(|s| match s.mirrors.get_mut(&k) {
+                Some(m) => {
+                    m.puppet = got.map_or(Puppet::Failed(now), Puppet::Live);
+                    None
+                }
+                None => got.ok(),
+            });
+            if let Some(e) = spare {
+                h.delete_entity(e);
+            }
+        }
+        self.cleanup_puppets(h);
+    }
+
+    // ---- skins ----
+
+    fn skin(&mut self, h: &Host, model: &str) {
+        let model = model.trim().to_ascii_lowercase();
+        if !crate::proto::ident_ok(&model) || model.len() > crate::proto::MAX_MODEL {
+            say(h, "a model id is letters, digits and _ (a ped-models name, or a 16 digit key)");
+            return;
+        }
+        if let Some(c) = self.client.as_mut() {
+            let _ = c.set_skin(&model);
+            if !self.room.is_empty() {
+                h.set_setting(&skin_key(&self.room), &model);
+            }
+        }
+        // our own body: Play-as needs the model key
+        let fallback = with(|s| s.own_model_key);
+        if model.len() == 16 && model.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = h.run_line(LINE_DEVCMD, &format!("playas {model} {model}"));
+            say(h, &r);
+        } else if model == crate::DEFAULT_MODEL && fallback != 0 {
+            let r = h.run_line(LINE_DEVCMD, &format!("playas {fallback:016x} {model}"));
+            say(h, &r);
+        } else {
+            // a name: make a hidden probe ped, the tick reads its model key
+            let at = with(|s| s.own.map(|o| [o.pos[0], o.pos[1], o.pos[2] - 30.0]));
+            match at.map(|p| h.spawn_ped(&model, p, 0.0)) {
+                Some(Ok(e)) => with(|s| s.model_probe = Some((e, model.clone(), None))),
+                _ => say(h, &format!("no person called {model} here")),
+            }
+        }
+    }
+
+    fn skin_probe(&mut self, h: &Host) {
+        let done = with(|s| match &s.model_probe {
+            Some((_, _, Some(_))) => s.model_probe.take(),
+            _ => None,
+        });
+        if let Some((e, name, Some(key))) = done {
+            h.delete_entity(e);
+            let r = h.run_line(LINE_DEVCMD, &format!("playas {key:016x} {name}"));
+            say(h, &r);
+        }
+    }
+}
+
+fn mirror_update(m: &mut Mirror, model: u64, t: f64, p: Pose, now: Instant, del: &mut Vec<[u64; 2]>) {
+    if m.model != model {
+        // the host reused the id for another entity
+        if let Puppet::Live(e) = m.puppet {
+            del.push(e);
+        }
+        *m = Mirror { vehicle: m.vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None };
+    }
+    m.track.push(t, p);
+    m.seen = now;
+}
+
+pub fn push_chat(s: &mut Shared, name: &str, text: &str) {
+    s.chat.push_back((name.to_string(), text.to_string(), Instant::now()));
+    while s.chat.len() > CHAT_KEEP {
+        s.chat.pop_front();
+    }
+}
+
+/// `/players`.
+pub fn players_text() -> String {
+    with(|s| {
+        let Some(role) = s.role else { return "not in a world (/host <pass> or /join <pass>)".into() };
+        let mut out = format!("{} ({}), {} players", s.status, if role == Role::Host { "host" } else { s.found_by }, s.players.len() + 1);
+        out.push_str("\n  you");
+        for (slot, r) in &s.players {
+            // a joiner's only connection is to the host: the others come through the host
+            let path = if role == Role::Host { s.paths.get(slot).copied().unwrap_or("connecting") } else if *slot == 0 { s.paths.get(&0).copied().unwrap_or("connecting") } else { "via host" };
+            out.push_str(&format!("\n  {} [{}] {}", r.name, r.model, path));
+        }
+        out
+    })
+}
+
+/// Unload while the script thread still runs: everything we spawned goes.
+pub fn unloading(h: &Host) {
+    STOP.store(true, Ordering::SeqCst);
+    let all: Vec<[u64; 2]> = with(|s| {
+        let mut v: Vec<[u64; 2]> = s.players.values().map(|r| r.puppet).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
+        v.extend(std::mem::take(&mut s.to_delete));
+        if let Some((e, _, _)) = s.model_probe.take() {
+            v.push(e);
+        }
+        s.players.clear();
+        s.mirrors.clear();
+        v
+    });
+    for e in all {
+        h.delete_entity(e);
+    }
+}

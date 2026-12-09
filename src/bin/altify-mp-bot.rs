@@ -361,13 +361,13 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
             }
             if script == "person" {
                 let p = person.get_or_insert_with(|| Person::new(cn, k));
-                let (pos, vel, mv, heading, wave) = p.step(cn, 0.05, now);
+                // BOT_DIE=1: dead for 5 s of every 30 s (death and respawn tests). The dead lie where
+                // they fell: the walk stops, and goes on from there.
+                let dead = std::env::var("BOT_DIE").is_ok() && (alive % 30.0) > 25.0;
+                let (pos, vel, mv, heading, wave) = if dead { (p.pos, [0.0; 3], Move::Idle, p.heading, false) } else { p.step(cn, 0.05, now) };
                 if wave && !emote.is_empty() {
                     let _ = c.set_anim(&emote);
                 }
-                // BOT_DIE=1: dead for 5 s of every 30 s (death and respawn tests)
-                let dead = std::env::var("BOT_DIE").is_ok() && (alive % 30.0) > 25.0;
-                let (vel, mv) = if dead { ([0.0; 3], Move::Idle) } else { (vel, mv) };
                 c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
                 // BOT_HIT=<amount>: hits the host's player every 5 s (damage tests)
                 if let Some(a) = std::env::var("BOT_HIT").ok().and_then(|v| v.parse::<u16>().ok())

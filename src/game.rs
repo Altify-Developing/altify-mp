@@ -86,6 +86,13 @@ const MAX_SHOTS_DUE: u8 = 10;
 /// behind.
 const AIM_MAX_SPEED: f32 = 2.6;
 const AIM_MAX_BEHIND: f32 = 2.5;
+/// Slower than this (m/s) a player counts as standing: its puppet aims whenever it does.
+const AIM_STAND_SPEED: f32 = 0.5;
+/// A walking puppet's aim point is sent again when it moved this far (m), and its aiming walk is
+/// given again this often (each new aiming walk starts with a pause).
+const AIM_MOVE_WALKING: f32 = 4.0;
+const AIM_RETASK: Duration = Duration::from_millis(1500);
+const AIM_CLOSE: f32 = 0.8;
 /// A puppet that just raised its weapon shoots this long after (the aim task has to be running).
 const AIM_SETTLE: Duration = Duration::from_millis(250);
 const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
@@ -153,6 +160,8 @@ pub struct Remote {
     aim_at: Option<Instant>,
     /// Since when the puppet has been aiming without a break.
     aim_since: Option<Instant>,
+    /// The puppet fell behind while aiming and walks unarmed-style until it has caught up.
+    catching_up: bool,
     leaving: Option<Instant>,
 }
 
@@ -198,6 +207,10 @@ pub struct Walk {
     pub snaps: u32,
     /// Where the puppet really is, last tick.
     pub at: [f32; 3],
+    /// The fastest its player went lately, and when: a puppet still closing the gap after a run
+    /// keeps the run's room for a few seconds after its player stopped.
+    peak: f32,
+    peak_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -398,6 +411,9 @@ fn epoch() -> Instant {
 fn clock_ms(now: Instant) -> u32 {
     (now.duration_since(epoch()).as_millis() & 0xffff_ffff) as u32
 }
+
+/// `snap_log=1` in the settings: every snap of a puppet on foot is logged with its numbers (testing).
+static SNAP_LOG: AtomicBool = AtomicBool::new(false);
 
 /// Whether we are in someone else's world: read on every script frame, before any lock.
 static JOINED: AtomicBool = AtomicBool::new(false);
@@ -689,7 +705,7 @@ pub fn tick(h: &Host) {
                     r.seen_bullets += u32::from(n(IS_BULLET_IN_AREA, &[at[0], at[1], f(12.0), 0]).is_some_and(|x| x[0] & 0xff != 0));
                 }
                 let first = !r.walk.settled;
-                match steer(h, e, &r.track, t, &mut r.walk, now) {
+                match steer(h, e, &r.track, t, &mut r.walk, now, r.aim_applied.is_some()) {
                     OK => s.placed.0 += 1,
                     err => s.placed.1 = err,
                 }
@@ -728,7 +744,7 @@ pub fn tick(h: &Host) {
                         h.place_entity(e, sp.pos, sp.heading, Some(sp.vel));
                     }
                 } else if !m.seated {
-                    steer(h, e, &m.track, t, &mut m.walk, now);
+                    steer(h, e, &m.track, t, &mut m.walk, now, false);
                 }
             }
             if let Some((hh, mm, ss, w)) = s.world
@@ -765,13 +781,24 @@ pub fn aim_point(cam: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
 fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     // nobody aims at a run: a puppet that has to run to keep up lowers its weapon and runs (the
     // aiming walk is slow, and it would fall behind until it had to be put on the spot)
-    let running = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_MAX_SPEED) || r.walk.error > AIM_MAX_BEHIND;
-    let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0 && !running).map(|l| (l.aim_at, l.aim == 2));
+    // (behind: the weapon stays down until the gap is closed, not just under the limit again,
+    // or the puppet would switch between the two walks all the time and get nowhere)
+    r.catching_up = r.walk.error > if r.catching_up { AIM_CLOSE } else { AIM_MAX_BEHIND };
+    let running = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_MAX_SPEED) || r.catching_up;
+    // on the move the weapon comes up only to fire: the game's aiming walk is far slower than a
+    // player's (it pauses at every new order), so a puppet that kept it up would trail its player
+    let moving = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_STAND_SPEED);
+    let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0 && !running && (!moving || l.aim == 2)).map(|l| (l.aim_at, l.aim == 2));
     let again = match (want, r.aim_applied) {
         (None, None) => false,
         (None, Some(_)) | (Some(_), None) => true,
-        (Some((p, f)), Some((q, g))) => f != g || (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2]) > AIM_MOVE || r.aim_at.is_none_or(|t| now.duration_since(t) > AIM_AGAIN),
+        // a walking puppet's aim is carried by its move orders: only a clear change is sent
+        (Some((p, f)), Some((q, g))) => {
+            let moved = (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2]);
+            if r.walk.pace == 0 { f != g || moved > AIM_MOVE || r.aim_at.is_none_or(|t| now.duration_since(t) > AIM_AGAIN) } else { moved > AIM_MOVE_WALKING }
+        }
     };
+    let switched = want.is_some() != r.aim_applied.is_some();
     if again {
         h.ped_aim(e, want.map(|w| w.0), want.is_some_and(|w| w.1));
         r.aim_since = match (want, r.aim_applied) {
@@ -781,9 +808,11 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
         };
         r.aim_applied = want;
         r.aim_at = Some(now);
-        // the move order is given again with it, in the same batch: an aim order on its own
-        // makes the ped stand and aim, which would stop a walking puppet until its next order
-        r.walk.tasked = None;
+        // raising or lowering the weapon changes the walk itself: the move order is given again
+        // with it. A new aim point alone is picked up by the next move order.
+        if switched {
+            r.walk.tasked = None;
+        }
         r.walk.idle_heading = None;
     }
 }
@@ -827,10 +856,20 @@ fn shoot_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
 /// Behind by more than this (m): snap to the spot instead of walking there. Below it the pace
 /// is raised a little to catch up (the soft band).
 const SNAP_AT: f32 = 4.0;
+/// How far behind (m) a puppet may be before it is put on the spot: SNAP_AT, or what its player
+/// covers in 1.5 s when that is more. A puppet whose player breaks into a run starts a moment
+/// late and catches up at a faster pace; putting it on the spot for that would be the snap.
+pub fn snap_at(speed: f32) -> f32 {
+    SNAP_AT.max(speed * 1.5).min(12.0)
+}
+
+const PEAK_FOR: Duration = Duration::from_secs(3);
 /// A new go-to task at most this often (a fresh task restarts the stride).
 const RETASK: Duration = Duration::from_millis(400);
 /// Steer toward where the remote will be this far ahead (s).
 const LOOKAHEAD: f32 = 1.5;
+/// An aiming puppet is sent at least this far ahead (m).
+const AIM_AHEAD: f32 = 8.0;
 
 /// The pace for a ground speed (m/s): 0 idle, 1 walk, 2 run, 3 sprint; and its move blend ratio.
 pub fn pace_of(speed: f32) -> (u8, f32) {
@@ -845,14 +884,21 @@ pub fn pace_of(speed: f32) -> (u8, f32) {
 
 /// The blend with the catch-up for being `err` m behind (soft correction).
 pub fn catch_up(blend: f32, err: f32) -> f32 {
-    if err > 0.8 { (blend * (1.0 + (err - 0.8) * 0.35)).min(3.0) } else { blend }
+    // far behind: a sprint, whatever the player's own pace
+    if err > 3.0 {
+        3.0
+    } else if err > 0.8 {
+        (blend * (1.0 + (err - 0.8) * 0.35)).min(3.0)
+    } else {
+        blend
+    }
 }
 
 /// Script thread: moves a person puppet like a person. The game simulates it (gravity,
 /// collision, its own walk and idle animations); we give it a go-to task toward where the remote
 /// is heading, at the remote's pace, and turn it to the remote's heading when idle. Only when it
 /// is more than SNAP_AT behind (a teleport, a lag spike) is it put on the spot.
-fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant) -> i32 {
+fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant, aiming: bool) -> i32 {
     let n = |id: u64, a: &[u64]| h.native(id, a).ok();
     let Some(p) = track.at(t) else { return OK };
     let Some(cur) = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)) else { return ERR_NO_NATIVE };
@@ -870,13 +916,20 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
             return h.place_entity(e, out, p.heading, Some([0.0; 3]));
         }
     }
-    if err > SNAP_AT || (cur[2] - p.pos[2]).abs() > 4.0 {
+    let speed = p.vel[0].hypot(p.vel[1]);
+    if speed >= w.peak || w.peak_at.is_none_or(|at| now.duration_since(at) > PEAK_FOR) {
+        w.peak = speed;
+        w.peak_at = Some(now);
+    }
+    if err > snap_at(w.peak) || (cur[2] - p.pos[2]).abs() > 4.0 {
         w.snaps += 1;
+        if SNAP_LOG.load(Ordering::Relaxed) {
+            h.log(&format!("snap: {err:.1} m behind (limit {:.1}), dz {:.1}, target speed {speed:.1}, pace {}, tasked {:?} ms ago, delay {:.0} ms", snap_at(w.peak), cur[2] - p.pos[2], w.pace, w.tasked.map(|t| now.duration_since(t).as_millis()), track.delay() * 1000.0));
+        }
         w.tasked = None;
         // the remote's own z (it reports where it stands); gravity settles the rest
         return h.place_entity(e, p.pos, p.heading, Some(p.vel));
     }
-    let speed = p.vel[0].hypot(p.vel[1]);
     let (pace, blend) = pace_of(speed);
     let blend = catch_up(blend, err);
     if pace == 0 {
@@ -895,10 +948,13 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
         }
         return OK;
     }
-    if w.pace == pace && w.tasked.is_some_and(|at| now.duration_since(at) < RETASK) {
+    if w.pace == pace && w.tasked.is_some_and(|at| now.duration_since(at) < if aiming { AIM_RETASK } else { RETASK }) {
         return OK;
     }
-    let ahead = [p.pos[0] + p.vel[0] * LOOKAHEAD, p.pos[1] + p.vel[1] * LOOKAHEAD, p.pos[2]];
+    // an aiming ped slows down within a couple of metres of where it is told to go (the game's
+    // aiming walk), so it is sent farther ahead: at least AIM_AHEAD m along its way
+    let reach = if aiming { LOOKAHEAD.max(AIM_AHEAD / speed.max(0.3)) } else { LOOKAHEAD };
+    let ahead = [p.pos[0] + p.vel[0] * reach, p.pos[1] + p.vel[1] * reach, p.pos[2]];
     h.ped_move(e, ahead, blend, p.heading);
     w.pace = pace;
     w.idle_heading = None;
@@ -1289,6 +1345,7 @@ impl Worker {
         self.client = Some(c);
         self.was_ready = false;
         JOINED.store(role == Role::Joiner, Ordering::Relaxed);
+        SNAP_LOG.store(h.setting("snap_log").is_some_and(|v| v.trim() == "1"), Ordering::Relaxed);
         with(|s| {
             s.role = Some(role);
             s.my_name = name;
@@ -1380,7 +1437,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));
@@ -1879,6 +1936,16 @@ pub fn unloading(h: &Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_puppet_gets_more_room_before_it_is_put_on_the_spot() {
+        assert_eq!(snap_at(0.0), SNAP_AT);
+        assert_eq!(snap_at(1.5), SNAP_AT, "walking: the hard limit");
+        assert!((snap_at(4.5) - 6.75).abs() < 1e-3, "running");
+        assert_eq!(snap_at(40.0), 12.0, "never more than 12 m");
+        // and it runs faster to close the gap
+        assert!(catch_up(2.0, 3.0) > 2.9 && catch_up(1.0, 0.5) == 1.0);
+    }
 
     #[test]
     fn aim_point_follows_the_camera() {

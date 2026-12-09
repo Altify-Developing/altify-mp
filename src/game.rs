@@ -1071,8 +1071,10 @@ impl Worker {
             // Jason is a story character, heavy for the game (the trainer allows 5 near at once;
             // 7 at once crashed the game in a soak): past MAX_STORY_PUPPETS, the neutral person
             let jasons = with(|s| s.players.iter().filter(|(k, r)| **k != slot && matches!(r.puppet, Puppet::Live(_)) && r.puppet_model == crate::DEFAULT_MODEL).count());
+            // the `story_puppets` setting overrides the cap (crash tests)
+            let cap = h.setting("story_puppets").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(MAX_STORY_PUPPETS);
             let name = match model.as_str() {
-                crate::DEFAULT_MODEL if jasons < MAX_STORY_PUPPETS => jason_model(h),
+                crate::DEFAULT_MODEL if jasons < cap => jason_model(h),
                 crate::DEFAULT_MODEL => format!("{NEUTRAL_KEY:016x}"),
                 _ => model.clone(),
             };

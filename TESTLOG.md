@@ -264,3 +264,11 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
   out remakes the puppet on foot. Live: the game hosted and spawned a shared car (`mpcar`); a bot
   rode it in seat 0; the game seated the bot's puppet there (`ride Some((1, 0))`, mp-ride.png:
   the puppet sitting at the car's seat, a dark foggy night).
+- **The round 6 crash (7 Jason puppets), confirming the cause:** not confirmed. With a new
+  `story_puppets` setting raising the cap to 7, the same game took 7 live Jason puppets for
+  150 s without a crash. A second run with round 6's exact load (deaths, hits, a shared car
+  request) also ran 150 s without one. Differences from round 6: those puppets spawned about
+  30 s after a fresh world load. The cap of 3 stays as a precaution (the trainer itself caps
+  story characters at 5 because they are heavy), but the crash cause is still unknown; the core
+  frames in that crash could not be symbolized here (no PDB tool, and that build was since
+  replaced).

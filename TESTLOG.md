@@ -204,3 +204,19 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
   would reshape every other ped of that model too. It needs a per-ped size table in the trainer
   first; the plugin side would be a small message carrying the slider code.
 - Round 5 ended 00:47: game closed unsaved, settings restored from `.user-backup`, bots stopped.
+
+### Rounds 6 and 7, second soak (00:26)
+
+- **Round 6:** the game hosted 7 person bots with everything on (bots die for 5 s of every 30,
+  hit the host for 1 every 5 s, one asks for a shared car). The game crashed about 10 s after
+  the 7 puppets spawned: a breakpoint trap in the game (larp-image+0x3bf4) called from the core.
+  All 7 were Jason, a story character the trainer caps at 5 near the player because "they are
+  heavy", and the plugin spawn path skipped that cap; earlier soaks used other models and
+  survived.
+
+  Fix: at most 3 puppets use Jason's story model at once; the rest get the neutral person. The
+  round guard now also restores the settings and stops the bots when the game exits on its
+  own (crash). The crash's core frames are not symbolized (no symbolizer for the PDB here), so
+  the cause is inferred from the timing and the trainer's own cap.
+- **Round 7:** same load with the cap. The game was still up 40 s after all 7 joined; the 20
+  minute soak is running (round7-soak.log).

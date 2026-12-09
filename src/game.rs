@@ -49,6 +49,8 @@ const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CHAT_KEEP: usize = 8;
 /// Shared cars (/mpcar) the host keeps at once.
 const SHARED_CARS: usize = 8;
+/// Puppets in Jason's story model at once; more get the neutral person.
+const MAX_STORY_PUPPETS: usize = 3;
 /// The action a dead player's puppet plays (from the trainer's act list).
 const DEAD_ACTION: &str = "play_dead";
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
@@ -1030,7 +1032,14 @@ impl Worker {
             }
             // "jason" is Jason's story model (or the jason_key setting); anything that fails to
             // spawn falls back to the neutral person
-            let name = if model == crate::DEFAULT_MODEL { jason_model(h) } else { model.clone() };
+            // Jason is a story character, heavy for the game (the trainer allows 5 near at once;
+            // 7 at once crashed the game in a soak): past MAX_STORY_PUPPETS, the neutral person
+            let jasons = with(|s| s.players.iter().filter(|(k, r)| **k != slot && matches!(r.puppet, Puppet::Live(_)) && r.puppet_model == crate::DEFAULT_MODEL).count());
+            let name = match model.as_str() {
+                crate::DEFAULT_MODEL if jasons < MAX_STORY_PUPPETS => jason_model(h),
+                crate::DEFAULT_MODEL => format!("{NEUTRAL_KEY:016x}"),
+                _ => model.clone(),
+            };
             let mut got = h.spawn_ped(&name, p.pos, p.heading);
             if got.is_err() && fallback != 0 {
                 got = h.spawn_ped(&format!("{fallback:016x}"), p.pos, p.heading);

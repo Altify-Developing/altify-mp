@@ -287,3 +287,34 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
 - **Night end** (01:56): game closed unsaved, settings restored from `.user-backup`, bots and
   guards stopped. Installed: core = worldsmith main `476bac6` (API 1.6); `altify_mp.dll` from
   altify-mp `fb96f87`, the build that passed this soak.
+
+### Round 11: real models, emotes, weapons, seats, party commands (02:00)
+
+Host API 1.7 (worldsmith `df03218`): `ped_weapon`, and `ped_action` also takes dance variants
+(`twerk:3`) and the names `/e` matches.
+
+- **Real models:** with no skin chosen, each player sends the model they really play. The game
+  host played Lucia, and the bot saw "Player joined (6b13b6b43f959856)", Lucia's key, not
+  "jason". Jason and Lucia keys count toward the story cap.
+- **Lucia's look:** the bot received the host's look (sizes plus 2 kits). Seeing it on a Lucia
+  puppet in the game was not possible here: this game runs the trainer's partner swap, which
+  maps Lucia's key to the partner model.
+- **Emotes:** `chat e wave` in the game reached the bot as action "wave". The plugin watches
+  `/e` lines and lets the trainer still play them locally.
+- **Weapons:** after `/giveweapon` the bot saw the host's weapon `a856495a`. A bot reporting
+  that weapon got its puppet `ped_weapon` orders (the guards' weapon collections, then that
+  weapon). Unconfirmed in screenshots: a close shot shows the puppet's hand raised but no clear
+  weapon. No aiming or shooting pose: the game's named natives have no aim or shoot task (only
+  `TASK_COMBAT_PED`, which needs a target ped).
+- **Seats:** bots of a swarm now each take their own seat (bot 1 seat 0, bot 2 seat 1, ...).
+  Seat changes are warps (SET_PED_INTO_VEHICLE), with no enter or exit animation.
+- **Party commands:**
+  - `/host` while hosting and `/join` while hosting both reply "you are hosting a world:
+    /leave first, then /host again" (or `/join again`);
+  - `/kick <name>` (host) and `/name <name>` (saved), unit tested;
+  - the cap refused 2 bots while 2 killed bots still held their slots for the 8 s silence limit,
+    then let them in.
+- **Host leaving:** the party ends, and joiners get "the host closed the world" or "the host
+  left". No host migration; documented in the README.
+- The README is now a full player guide (install, host, join, commands, what is and is not
+  shared, troubleshooting, security, verifying the build).

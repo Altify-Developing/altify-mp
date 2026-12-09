@@ -219,6 +219,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let (mut last_state, mut last_chat, mut last_skin) = (Instant::now(), Instant::now(), Instant::now());
     let mut joined_at: Option<Instant> = None;
     let mut person: Option<Person> = None;
+    let mut host_weapon = 0u32;
     let mut last_hit = Instant::now();
     let emote = std::env::var("BOT_EMOTE").unwrap_or_default();
     let mut skin = 0;
@@ -244,6 +245,10 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                         log(&o.name, t0, &format!("host state: health {} outfit {:08x} vehicle {:016x}", state.health, state.outfit, state.vehicle));
                     }
                     host_pos = Some(state.pos);
+                    if state.weapon != host_weapon {
+                        host_weapon = state.weapon;
+                        log(&o.name, t0, &format!("host weapon {:08x}", state.weapon));
+                    }
                     stats.0 += 1;
                 }
                 Event::State { .. } => stats.0 += 1,
@@ -251,6 +256,8 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 Event::Joined(r) => log(&o.name, t0, &format!("{} joined ({})", r.name, r.model)),
                 Event::Left { name, .. } => log(&o.name, t0, &format!("{name} left")),
                 Event::Hurt { by, amount, .. } => log(&o.name, t0, &format!("hit by #{by} for {amount}")),
+                Event::Skin { slot, model } => log(&o.name, t0, &format!("skin of #{slot}: {model}")),
+                Event::Anim { slot, name } => log(&o.name, t0, &format!("action of #{slot}: {name:?}")),
                 Event::Look { slot, look } => log(&o.name, t0, &format!("look of #{slot}: {} ({} bytes)", &look[..look.len().min(60)], look.len())),
                 Event::World { hour, minute, weather, .. } => {
                     if stats.1.is_multiple_of(30) {
@@ -335,7 +342,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 let lane = if k % 2 == 1 { 1.2 } else { -1.2 };
                 let pos = [cn[0] + x, cn[1] + lane, cn[2]];
                 let vel = [1.5 * dir, 0.0, 0.0];
-                c.set_state(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
+                c.set_state(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -348,7 +355,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 // BOT_DIE=1: dead for 5 s of every 30 s (death and respawn tests)
                 let dead = std::env::var("BOT_DIE").is_ok() && (alive % 30.0) > 25.0;
                 let (vel, mv) = if dead { ([0.0; 3], Move::Idle) } else { (vel, mv) };
-                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: 0, vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
+                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
                 // BOT_HIT=<amount>: hits the host's player every 5 s (damage tests)
                 if let Some(a) = std::env::var("BOT_HIT").ok().and_then(|v| v.parse::<u16>().ok())
                     && now.duration_since(last_hit) >= Duration::from_secs(5)
@@ -377,7 +384,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
             };
             let heading = if mv == Move::Idle { 0.0 } else { heading_of(vel) };
             let mv = if o.drive != 0 { Move::InVehicle } else { mv };
-            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
+            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
         }
         if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
             last_chat = now;
@@ -448,7 +455,7 @@ fn host(o: Opts, t0: Instant) {
                 last_state = now;
                 let a = t * 0.3;
                 let vel = [-1.5 * a.sin(), 1.5 * a.cos(), 0.0];
-                c.set_state(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
+                c.set_state(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1 });
             }
             if now.duration_since(last_ents) >= Duration::from_millis(100) {
                 last_ents = now;
@@ -512,4 +519,9 @@ fn bot_ride() -> (u16, i8) {
         let (a, b) = v.split_once(',')?;
         Some((a.trim().parse::<u16>().ok()? + 1, b.trim().parse::<i8>().ok()?))
     }).unwrap_or((0, -1))
+}
+
+/// BOT_WEAPON=<weapon name or hash in hex>: the weapon the bot says it holds (weapon tests).
+fn bot_weapon() -> u32 {
+    std::env::var("BOT_WEAPON").ok().map_or(0, |v| u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| joaat(&v)))
 }

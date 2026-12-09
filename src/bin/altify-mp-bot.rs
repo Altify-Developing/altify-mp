@@ -13,6 +13,7 @@
 //   --local            relay and internet lookups off (LAN / loopback only)
 //   --port P           host: the UDP port (default 27015)
 //   --lan-port P       the LAN probe port (default 27016)
+//   --drive KEY        report driving a vehicle of this model key (hex)
 
 use altify_mp::client::{Client, parse_addr};
 use altify_mp::net::NetConfig;
@@ -34,6 +35,8 @@ struct Opts {
     secs: u64,
     cfg: NetConfig,
     lan_port: u16,
+    /// Report driving this vehicle model (player vehicle tests).
+    drive: u64,
 }
 
 fn log(who: &str, t0: Instant, msg: &str) {
@@ -47,7 +50,7 @@ fn args() -> (String, Opts, usize) {
         std::process::exit(2);
     }
     let mode = a[0].clone();
-    let mut o = Opts { pass: a[1].clone(), addr: None, name: "Bot".into(), script: "all".into(), secs: 600, cfg: NetConfig::default(), lan_port: altify_mp::lan::LAN_PORT };
+    let mut o = Opts { pass: a[1].clone(), addr: None, name: "Bot".into(), script: "all".into(), secs: 600, cfg: NetConfig::default(), lan_port: altify_mp::lan::LAN_PORT, drive: 0 };
     let mut n = 1;
     let mut i = 2;
     if mode == "swarm" {
@@ -63,6 +66,7 @@ fn args() -> (String, Opts, usize) {
             "--secs" => o.secs = v.parse().unwrap_or(600),
             "--port" => o.cfg.port = v.parse().unwrap_or(27015),
             "--lan-port" => o.lan_port = v.parse().unwrap_or(27016),
+            "--drive" => o.drive = u64::from_str_radix(&v, 16).unwrap_or(0),
             "--local" => {
                 let port = o.cfg.port;
                 o.cfg = NetConfig::local_only();
@@ -219,7 +223,8 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 _ => (cn, [0.0; 3], Move::Idle),
             };
             let heading = if mv == Move::Idle { 0.0 } else { heading_of(vel) };
-            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: 0 });
+            let mv = if o.drive != 0 { Move::InVehicle } else { mv };
+            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: o.drive });
         }
         if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
             last_chat = now;

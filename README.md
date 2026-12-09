@@ -85,7 +85,7 @@ mdns=on              # mDNS on the local network
 port=27015           # the host's UDP port
 lan_port=27016       # the LAN / VPN discovery port
 chat_key=59          # the chat key (hex virtual key, 59 = Y)
-jason_key=           # Jason's 64-bit model key (16 hex digits); unset, "jason" shows a neutral person
+jason_key=           # a model key (16 hex digits) to show for "jason"; unset, Jason's own story model
 skin.<world id>=...  # your skin per world (set by /skin)
 ```
 

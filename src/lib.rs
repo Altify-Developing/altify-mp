@@ -166,6 +166,15 @@ pub fn verb(line: &str) -> Option<String> {
         }
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),
+        "mpshot" if !rest.is_empty() => {
+            let w: Vec<&str> = rest.split_whitespace().collect();
+            let size = match w.as_slice() {
+                [_, .., a, b] => a.parse().ok().zip(b.parse().ok()),
+                _ => None,
+            };
+            let path = if size.is_some() { w[..w.len() - 2].join(" ") } else { rest.to_string() };
+            overlay::save_bmp(&path, size).unwrap_or_else(|e| e)
+        }
         "say" if !rest.is_empty() => {
             game::queue(game::Cmd::Say(rest.to_string()));
             String::new()
@@ -221,6 +230,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("anim", "<action> | stop: play an action the others see"),
         ("mpname", "<name>: your name in worlds"),
         ("mpdebug", "puppets and placement, for testing"),
+        ("mpshot", "<file.bmp>: the HUD as a picture, for screenshots"),
     ] {
         h.add_verb(v, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());
     }

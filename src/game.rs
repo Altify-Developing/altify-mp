@@ -100,6 +100,8 @@ pub struct Shared {
     /// Joiner: the host's clock and weather, and what was applied.
     world: Option<(u8, u8, u8, u32)>,
     world_applied: Option<(u8, u32)>,
+    /// We froze the weather to the host's: unfreeze it once after leaving.
+    weather_held: bool,
     pub chat: VecDeque<(String, String, Instant)>,
     pub typing: Option<String>,
     /// The player list shows until then (/players, or the chat key's list).
@@ -170,14 +172,22 @@ pub fn net_config(h: &Host) -> NetConfig {
     c
 }
 
-/// A neutral person every build has (the trainer's default spawn): what "jason" becomes until
-/// `jason_key` is set. Not our own model: the trainer's per-model body sliders and the partner
-/// swap apply to every copy of it (the first live round's puppets came out as giant partners).
+/// A neutral person every build has (the trainer's default spawn): the last resort for "jason".
+/// Never our own model: the trainer's per-model body sliders and the partner swap apply to every
+/// copy of it (the first live round's puppets came out as giant partners).
 const NEUTRAL_KEY: u64 = 0x3fdc_a8bf_d9f8_00ae;
 
-/// The model key "jason" means: the `jason_key` setting, else a neutral person.
-fn jason_key(h: &Host, _own: u64) -> u64 {
-    h.setting("jason_key").and_then(|k| u64::from_str_radix(k.trim(), 16).ok()).filter(|&k| k != 0).unwrap_or(NEUTRAL_KEY)
+/// Jason's story player model, by its name in the host's ped-models list (resolved on the
+/// player's machine; verified live: it spawns Jason).
+const JASON_MODEL: &str = "player_story000_01";
+
+/// What "jason" spawns as: the `jason_key` setting (hex), else Jason's model name.
+fn jason_model(h: &Host) -> String {
+    h.setting("jason_key").map(|k| k.trim().to_ascii_lowercase()).filter(|k| k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_else(|| JASON_MODEL.to_string())
+}
+
+fn jason_key(_h: &Host, _own: u64) -> u64 {
+    NEUTRAL_KEY
 }
 
 fn lan_port(h: &Host) -> u16 {
@@ -237,7 +247,13 @@ pub fn tick(h: &Host) {
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
         *key = n(GET_ENTITY_MODEL, probe).map(|r| r[0]).filter(|&k| k != 0);
     }
-    let Some(role) = s.role else { return };
+    let Some(role) = s.role else {
+        // out of a world: the game's own weather runs again
+        if std::mem::take(&mut s.weather_held) {
+            n(SET_WEATHER_TYPE_FROZEN, &[0]);
+        }
+        return;
+    };
     let t = secs(epoch(), now);
 
     // puppets of remote players, and their name tags
@@ -279,6 +295,7 @@ pub fn tick(h: &Host) {
                 if w != 0 {
                     n(SET_WEATHER_TYPE, &[u64::from(w), 1, 1, 0, f(0.0), 0, 1]);
                     n(SET_WEATHER_TYPE_FROZEN, &[1]);
+                    s.weather_held = true;
                 }
                 s.world_applied = Some((hh, w));
             }
@@ -635,8 +652,10 @@ impl Worker {
                 });
                 h.delete_entity(e);
             }
-            // "jason" is a name only the settings can resolve: straight to its key
-            let mut got = if model == crate::DEFAULT_MODEL { Err(0) } else { h.spawn_ped(&model, p.pos, p.heading) };
+            // "jason" is Jason's story model (or the jason_key setting); anything that fails to
+            // spawn falls back to the neutral person
+            let name = if model == crate::DEFAULT_MODEL { jason_model(h) } else { model.clone() };
+            let mut got = h.spawn_ped(&name, p.pos, p.heading);
             if got.is_err() && fallback != 0 {
                 got = h.spawn_ped(&format!("{fallback:016x}"), p.pos, p.heading);
             }
@@ -735,15 +754,13 @@ impl Worker {
                 h.set_setting(&skin_key(&self.room), &model);
             }
         }
-        // our own body: Play-as needs the model key
-        let fallback = jason_key(h, with(|s| s.own_model_key));
-        if model.len() == 16 && model.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let r = h.run_line(LINE_DEVCMD, &format!("playas {model} {model}"));
-            say(h, &r);
-        } else if model == crate::DEFAULT_MODEL && fallback != 0 {
-            let r = h.run_line(LINE_DEVCMD, &format!("playas {fallback:016x} {model}"));
+        // our own body: Play-as needs the model key ("jason": his story model)
+        let body = if model == crate::DEFAULT_MODEL { jason_model(h) } else { model.clone() };
+        if body.len() == 16 && body.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = h.run_line(LINE_DEVCMD, &format!("playas {body} {model}"));
             say(h, &r);
         } else {
+            let model = body;
             // a name: make a hidden probe ped, the tick reads its model key
             let at = with(|s| s.own.map(|o| [o.pos[0], o.pos[1], o.pos[2] - 30.0]));
             match at.map(|p| h.spawn_ped(&model, p, 0.0)) {
@@ -793,7 +810,9 @@ pub fn debug_text() -> String {
         for (slot, r) in &s.players {
             out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen));
         }
-        out.push_str(&format!("\n  mirrors {}", s.mirrors.len()));
+        let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
+        let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();
+        out.push_str(&format!("\n  mirrors {} (peds live {}, vehicles live {}, failed {}) world from host {:?} applied {:?}", s.mirrors.len(), live(false), live(true), failed, s.world, s.world_applied));
         out
     })
 }

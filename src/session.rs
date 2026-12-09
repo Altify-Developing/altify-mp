@@ -16,6 +16,8 @@ pub const C_YOU: u8 = 0;
 pub const C_PRESENT: u8 = 1;
 pub const C_GONE: u8 = 2;
 pub const C_FULL: u8 = 3;
+/// A joiner says something to the host at least this often.
+const KEEPALIVE: Duration = Duration::from_secs(1);
 
 /// A token bucket (rate limits per peer).
 #[derive(Debug)]
@@ -62,7 +64,7 @@ pub struct Timing {
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { hello_every: Duration::from_secs(2), join_every: Duration::from_secs(1), no_host: Duration::from_secs(30), silence: Duration::from_secs(15), state_every: Duration::from_millis(50) }
+        Timing { hello_every: Duration::from_secs(2), join_every: Duration::from_secs(1), no_host: Duration::from_secs(30), silence: Duration::from_secs(8), state_every: Duration::from_millis(50) }
     }
 }
 
@@ -239,6 +241,9 @@ impl Session {
     /// Our latest state; the joiner sends it at once, the host batches it.
     pub fn set_state(&mut self, s: PlayerState) {
         self.own = Some(s);
+        if self.role == Role::Joiner {
+            self.last_states = Instant::now();
+        }
         if self.role == Role::Joiner
             && self.ready
             && let Some(h) = self.host
@@ -378,6 +383,17 @@ impl Session {
                     }
                 } else if self.host.and_then(|h| self.peers.get(&h)).is_none_or(|p| now.duration_since(p.heard) > self.timing.silence) {
                     self.close("the host went quiet");
+                } else if let Some(h) = self.host
+                    && now.duration_since(self.last_states) >= KEEPALIVE
+                {
+                    // quiet for a second (a stalled game, no state yet): the host must not take
+                    // us for gone. Our last state again, or a repeated Join (answered with the roster).
+                    self.last_states = now;
+                    let msg = match self.own {
+                        Some(s) => Msg::State(s),
+                        None => Msg::Join { name: self.name.clone(), model: self.model.clone() },
+                    };
+                    self.send(h, msg);
                 }
             }
         }

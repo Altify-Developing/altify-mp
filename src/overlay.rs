@@ -68,6 +68,7 @@ pub fn draw(f: &mut Frame) -> bool {
     if w <= 0 || h <= 0 || f.bits.is_null() || f.hdc.is_null() {
         return false;
     }
+    *LAST_SIZE.lock().unwrap_or_else(|p| p.into_inner()) = (w, h);
     let size = (h / 54).clamp(13, 24);
     let texts = layout(w, h, size + 4);
     if texts.is_empty() {
@@ -104,3 +105,57 @@ pub fn draw(f: &mut Frame) -> bool {
     }
     true
 }
+
+/// `/mpshot <file.bmp> [w h]`: draws the HUD into a 32-bit BMP (premultiplied BGRA, alpha kept)
+/// for a screenshot script to lay over a capture of the game window. The size defaults to the
+/// last one the host asked for (the host draws only while the game has the focus).
+pub fn save_bmp(path: &str, size: Option<(i32, i32)>) -> Result<String, String> {
+    let (w, h) = size.unwrap_or_else(|| *LAST_SIZE.lock().unwrap_or_else(|p| p.into_inner()));
+    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+        return Err("give the size: mpshot <file.bmp> <width> <height>".into());
+    }
+    let mut px = vec![0u32; (w * h) as usize];
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if !bmp.is_null() && !bits.is_null() {
+            let old = SelectObject(dc, bmp);
+            std::ptr::write_bytes(bits as *mut u32, 0, px.len());
+            let mut f = Frame { hdc: dc, bits: bits as *mut u32, width: w, height: h, client_w: w, client_h: h };
+            draw(&mut f);
+            GdiFlush();
+            let n = px.len();
+            px.copy_from_slice(std::slice::from_raw_parts(bits as *const u32, n));
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+    let mut out = Vec::with_capacity(54 + px.len() * 4);
+    let size = 54 + px.len() as u32 * 4;
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&(-h).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    px.iter().for_each(|p| out.extend_from_slice(&p.to_le_bytes()));
+    std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))?;
+    Ok(format!("HUD {w}x{h} saved to {path}"))
+}
+
+/// The client size the host last asked the HUD for.
+static LAST_SIZE: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));

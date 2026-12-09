@@ -60,3 +60,39 @@ settings LAN only (relay, dns, dht and mdns off), the game muted, below normal p
 - Player vehicles (phase 4, now in code): a vehicle puppet while a player drives, with the
   person hidden under it.
 - The 20 minute load test (it got to about 6 minutes).
+
+### Round 3 (20:38), after CS2
+
+Same setup, with the round guard running: it mutes every 30 s, and if cs2.exe appears it closes
+the round within 2 minutes and restores the settings.
+
+- **Host streaming:** the game hosts and a probe bot joins. In 30 s the bot saw 64 ped ids and 32
+  vehicle ids (the full budget) and a sample vehicle key, `f1f7ff01f23fe089`.
+- **Game joins a bot host** (fake world: fast clock, changing weather, 4 peds, 2 cars):
+  - the game finds the bot host by LAN discovery and joins; the host's puppet is live;
+  - 4 of 4 mirrored peds are live; the host's clock and weather are applied (22:42 at night,
+    05:31 at dawn; screenshot mp-r3-mirrors-hud);
+  - with density 0 the roads empty out.
+- **Mirrored vehicles:** they first failed. The host's script spawn timed out on an ordinary car
+  ("not done in time, status 7"). Fixed in the host (worldsmith `259ad99`): plugin cars now use
+  the trainer's own car spawn, which loads the model first. After that, 2 of 2 are live.
+- **HUD screenshots:** the host draws the overlay only while the game window has the focus (by
+  design), and a hidden test game never has it. New: `mpshot <file.bmp> <w> <h>` renders the HUD
+  to a picture, and F:\gta6-work\tools\shot-hud.ps1 lays it over a capture of the game. Verified:
+  the player list (`BotHost  direct`) and chat both ways show (mp-r3-hud-hud.png).
+- **Jason found:** `player_story000_01` spawns Jason (checked with the trainer's `spawnped`,
+  mp-r3-story.png). "jason" puppets now resolve that name on the player's machine; the
+  `jason_key` setting still overrides it.
+- **Hot swaps:** the plugin, and then the core with it, unloaded and reloaded several times while
+  joined. The bot host saw "GameHost left", the puppets were gone after each unload, and
+  rejoining worked each time.
+- **Host quits** (bot process killed): the game noticed after about 16 to 19 s (the 15 s
+  silence limit) and cleared its puppets and mirrors. Cut the limit to 8 s, with a 1 s keepalive
+  from joiners, so a quiet joiner isn't taken for gone. The weather the host froze is now
+  unfrozen after leaving.
+- **Wrong pass:** `join the wrong pass` next to a bot host with the right one: no join, and the
+  host saw nobody.
+- **Player vehicles:** a bot reports driving `f1f7ff01f23fe089`, and the game spawns a vehicle
+  puppet for it and drives it along the bot's path (`mpdebug`: `car Live(...)`). The person
+  puppet waits hidden under it.
+- 20 minute load test with 7 bots against the game host: running (round3-soak.log).

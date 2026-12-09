@@ -70,6 +70,11 @@ impl Client {
         }
         self.sess.tick(now);
         self.flush();
+        if let Some(l) = &self.link {
+            for slot in self.sess.take_gone() {
+                l.drop_slot(slot);
+            }
+        }
         self.sess.take_events()
     }
 

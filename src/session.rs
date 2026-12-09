@@ -149,6 +149,8 @@ pub struct Session {
     /// Frames for the link: (reliable, `[to][sealed]`).
     out: Vec<(bool, Vec<u8>)>,
     events: Vec<Event>,
+    /// Host: slots dropped for silence whose connections the link should close.
+    gone: Vec<u8>,
 }
 
 /// Movement and the mirrored world are sent again all the time: a lost one is not worth waiting
@@ -194,6 +196,7 @@ impl Session {
             refused: 0,
             out: Vec::new(),
             events: Vec::new(),
+            gone: Vec::new(),
         }
     }
 
@@ -229,6 +232,10 @@ impl Session {
     /// Frames for the link: (reliable, `[to][sealed]`).
     pub fn take_out(&mut self) -> Vec<(bool, Vec<u8>)> {
         std::mem::take(&mut self.out)
+    }
+    /// Host: the slots dropped for silence since the last call.
+    pub fn take_gone(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.gone)
     }
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
@@ -473,7 +480,11 @@ impl Session {
                 }
                 let silent: Vec<u8> = self.peers.iter().filter(|p| p.1.info.is_some() && now.duration_since(p.1.heard) > self.timing.silence).map(|p| *p.0).collect();
                 for s in silent {
+                    // told in case it is still there (it can join again), then its connection
+                    // goes, so a crashed game does not hold its place in the party
+                    self.send(s, Msg::Refused { why: "timed out (nothing heard from you for a while)".into() });
                     self.drop_peer(s, true);
+                    self.gone.push(s);
                 }
             }
             Role::Joiner => {

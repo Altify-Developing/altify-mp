@@ -245,6 +245,30 @@ fn kicks_floods_and_the_host_leaving() {
     assert!(why.contains("the host closed the world") || why.contains("the host left"), "{why}");
 }
 
+/// A joiner that vanishes without a goodbye (a crashed game) gives its place back within the
+/// silence limit: the host closes its connection, so the next joiner is not told "full".
+#[test]
+fn a_crashed_joiner_frees_its_place() {
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "crashed joiner 55";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut j = Client::join(pass, "Gone", "jason", &cfg, lan_port, Some(addr)).expect("join");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut j], &mut logs, 20, |l| joined(&l[1])));
+    j.abandon();
+    let t0 = Instant::now();
+    let mut hl = vec![Vec::new()];
+    assert!(run(&mut [&mut host], &mut hl, 20, |l| has(&l[0], |e| matches!(e, Event::Left { name, .. } if name == "Gone"))));
+    while !host.paths().is_empty() && t0.elapsed() < Duration::from_secs(14) {
+        run(&mut [&mut host], &mut hl, 1, |_| false);
+    }
+    assert!(host.paths().is_empty(), "its connection is closed, not kept until QUIC times out: {:?}", host.paths());
+    assert!(t0.elapsed() < Duration::from_secs(14), "{:?}", t0.elapsed());
+    host.leave();
+}
+
 /// A full party: the eighth joiner is told the party is full, and gets in once someone leaves.
 #[test]
 fn a_full_party_refuses_and_then_admits() {

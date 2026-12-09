@@ -20,6 +20,10 @@
 //   --no-lan           no LAN probe, no mDNS: internet lookups only
 //   --relay-only       no direct paths: through an iroh relay only
 //   --drive KEY        report driving a vehicle of this model key (hex)
+//   --lag MS           a bad network on purpose: every frame this bot sends or receives is held
+//   --jitter MS        MS (one way, so the round trip is twice that), plus up to the jitter,
+//   --loss PCT         and PCT percent are lost (datagrams gone, reliable frames a retransmit late)
+//                      script drive: drives a winding 25 m/s loop (needs --drive KEY)
 
 use altify_mp::client::{Client, parse_addr};
 use altify_mp::net::NetConfig;
@@ -59,6 +63,8 @@ fn args() -> (String, Opts, usize) {
     let mut o = Opts { pass: a[1].clone(), addr: None, name: "Bot".into(), script: "all".into(), secs: 600, cfg: NetConfig::default(), lan_port: altify_mp::lan::LAN_PORT, drive: 0 };
     let mut n = 1;
     let mut i = 2;
+    // the simulated network is kept apart: --local replaces the rest of the config
+    let mut sim = altify_mp::net::Sim::default();
     if mode == "swarm" {
         n = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(3);
         i = 3;
@@ -87,6 +93,9 @@ fn args() -> (String, Opts, usize) {
                 continue;
             }
             "--drive" => o.drive = u64::from_str_radix(&v, 16).unwrap_or(0),
+            "--lag" => sim.lag_ms = v.parse().unwrap_or(0),
+            "--jitter" => sim.jitter_ms = v.parse().unwrap_or(0),
+            "--loss" => sim.loss = v.parse().unwrap_or(0.0),
             "--local" => {
                 let port = o.cfg.port;
                 o.cfg = NetConfig::local_only();
@@ -98,6 +107,7 @@ fn args() -> (String, Opts, usize) {
         }
         i += 2;
     }
+    o.cfg.sim = sim;
     (mode, o, n)
 }
 
@@ -268,8 +278,8 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     }
                     stats.1 += 1;
                 }
-                Event::Peds(v) => peds.extend(v.iter().map(|p| p.id)),
-                Event::Vehs(v) => {
+                Event::Peds(_, v) => peds.extend(v.iter().map(|p| p.id)),
+                Event::Vehs(_, v) => {
                     vehs.extend(v.iter().map(|p| p.id));
                     // BOT_RIDE_MODEL=<model key>: ride the first streamed car of that model (seat 0)
                     if let Some(m) = std::env::var("BOT_RIDE_MODEL").ok().and_then(|x| u64::from_str_radix(&x, 16).ok())
@@ -345,7 +355,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 let lane = if k % 2 == 1 { 1.2 } else { -1.2 };
                 let pos = [cn[0] + x, cn[1] + lane, cn[2]];
                 let vel = [1.5 * dir, 0.0, 0.0];
-                c.set_state(aimed(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3] }));
+                c.set_state(aimed(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -358,7 +368,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 // BOT_DIE=1: dead for 5 s of every 30 s (death and respawn tests)
                 let dead = std::env::var("BOT_DIE").is_ok() && (alive % 30.0) > 25.0;
                 let (vel, mv) = if dead { ([0.0; 3], Move::Idle) } else { (vel, mv) };
-                c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3] }));
+                c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
                 // BOT_HIT=<amount>: hits the host's player every 5 s (damage tests)
                 if let Some(a) = std::env::var("BOT_HIT").ok().and_then(|v| v.parse::<u16>().ok())
                     && now.duration_since(last_hit) >= Duration::from_secs(5)
@@ -378,6 +388,15 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     let vel = [-r * w * a.sin(), r * w * a.cos(), 0.0];
                     (pos, vel, Move::from_speed(r * w))
                 }
+                "drive" => {
+                    // a winding loop at about 25 m/s: the radius swings between 52 and 68 m
+                    let w = 0.4;
+                    let a = alive * w + phase;
+                    let r = 60.0 + 8.0 * (3.0 * a).sin();
+                    let dr = 24.0 * (3.0 * a).cos() * w;
+                    let pos = [cn[0] + r * a.cos(), cn[1] + r * a.sin(), cn[2]];
+                    (pos, [dr * a.cos() - r * w * a.sin(), dr * a.sin() + r * w * a.cos(), 0.0], Move::InVehicle)
+                }
                 "follow" => {
                     let hp = host_pos.unwrap_or(cn);
                     let p = [hp[0] - 2.0 - k as f32, hp[1] - 2.0, hp[2]];
@@ -391,7 +410,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 let _ = c.set_anim(&name);
                 log(&o.name, t0, &format!("emote {name}"));
             }
-            c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3] }));
+            c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
         }
         if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
             last_chat = now;
@@ -462,7 +481,7 @@ fn host(o: Opts, t0: Instant) {
                 last_state = now;
                 let a = t * 0.3;
                 let vel = [-1.5 * a.sin(), 1.5 * a.cos(), 0.0];
-                c.set_state(aimed(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3] }));
+                c.set_state(aimed(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
             }
             if now.duration_since(last_ents) >= Duration::from_millis(100) {
                 last_ents = now;
@@ -487,7 +506,7 @@ fn host(o: Opts, t0: Instant) {
                         })
                         .collect()
                 };
-                c.send_entities(&peds, &vehs);
+                c.send_entities(clock(), &peds, &vehs);
             }
         }
         if now.duration_since(last_world) >= Duration::from_secs(1) {
@@ -500,6 +519,11 @@ fn host(o: Opts, t0: Instant) {
     }
     log(&o.name, t0, "done, closing the world");
     c.leave();
+}
+
+/// The bot's clock for the samples it sends (ms since it started).
+fn clock() -> u32 {
+    (since_start() * 1000.0) as u32
 }
 
 /// BOT_OUTFIT=<outfit hash in hex>: the outfit the bot says it wears (outfit sync tests).
@@ -527,6 +551,11 @@ fn aimed(mut s: PlayerState) -> PlayerState {
     let Some(d) = std::env::var("BOT_AIM").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|d| d.len() == 3) else { return s };
     let firing = std::env::var("BOT_FIRE").is_ok() && since_start() % 4.0 < 1.5;
     s.aim = if firing { 2 } else { 1 };
+    // 6 shots a second while firing, counted over the whole run
+    if std::env::var("BOT_FIRE").is_ok() {
+        let t = since_start();
+        s.shots = ((((t / 4.0).floor() * 1.5 + (t % 4.0).min(1.5)) * 6.0) as u32 & 0xff) as u8;
+    }
     s.aim_at = [s.pos[0] + d[0], s.pos[1] + d[1], s.pos[2] + d[2]];
     s
 }

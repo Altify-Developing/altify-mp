@@ -32,7 +32,7 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
         // the player list's box (top right), while it shows: no name tag is drawn over it
         let list = s.list_until.is_some_and(|t| std::time::Instant::now() < t);
         let (px, py0) = (w - 300, h / 6);
-        let list_box = (px - 40, py0 - line, w, py0 + line * (s.players.len() as i32 + 2));
+        let list_box = (px - 40, py0 - line, w, py0 + line * (s.players.len() as i32 + 3));
         for r in s.players.values() {
             if let Some((x, y)) = r.screen
                 && (0.0..=1.0).contains(&x)
@@ -51,6 +51,8 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
         if list {
             let mut py = py0;
             out.push(Text { s: format!("Altify MP: {} ({} players)", s.status, s.players.len() + 1), x: px, y: py, colour: 0x7fd4ff, centre: false });
+            py += line;
+            out.push(Text { s: format!("{} (you)", s.my_name), x: px, y: py, colour: 0xc8ffc8, centre: false });
             for (slot, r) in &s.players {
                 py += line;
                 let path = s.paths.get(slot).map_or("", String::as_str);

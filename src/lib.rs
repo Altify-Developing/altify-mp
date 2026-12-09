@@ -165,8 +165,9 @@ pub fn verb(line: &str) -> Option<String> {
             "joining...".into()
         }
         "leave" => {
+            // the worker says what happened (left, closed your world, not in one)
             game::queue(game::Cmd::Leave);
-            "leaving".into()
+            String::new()
         }
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),

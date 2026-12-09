@@ -6,7 +6,13 @@
 //! bytes.
 
 pub const MAGIC: [u8; 2] = *b"AM";
-pub const VERSION: u8 = 2;
+/// 3: a sender clock in every state and entity frame, movement frames may travel unreliably
+/// (their own counter space), and a version mismatch is told apart from a broken frame.
+pub const VERSION: u8 = 3;
+/// Counters of frames sent unreliably (states, the mirrored world) have this bit set: they are
+/// checked against their own last counter, so a late or lost datagram never blocks the reliable
+/// messages, and the other way round.
+pub const UNRELIABLE: u64 = 1 << 63;
 pub const MAX_PLAIN: usize = 4096;
 pub const MAX_NAME: usize = 24;
 pub const MAX_MODEL: usize = 32;
@@ -16,8 +22,11 @@ pub const MAX_WHY: usize = 80;
 pub const MAX_PLAYERS: usize = 16;
 /// Players per party (the host included): the host refuses more. At most MAX_PLAYERS.
 pub const PARTY_CAP: usize = 8;
-/// Mirrored entities per frame (a snapshot is split over frames).
+/// Mirrored entities per frame (a snapshot is split over frames): what the parser accepts, and
+/// what the host sends so that a frame fits one datagram (about 1,100 bytes).
 pub const MAX_ENTS_PER_FRAME: usize = 32;
+pub const PEDS_PER_FRAME: usize = 24;
+pub const VEHS_PER_FRAME: usize = 20;
 /// Mirrored entity budgets.
 pub const MAX_PEDS: usize = 64;
 pub const MAX_VEHS: usize = 32;
@@ -81,6 +90,12 @@ pub struct PlayerState {
     /// 0 not aiming, 1 aiming, 2 aiming and firing; and the point aimed at.
     pub aim: u8,
     pub aim_at: [f32; 3],
+    /// Shots fired so far (wraps): the others fire as many from the puppet, so a single shot
+    /// between two states is not missed.
+    pub shots: u8,
+    /// The sender's clock when this was read, ms (wraps): receivers space the samples by it, so
+    /// network jitter does not shake the puppet.
+    pub t: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -142,8 +157,9 @@ pub enum Msg {
     State(PlayerState),
     States(Vec<(u8, PlayerState)>),
     World { hour: u8, minute: u8, second: u8, weather: u32 },
-    Peds(Vec<EntPed>),
-    Vehs(Vec<EntVeh>),
+    /// The host's clock (ms, wraps) when the snapshot was taken, and a part of it.
+    Peds(u32, Vec<EntPed>),
+    Vehs(u32, Vec<EntVeh>),
     Request(Request),
     Bye,
     /// Joiner (or host) to host: I hit the puppet of `target` for `amount` health.
@@ -228,6 +244,8 @@ impl W {
         self.u8(s.seat as u8);
         self.u8(s.aim);
         self.v3(s.aim_at);
+        self.u8(s.shots);
+        self.u32(s.t);
     }
     fn roster(&mut self, r: &Roster) {
         self.u8(r.slot);
@@ -316,8 +334,9 @@ pub fn encode(e: &Envelope) -> Vec<u8> {
             w.u8(*second);
             w.u32(*weather);
         }
-        Msg::Peds(v) => {
+        Msg::Peds(t, v) => {
             w.u8(16);
+            w.u32(*t);
             w.u8(v.len().min(MAX_ENTS_PER_FRAME) as u8);
             for p in v.iter().take(MAX_ENTS_PER_FRAME) {
                 w.u16(p.id);
@@ -328,8 +347,9 @@ pub fn encode(e: &Envelope) -> Vec<u8> {
                 w.u8(p.mv as u8);
             }
         }
-        Msg::Vehs(v) => {
+        Msg::Vehs(t, v) => {
             w.u8(17);
+            w.u32(*t);
             w.u8(v.len().min(MAX_ENTS_PER_FRAME) as u8);
             for p in v.iter().take(MAX_ENTS_PER_FRAME) {
                 w.u16(p.id);
@@ -380,6 +400,11 @@ pub fn encode(e: &Envelope) -> Vec<u8> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Bad(pub &'static str);
+
+/// The protocol version a frame was written in, if it is one of ours at all.
+pub fn version_of(b: &[u8]) -> Option<u8> {
+    (b.len() >= 3 && b[..2] == MAGIC).then(|| b[2])
+}
 
 struct R<'a>(&'a [u8]);
 
@@ -480,7 +505,7 @@ impl<'a> R<'a> {
         }, aim: {
             let a = self.u8()?;
             if a <= 2 { a } else { return Err(Bad("aim")) }
-        }, aim_at: self.v3(WORLD)? })
+        }, aim_at: self.v3(WORLD)?, shots: self.u8()?, t: self.u32()? })
     }
     fn anim(&mut self) -> Result<String, Bad> {
         let s = self.str(MAX_ANIM, Text::Free, true)?;
@@ -533,12 +558,14 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
             Msg::World { hour, minute, second, weather }
         }
         16 => {
+            let t = r.u32()?;
             let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Peds((0..n).map(|_| Ok(EntPed { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, mv: r.mv()? })).collect::<Result<_, _>>()?)
+            Msg::Peds(t, (0..n).map(|_| Ok(EntPed { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, mv: r.mv()? })).collect::<Result<_, _>>()?)
         }
         17 => {
+            let t = r.u32()?;
             let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Vehs((0..n).map(|_| Ok(EntVeh { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.u16()?, colour: [r.u32()?, r.u32()?] })).collect::<Result<_, _>>()?)
+            Msg::Vehs(t, (0..n).map(|_| Ok(EntVeh { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.u16()?, colour: [r.u32()?, r.u32()?] })).collect::<Result<_, _>>()?)
         }
         18 => match r.u8()? {
             1 => Msg::Request(Request::SpawnCar { model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
@@ -567,7 +594,7 @@ mod tests {
     use super::*;
 
     fn st() -> PlayerState {
-        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0, aim: 2, aim_at: [4.0, 5.0, 31.0] }
+        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0, aim: 2, aim_at: [4.0, 5.0, 31.0], shots: 200, t: 123_456 }
     }
 
     fn all() -> Vec<Msg> {
@@ -588,8 +615,8 @@ mod tests {
             Msg::State(st()),
             Msg::States(vec![(0, st()), (5, st())]),
             Msg::World { hour: 23, minute: 59, second: 0, weather: 42 },
-            Msg::Peds(vec![EntPed { id: 9, model: 1, pos: [1.0; 3], heading: 0.0, vel: [0.0; 3], mv: Move::Run }]),
-            Msg::Vehs(vec![EntVeh { id: 4, model: 2, pos: [1.0; 3], heading: 180.0, vel: [9.0, 0.0, 0.0], driver: 9, colour: [0xff0000, 0x00ff00] }]),
+            Msg::Peds(77, vec![EntPed { id: 9, model: 1, pos: [1.0; 3], heading: 0.0, vel: [0.0; 3], mv: Move::Run }]),
+            Msg::Vehs(78, vec![EntVeh { id: 4, model: 2, pos: [1.0; 3], heading: 180.0, vel: [9.0, 0.0, 0.0], driver: 9, colour: [0xff0000, 0x00ff00] }]),
             Msg::Request(Request::SpawnCar { model: 5, pos: [0.0; 3], heading: 1.0 }),
             Msg::Bye,
             Msg::Hit { target: 0, amount: 25, weapon: 7 },
@@ -640,7 +667,7 @@ mod tests {
         assert_eq!(with(Msg::State(st()), |b| b[H + 1 + 28] = 6), Err(Bad("move")));
         assert_eq!(with(Msg::World { hour: 1, minute: 2, second: 3, weather: 0 }, |b| b[H + 1] = 24), Err(Bad("clock")));
         assert_eq!(with(Msg::States(vec![]), |b| b[H + 1] = 17), Err(Bad("count")));
-        assert_eq!(with(Msg::Peds(vec![]), |b| b[H + 1] = 33), Err(Bad("count")));
+        assert_eq!(with(Msg::Peds(0, vec![]), |b| b[H + 5] = 33), Err(Bad("count")));
         assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0x07), Err(Bad("characters")), "control char");
         assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0xff), Err(Bad("utf8")));
         assert_eq!(with(Msg::Chat { text: " ".into() }, |_| {}), Err(Bad("characters")), "blank chat");
@@ -651,6 +678,72 @@ mod tests {
         assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&0u16.to_le_bytes())), Err(Bad("hit")), "no damage");
         assert_eq!(with(Msg::Look { look: "K=1:1".into() }, |b| b[H + 3] = b'<'), Err(Bad("characters")), "look text checked");
         assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&5000u16.to_le_bytes())), Err(Bad("hit")), "too much");
+    }
+
+    /// A small deterministic generator (tests only).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn random_and_mutated_frames_never_panic_and_never_parse_loosely() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        // pure noise, with and without a valid header
+        for i in 0..20_000 {
+            let n = (r.next() % 300) as usize;
+            let mut b: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
+            if i % 2 == 0 && n >= 16 {
+                b[..2].copy_from_slice(&MAGIC);
+                b[2] = VERSION;
+                b[15] = (r.next() % 26) as u8;
+            }
+            if let Ok(e) = decode(&b) {
+                // whatever parses must be exactly what its own encoding says
+                assert_eq!(encode(&e), b, "a frame that parses re-encodes to itself");
+            }
+        }
+        // every message with one to three bytes changed
+        for msg in all() {
+            let good = encode(&Envelope { session: 9, counter: 9, msg });
+            for _ in 0..2_000 {
+                let mut b = good.clone();
+                for _ in 0..1 + r.next() % 3 {
+                    let i = (r.next() as usize) % b.len();
+                    b[i] = r.next() as u8;
+                }
+                if let Ok(e) = decode(&b) {
+                    assert_eq!(decode(&encode(&e)), Ok(e), "a changed frame that parses is still a clean message");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frames_sent_as_datagrams_fit_one() {
+        let peds = (0..PEDS_PER_FRAME as u16).map(|id| EntPed { id, ..EntPed::default() }).collect();
+        let vehs = (0..VEHS_PER_FRAME as u16).map(|id| EntVeh { id, ..EntVeh::default() }).collect();
+        let states = (0..PARTY_CAP as u8).map(|s| (s, st())).collect();
+        for msg in [Msg::Peds(1, peds), Msg::Vehs(1, vehs), Msg::States(states)] {
+            let n = encode(&Envelope { session: 1, counter: 1, msg }).len() + crate::crypto::OVERHEAD + 1;
+            assert!(n <= 1100, "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn the_version_of_a_frame_is_readable_whatever_it_is() {
+        let mut b = encode(&Envelope { session: 1, counter: 1, msg: Msg::Bye });
+        assert_eq!(version_of(&b), Some(VERSION));
+        b[2] = 9;
+        assert_eq!(version_of(&b), Some(9));
+        assert_eq!(decode(&b), Err(Bad("version")));
+        assert_eq!(version_of(b"XY\x03"), None);
+        assert_eq!(version_of(b"AM"), None);
     }
 
     #[test]
@@ -666,7 +759,7 @@ mod tests {
         let peds = (0..MAX_ENTS_PER_FRAME as u16).map(|id| EntPed { id, ..EntPed::default() }).collect();
         let vehs = (0..MAX_ENTS_PER_FRAME as u16).map(|id| EntVeh { id, ..EntVeh::default() }).collect();
         let states = (0..MAX_PLAYERS as u8).map(|s| (s, st())).collect();
-        for msg in [Msg::Peds(peds), Msg::Vehs(vehs), Msg::States(states)] {
+        for msg in [Msg::Peds(1, peds), Msg::Vehs(1, vehs), Msg::States(states)] {
             let n = encode(&Envelope { session: 1, counter: 1, msg }).len();
             assert!(n + crate::crypto::OVERHEAD + 1 < 4200, "{n} bytes");
         }

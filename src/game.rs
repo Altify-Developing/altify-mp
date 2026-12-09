@@ -6,7 +6,7 @@
 //! - the overlay thread (`draw`): reads a snapshot.
 
 use crate::client::Client;
-use crate::interp::{Pose, Track};
+use crate::interp::{Pose, Smooth, Track};
 use crate::net::NetConfig;
 use crate::proto::{EntPed, EntVeh, MAX_PEDS, MAX_VEHS, Move, NO_DRIVER, PlayerState};
 use crate::session::{Event, Role};
@@ -37,7 +37,16 @@ const SET_WEATHER_TYPE_FROZEN: u64 = 0x247E_EB50_28B5_3208;
 const PED_DENSITY: [u64; 3] = [0x20E1_0293_D13A_DD21, 0x1DF5_91DA_54F2_AAC0, 0x5E3F_C767_85AA_9EBC];
 const TRAFFIC_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB, 0x48E2_4B32_73B0_167D];
 
+const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
 const STATE_EVERY: Duration = Duration::from_millis(50);
+/// A vehicle puppet farther than this (m) from where it should be is put there at once; nearer,
+/// the correction is spread over a few frames (interp::Smooth).
+const CAR_SNAP: f32 = 15.0;
+/// How often a mirrored entity is checked to still exist (player puppets: every tick).
+const ALIVE_EVERY: Duration = Duration::from_millis(250);
+/// A joiner that lost the host tries again this many times, this far apart.
+const REJOIN_TRIES: u8 = 4;
+const REJOIN_EVERY: Duration = Duration::from_secs(6);
 /// How often our look (sizes and clothes) is read for changes.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 /// The script-thread tick runs at most this often.
@@ -67,6 +76,13 @@ const AIM_REACH: f32 = 40.0;
 /// A puppet's aim moves when its player's moves more than this (m), and is given again this often.
 const AIM_MOVE: f32 = 1.0;
 const AIM_AGAIN: Duration = Duration::from_millis(700);
+/// A held trigger counts a shot this often; a shot keeps the firing pose this long; a puppet
+/// fires its waiting shots this far apart, and at most this many wait.
+const SHOT_EVERY: Duration = Duration::from_millis(110);
+const FIRE_POSE: Duration = Duration::from_millis(350);
+const PUPPET_SHOT_EVERY: Duration = Duration::from_millis(80);
+const MAX_SHOTS_DUE: u8 = 10;
+const SHOOT_SINGLE_BULLET_BETWEEN_COORDS: u64 = 0x389F_90D3_7989_AB34;
 /// How long a puppet is left to get out of a car before it is steered again.
 const LEAVE_FOR: Duration = Duration::from_millis(2500);
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
@@ -100,8 +116,18 @@ pub struct Remote {
     outfit_applied: u32,
     /// The weapon our puppet was given.
     weapon_applied: Option<u32>,
-    /// The car (stream id + 1) and seat our puppet was put in.
-    seated_in: Option<(u16, i8)>,
+    /// The car (stream id + 1), the seat and our copy of that car our puppet was put in.
+    seated_in: Option<(u16, i8, [u64; 2])>,
+    /// The vehicle puppet's shown pose (corrections spread over frames).
+    car_smooth: Smooth,
+    /// A killing blow on our puppet was passed on (once per puppet).
+    killed: bool,
+    /// The player's shot count last seen, the shots our puppet still has to fire, and its last one.
+    shots_seen: Option<u8>,
+    shots_due: u8,
+    shot_last: Option<Instant>,
+    /// Shots our puppet fired (for /mpdebug).
+    pub shots_fired: u32,
     /// The player's look (sizes and clothes) and the one our puppet has.
     look: String,
     look_applied: String,
@@ -129,11 +155,14 @@ struct Mirror {
     driver: u16,
     /// Peds: seated in our copy of a mirrored vehicle (the game drives them with it).
     seated: bool,
+    smooth: Smooth,
+    /// When the puppet was last seen to exist.
+    checked: Option<Instant>,
 }
 
 impl Mirror {
     fn new(vehicle: bool, model: u64, now: Instant) -> Self {
-        Mirror { vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default(), paint: 0, painted: false, driver: NO_DRIVER, seated: false }
+        Mirror { vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default(), paint: 0, painted: false, driver: NO_DRIVER, seated: false, smooth: Smooth::default(), checked: None }
     }
 }
 
@@ -171,8 +200,8 @@ pub struct Shared {
     pub own_vehicle: [u64; 2],
     pub players: BTreeMap<u8, Remote>,
     mirrors: HashMap<(bool, u16), Mirror>,
-    /// Host: the latest mirrored world, built by the tick.
-    snapshot: Option<(Vec<EntPed>, Vec<EntVeh>)>,
+    /// Host: the latest mirrored world, built by the tick, and our clock (ms) when it was read.
+    snapshot: Option<(u32, Vec<EntPed>, Vec<EntVeh>)>,
     /// Host: the clock and weather read by the tick.
     world_now: Option<(u8, u8, u8, u32)>,
     /// Joiner: the host's clock and weather, and what was applied.
@@ -180,6 +209,16 @@ pub struct Shared {
     world_applied: Option<(u8, u32)>,
     /// We froze the weather to the host's: unfreeze it once after leaving.
     weather_held: bool,
+    /// Joiner: our own clock and weather before the host's were put on, given back after leaving.
+    world_saved: Option<(u8, u8, u32)>,
+    /// Our name in this world, for the list.
+    pub my_name: String,
+    /// Vehicles of ours that went away with their world while we sat in them: deleted once we are out.
+    kept: Vec<[u64; 2]>,
+    /// Our shots so far (sent in every state), whether we were shooting last tick, and our last shot.
+    shots: u8,
+    was_shooting: bool,
+    shot_at: Option<Instant>,
     pub chat: VecDeque<(String, String, Instant)>,
     pub typing: Option<String>,
     /// The player list shows until then (/players, or the chat key's list).
@@ -189,6 +228,8 @@ pub struct Shared {
     to_delete: Vec<[u64; 2]>,
     /// place_entity results since the last /mpdebug: (ok, last error).
     pub placed: (u32, i32),
+    /// Puppets the game took away under us (found gone, made again).
+    pub lost: u32,
     /// When our outfit was last read.
     outfit_read: Option<Instant>,
     /// `/mphurt`: damage to give a puppet on the next tick (testing).
@@ -338,6 +379,14 @@ fn epoch() -> Instant {
     *T0.get_or_init(Instant::now)
 }
 
+/// Our clock for the samples we send (ms since the plugin started, wrapping).
+fn clock_ms(now: Instant) -> u32 {
+    (now.duration_since(epoch()).as_millis() & 0xffff_ffff) as u32
+}
+
+/// Whether we are in someone else's world: read on every script frame, before any lock.
+static JOINED: AtomicBool = AtomicBool::new(false);
+
 fn f(x: f32) -> u64 {
     u64::from(x.to_bits())
 }
@@ -360,6 +409,9 @@ pub fn net_config(h: &Host) -> NetConfig {
     c.dht = on("dht", true);
     c.mdns = on("mdns", true);
     c.port = h.setting("port").and_then(|p| p.trim().parse().ok()).unwrap_or(crate::net::DEFAULT_PORT);
+    // a bad network on purpose (testing): sim_lag and sim_jitter in ms one way, sim_loss in percent
+    let num = |k: &str| h.setting(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+    c.sim = crate::net::Sim { lag_ms: num("sim_lag").min(2000.0) as u32, jitter_ms: num("sim_jitter").min(2000.0) as u32, loss: num("sim_loss").min(90.0) };
     c
 }
 
@@ -407,6 +459,13 @@ fn skin_key(room: &str) -> String {
 /// Per frame on the script thread.
 pub fn tick(h: &Host) {
     let now = Instant::now();
+    // the host's world has no people or traffic of our own. These are this-frame natives: on
+    // every frame, before the throttle below (a skipped frame would let the game spawn its own)
+    if JOINED.load(Ordering::Relaxed) {
+        for id in PED_DENSITY.iter().chain(&TRAFFIC_DENSITY) {
+            let _ = h.native(*id, &[f(0.0)]);
+        }
+    }
     // the host calls ticks once per frame of every script thread (well over the frame rate):
     // about 100 a second is plenty for smooth puppets
     {
@@ -479,10 +538,20 @@ pub fn tick(h: &Host) {
             }
             None => (0, -1),
         };
-        // aiming (and firing): at where the camera looks, AIM_REACH out
-        let aiming = veh.is_none() && weapon != 0 && n(IS_PED_AIMING, &me).is_some_and(|r| r[0] & 0xff != 0);
+        // shots: counted here on every tick, so one fired between two states still reaches the
+        // others (a held trigger counts on at SHOT_EVERY)
+        let shooting = veh.is_none() && weapon != 0 && n(IS_PED_SHOOTING, &me).is_some_and(|r| r[0] & 0xff != 0);
+        if shooting && (!s.was_shooting || s.shot_at.is_none_or(|at| now.duration_since(at) >= SHOT_EVERY)) {
+            s.shots = s.shots.wrapping_add(1);
+            s.shot_at = Some(now);
+        }
+        s.was_shooting = shooting;
+        let fired_lately = s.shot_at.is_some_and(|at| now.duration_since(at) < FIRE_POSE);
+        // aiming (and firing): at where the camera looks, AIM_REACH out. A shot from the hip
+        // counts as aiming for a moment, so the puppet raises its weapon for it.
+        let aiming = veh.is_none() && weapon != 0 && (fired_lately || n(IS_PED_AIMING, &me).is_some_and(|r| r[0] & 0xff != 0));
         let (aim, aim_at) = if aiming {
-            let firing = n(IS_PED_SHOOTING, &me).is_some_and(|r| r[0] & 0xff != 0);
+            let firing = shooting || fired_lately;
             let at = match (n(GET_GAMEPLAY_CAM_COORD, &[]).map(|r| to_v3(&r)), n(GET_GAMEPLAY_CAM_ROT, &[2]).map(|r| to_v3(&r))) {
                 (Some(c), Some(r)) => aim_point(c, r),
                 _ => pos,
@@ -492,7 +561,7 @@ pub fn tick(h: &Host) {
             (0, [0.0; 3])
         };
         let aim_at = if aim_at.iter().all(|c| c.is_finite() && c.abs() < 1.0e5) { aim_at } else { [0.0; 3] };
-        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at });
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at, shots: s.shots, t: clock_ms(now) });
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -506,13 +575,54 @@ pub fn tick(h: &Host) {
         n(SET_ENTITY_HEALTH, &[e[0], e[1], u64::from(hp.saturating_sub(amount).max(1)), 0, 0, 0, 0]);
     }
     let Some(role) = s.role else {
-        // out of a world: the game's own weather runs again
+        // out of a world: our own weather and clock again, as they were when we joined
         if std::mem::take(&mut s.weather_held) {
             n(SET_WEATHER_TYPE_FROZEN, &[0]);
+        }
+        if let Some((hh, mm, w)) = s.world_saved.take() {
+            n(SET_CLOCK_TIME, &[u64::from(hh), u64::from(mm), 0, 0]);
+            if w != 0 {
+                n(SET_WEATHER_TYPE, &[u64::from(w), 1, 1, 0, f(0.0), 0, 1]);
+            }
         }
         return;
     };
     let t = secs(epoch(), now);
+    let exists = |e: [u64; 2]| h.native(DOES_ENTITY_EXIST, &e).is_ok_and(|r| r[0] & 0xff != 0);
+    // a puppet the game took away (its own cleanup, a script, a crash of the car): forgotten here
+    // and by the trainer, and made again by the worker. No native ever gets a dead handle.
+    let mut lost: Vec<[u64; 2]> = Vec::new();
+    for r in s.players.values_mut() {
+        if let Puppet::Live(e) = r.puppet
+            && !exists(e)
+        {
+            lost.push(e);
+            r.puppet = Puppet::Failed(now);
+        }
+        if let Puppet::Live(c) = r.car
+            && !exists(c)
+        {
+            lost.push(c);
+            r.car = Puppet::Failed(now);
+            // asked for again by the worker
+            r.car_model = 0;
+        }
+    }
+    for m in s.mirrors.values_mut() {
+        if let Puppet::Live(e) = m.puppet
+            && m.checked.is_none_or(|at| now.duration_since(at) >= ALIVE_EVERY)
+        {
+            m.checked = Some(now);
+            if !exists(e) {
+                lost.push(e);
+                m.puppet = Puppet::Failed(now);
+                m.seated = false;
+                m.painted = false;
+            }
+        }
+    }
+    s.lost += lost.len() as u32;
+    s.to_delete.append(&mut lost);
 
     // puppets of remote players, and their name tags
     for (slot, r) in s.players.iter_mut() {
@@ -520,7 +630,10 @@ pub fn tick(h: &Host) {
         let riding = r.last.is_some_and(|l| l.ride != 0);
         let driving = r.last.is_some_and(|l| l.vehicle != 0) && !riding;
         if let (Puppet::Live(c), true) = (r.car, driving) {
-            h.place_entity(c, p.pos, p.heading, Some(p.vel));
+            let before = r.car_smooth.snaps;
+            let sp = r.car_smooth.step(t, p, CAR_SNAP);
+            r.walk.snaps += r.car_smooth.snaps - before;
+            h.place_entity(c, sp.pos, sp.heading, Some(sp.vel));
         }
         if let Puppet::Live(e) = r.puppet {
             if riding {
@@ -545,6 +658,7 @@ pub fn tick(h: &Host) {
             } else {
                 r.leaving = None;
                 aim_puppet(h, e, r, now);
+                shoot_puppet(h, e, r, now);
                 let first = !r.walk.settled;
                 match steer(h, e, &r.track, t, &mut r.walk, now) {
                     OK => s.placed.0 += 1,
@@ -559,8 +673,9 @@ pub fn tick(h: &Host) {
                 if hp > 0 && hp < base {
                     s.hits_out.push((*slot, (base - hp).min(u32::from(crate::proto::MAX_HIT)) as u16));
                     n(SET_ENTITY_HEALTH, &[e[0], e[1], u64::from(base), 0, 0, 0, 0]);
-                } else if hp == 0 && base > 0 {
-                    // a killing blow in our world: all of it, and a fresh puppet
+                } else if hp == 0 && base > 0 && !r.killed {
+                    // a killing blow in our world: all of it, once, and a fresh puppet
+                    r.killed = true;
                     s.hits_out.push((*slot, base.min(u32::from(crate::proto::MAX_HIT)) as u16));
                     r.puppet_model.clear();
                 }
@@ -576,15 +691,12 @@ pub fn tick(h: &Host) {
 
     match role {
         Role::Joiner => {
-            // the host's world: no people or traffic of our own
-            for id in PED_DENSITY.iter().chain(&TRAFFIC_DENSITY) {
-                n(*id, &[f(0.0)]);
-            }
             for m in s.mirrors.values_mut() {
                 let Puppet::Live(e) = m.puppet else { continue };
                 if m.vehicle {
                     if let Some(p) = m.track.at(t) {
-                        h.place_entity(e, p.pos, p.heading, Some(p.vel));
+                        let sp = m.smooth.step(t, p, CAR_SNAP);
+                        h.place_entity(e, sp.pos, sp.heading, Some(sp.vel));
                     }
                 } else if !m.seated {
                     steer(h, e, &m.track, t, &mut m.walk, now);
@@ -593,6 +705,13 @@ pub fn tick(h: &Host) {
             if let Some((hh, mm, ss, w)) = s.world
                 && s.world_applied != Some((hh, w))
             {
+                if s.world_saved.is_none() {
+                    // ours, for when we leave
+                    let own_h = n(GET_CLOCK_HOURS, &[]).map_or(12, |r| r[0] as u8 % 24);
+                    let own_m = n(GET_CLOCK_MINUTES, &[]).map_or(0, |r| r[0] as u8 % 60);
+                    let own_w = n(GET_PREV_WEATHER_TYPE_HASH, &[]).map_or(0, |r| r[0] as u32);
+                    s.world_saved = Some((own_h, own_m, own_w));
+                }
                 n(SET_CLOCK_TIME, &[u64::from(hh), u64::from(mm), u64::from(ss), 0]);
                 if w != 0 {
                     n(SET_WEATHER_TYPE, &[u64::from(w), 1, 1, 0, f(0.0), 0, 1]);
@@ -626,6 +745,61 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
         r.aim_applied = want;
         r.aim_at = Some(now);
     }
+}
+
+/// Script thread: the puppet fires the shots its player fired since the last state. There is no
+/// task in this game that makes a ped pull the trigger at a point (five were tried, TESTLOG round
+/// 12), so the shot itself is made: a bullet of the player's weapon from the puppet's chest along
+/// its aim, with the sound, the tracer and the impact, owned by the puppet. It does no damage:
+/// hits are decided in the shooter's own world and travel as hit messages.
+fn shoot_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
+    let Some(l) = r.last else { return };
+    match r.shots_seen {
+        Some(seen) if seen != l.shots => {
+            let n = l.shots.wrapping_sub(seen);
+            // a jump back or a long gap is not a burst to replay
+            if n <= 40 {
+                r.shots_due = r.shots_due.saturating_add(n).min(MAX_SHOTS_DUE);
+            }
+            r.shots_seen = Some(l.shots);
+        }
+        None => r.shots_seen = Some(l.shots),
+        _ => {}
+    }
+    if r.shots_due == 0 || r.shot_last.is_some_and(|at| now.duration_since(at) < PUPPET_SHOT_EVERY) {
+        return;
+    }
+    r.shots_due -= 1;
+    r.shot_last = Some(now);
+    if l.weapon == 0 || r.walk.at == [0.0; 3] {
+        return;
+    }
+    let (from, to) = shot_line(r.walk.at, l.heading, (l.aim != 0).then_some(l.aim_at));
+    let (a, b) = (crate::ws_api::v3(from), crate::ws_api::v3(to));
+    // from, to, damage, accuracy, weapon, owner ped, audible, invisible, speed (12 cells)
+    if h.native(SHOOT_SINGLE_BULLET_BETWEEN_COORDS, &[a[0], a[1], b[0], b[1], 0, 1, u64::from(l.weapon), e[0], e[1], 1, 0, f(-1.0)]).is_ok() {
+        r.shots_fired += 1;
+    }
+}
+
+/// The line of a puppet's shot: from chest height a little ahead of it (clear of its own body),
+/// 150 m on through the aim point, or straight ahead when its player shot without aiming.
+pub fn shot_line(at: [f32; 3], heading: f32, aim: Option<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
+    let chest = [at[0], at[1], at[2] + 0.45];
+    let ahead = {
+        let d = heading.to_radians();
+        [-d.sin(), d.cos(), 0.0]
+    };
+    let dir = match aim {
+        Some(p) => {
+            let v = [p[0] - chest[0], p[1] - chest[1], p[2] - chest[2]];
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l > 1.0 { [v[0] / l, v[1] / l, v[2] / l] } else { ahead }
+        }
+        None => ahead,
+    };
+    let from = [chest[0] + dir[0] * 0.9, chest[1] + dir[1] * 0.9, chest[2] + dir[2] * 0.9];
+    (from, [from[0] + dir[0] * 150.0, from[1] + dir[1] * 150.0, from[2] + dir[2] * 150.0])
 }
 
 /// Behind by more than this (m): snap to the spot instead of walking there. Below it the pace
@@ -793,7 +967,7 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
         .collect();
     s.paints.retain(|h, _| veh_handles.values().any(|v| v == h));
     s.veh_handles = veh_handles;
-    s.snapshot = Some((ped_out, veh_out));
+    s.snapshot = Some((clock_ms(now), ped_out, veh_out));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -810,6 +984,11 @@ pub struct Worker {
     skin_chosen: bool,
     /// The model key sent as our skin (our real model).
     sent_model: u64,
+    /// Joiner: the pass and typed address of the world we are in, for rejoining after the host
+    /// dropped; whether we got in; and the next try (when, which).
+    joined_with: Option<(String, Option<std::net::SocketAddr>)>,
+    was_ready: bool,
+    rejoin: Option<(Instant, u8)>,
 }
 
 fn say(h: &Host, text: &str) {
@@ -824,7 +1003,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0 }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -836,6 +1015,7 @@ impl Worker {
         let now = Instant::now();
         let Some(c) = self.client.as_mut() else {
             self.cleanup_puppets(h);
+            self.try_rejoin(h, now);
             return;
         };
         let events = c.poll(now);
@@ -844,13 +1024,16 @@ impl Worker {
         let role = c.session().role;
         for e in events {
             if let Event::Closed(why) = &e {
-                say(h, &format!("disconnected: {why}"));
-                self.end(h);
+                self.closed(h, why, role, now);
                 return;
+            }
+            if matches!(e, Event::Ready { .. }) {
+                self.was_ready = true;
+                self.rejoin = None;
             }
             self.event(h, e);
         }
-        let c = self.client.as_mut().expect("still connected");
+        let Some(c) = self.client.as_mut() else { return };
         let in_vehicle = h.player().is_some_and(|p| p.vehicle != 0);
         let (own, snap, world) = with(|s| {
             s.paths = paths;
@@ -876,8 +1059,8 @@ impl Worker {
             self.last_state = now;
             c.set_state(o);
         }
-        if let Some((p, v)) = snap {
-            c.send_entities(&p, &v);
+        if let Some((t, p, v)) = snap {
+            c.send_entities(t, &p, &v);
         }
         if role == Role::Host
             && now.duration_since(self.last_world) >= WORLD_EVERY
@@ -919,6 +1102,8 @@ impl Worker {
                 say(h, "already in a world: /leave first");
             }
             Cmd::Host(pass) => {
+                self.rejoin = None;
+                self.joined_with = None;
                 let cfg = net_config(h);
                 match Client::host(&pass, &my_name(h), crate::DEFAULT_MODEL, &cfg, lan_port(h)) {
                     Ok(c) => {
@@ -934,29 +1119,35 @@ impl Worker {
             }
             Cmd::Join(pass, addr) => {
                 say(h, "looking for the host...");
-                let cfg = net_config(h);
-                match Client::join(&pass, &my_name(h), crate::DEFAULT_MODEL, &cfg, lan_port(h), addr) {
-                    Ok(c) => {
-                        say(h, &format!("connecting ({})", c.found_by));
-                        self.start(h, c, Role::Joiner);
-                    }
-                    Err(e) => say(h, &format!("could not join: {e}")),
-                }
+                self.rejoin = None;
+                self.join(h, &pass, addr);
             }
             Cmd::Leave => {
                 if self.client.is_some() {
-                    say(h, "left the world");
+                    let (host, others) = with(|s| (s.role == Some(Role::Host), s.players.len()));
+                    say(h, &match (host, others) {
+                        (true, 0) => "closed your world".to_string(),
+                        (true, n) => format!("closed your world ({n} {} sent home)", if n == 1 { "player" } else { "players" }),
+                        _ => "left the world".to_string(),
+                    });
                     self.end(h);
+                } else if self.rejoin.take().is_some() {
+                    say(h, "stopped trying to rejoin");
+                } else {
+                    say(h, "not in a world");
                 }
+                self.joined_with = None;
             }
-            Cmd::Say(text) => {
-                if let Some(c) = self.client.as_mut() {
-                    match c.chat(&text) {
-                        Ok(()) => with(|s| push_chat(s, &my_name(h), &text)),
-                        Err(e) => say(h, &e),
+            Cmd::Say(text) => match self.client.as_mut() {
+                Some(c) => match c.chat(&text) {
+                    Ok(()) => {
+                        let name = c.session().name().to_string();
+                        with(|s| push_chat(s, &name, &text))
                     }
-                }
-            }
+                    Err(e) => say(h, &format!("not sent: {e}")),
+                },
+                None => say(h, "not in a world (/host <pass> or /join <pass>)"),
+            },
             Cmd::Skin(model) => {
                 self.skin_chosen = true;
                 self.skin(h, &model)
@@ -1002,12 +1193,81 @@ impl Worker {
         }
     }
 
+    /// Dials the world with that pass (blocks for the LAN probe, about 2 s).
+    fn join(&mut self, h: &Host, pass: &str, addr: Option<std::net::SocketAddr>) {
+        let cfg = net_config(h);
+        match Client::join(pass, &my_name(h), crate::DEFAULT_MODEL, &cfg, lan_port(h), addr) {
+            Ok(c) => {
+                say(h, &format!("connecting ({})", c.found_by));
+                self.joined_with = Some((pass.to_string(), addr));
+                self.start(h, c, Role::Joiner);
+            }
+            Err(e) => {
+                say(h, &format!("could not join: {e}"));
+                self.rejoin_or_give_up(h, Instant::now());
+            }
+        }
+    }
+
+    /// The session ended on its own: say why in the player's terms, clean up, and for a joiner
+    /// whose host dropped off the network, try to get back in.
+    fn closed(&mut self, h: &Host, why: &str, role: Role, now: Instant) {
+        let lost = role == Role::Joiner && (why.contains("went quiet") || why.starts_with("the host left") || why.starts_with("could not reach") || why.starts_with("no host"));
+        let was_in = std::mem::take(&mut self.was_ready);
+        self.end(h);
+        if was_in && lost && self.joined_with.is_some() {
+            say(h, &format!("lost the host ({why}): trying to rejoin, /leave to stop"));
+            self.rejoin = Some((now + REJOIN_EVERY, 1));
+        } else if self.rejoin.is_some() {
+            // a rejoin try that did not get in
+            self.rejoin_or_give_up(h, now);
+        } else if was_in {
+            say(h, &format!("disconnected: {why}"));
+            self.joined_with = None;
+        } else {
+            say(h, &format!("could not {}: {why}", if role == Role::Host { "host" } else { "join" }));
+            self.joined_with = None;
+        }
+    }
+
+    fn rejoin_or_give_up(&mut self, h: &Host, now: Instant) {
+        match self.rejoin {
+            Some((_, n)) if n < REJOIN_TRIES => self.rejoin = Some((now + REJOIN_EVERY, n + 1)),
+            Some(_) => {
+                self.rejoin = None;
+                self.joined_with = None;
+                say(h, "could not rejoin: the host is gone. /join <pass> when it is back");
+            }
+            None => {}
+        }
+    }
+
+    /// Out of a world after the host dropped: the next try when it is due.
+    fn try_rejoin(&mut self, h: &Host, now: Instant) {
+        let Some((at, n)) = self.rejoin else { return };
+        if now < at {
+            return;
+        }
+        let Some((pass, addr)) = self.joined_with.clone() else {
+            self.rejoin = None;
+            return;
+        };
+        say(h, &format!("rejoining ({n} of {REJOIN_TRIES})..."));
+        // far ahead: the try itself reports back through `closed` or `Ready`
+        self.rejoin = Some((now + Duration::from_secs(3600), n));
+        self.join(h, &pass, addr);
+    }
+
     fn start(&mut self, h: &Host, c: Client, role: Role) {
         self.room = c.session().room();
         let found = c.found_by;
+        let name = c.session().name().to_string();
         self.client = Some(c);
+        self.was_ready = false;
+        JOINED.store(role == Role::Joiner, Ordering::Relaxed);
         with(|s| {
             s.role = Some(role);
+            s.my_name = name;
             s.found_by = found;
             s.status = if role == Role::Host { "hosting".into() } else { "joining".into() };
         });
@@ -1026,6 +1286,7 @@ impl Worker {
         if let Some(mut c) = self.client.take() {
             c.leave();
         }
+        JOINED.store(false, Ordering::Relaxed);
         with(|s| {
             s.role = None;
             s.me = None;
@@ -1039,6 +1300,17 @@ impl Worker {
             s.world_applied = None;
             s.snapshot = None;
             s.typing = None;
+            s.paths.clear();
+            s.veh_handles.clear();
+            s.paints.clear();
+            s.hits_out.clear();
+            s.car_requests.clear();
+            s.pending_hurt = 0;
+            s.test_hurt = None;
+            s.list_until = None;
+            if let Some(c) = s.cam.as_mut() {
+                c.off = true;
+            }
         });
         self.cleanup_puppets(h);
         h.overlay_layer(OVERLAY_HIDDEN);
@@ -1046,7 +1318,23 @@ impl Worker {
 
     /// Deletes what is queued for deletion (blocking host calls: worker only).
     pub fn cleanup_puppets(&mut self, h: &Host) {
-        let del = with(|s| std::mem::take(&mut s.to_delete));
+        let del = with(|s| {
+            // never the car we sit in (a mirrored or shared one whose world just went): the game
+            // would take the seat from under the player. It goes once we are out of it.
+            let mine = s.own_vehicle;
+            let mut del = std::mem::take(&mut s.to_delete);
+            del.append(&mut s.kept);
+            if mine[0] != 0 {
+                del.retain(|e| {
+                    let keep = *e == mine;
+                    if keep {
+                        s.kept.push(*e);
+                    }
+                    !keep
+                });
+            }
+            del
+        });
         for e in del {
             h.delete_entity(e);
         }
@@ -1055,20 +1343,23 @@ impl Worker {
     fn event(&mut self, h: &Host, e: Event) {
         let now = Instant::now();
         let t = secs(epoch(), now);
+        // chat lines are said after the lock is let go (the script thread waits on it every frame)
+        let mut lines: Vec<String> = Vec::new();
+        let ready = matches!(e, Event::Ready { .. });
         with(|s| match e {
             Event::Ready { slot } => {
                 s.me = Some(slot);
                 s.status = if s.role == Some(Role::Host) { "hosting".into() } else { "in the world".into() };
-                if s.role == Some(Role::Joiner) {
-                    say(h, "joined the world");
-                }
             }
             Event::Joined(r) => {
-                say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, leaving: None });
+                // the roster a joiner gets on the way in is not news
+                if s.me.is_some() {
+                    lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
+                }
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0 });
             }
             Event::Left { slot, name } => {
-                say(h, &format!("{name} left"));
+                lines.push(format!("{name} left"));
                 if let Some(r) = s.players.remove(&slot) {
                     for p in [r.puppet, r.car] {
                         if let Puppet::Live(e) = p {
@@ -1078,7 +1369,7 @@ impl Worker {
                 }
             }
             Event::Chat { name, text, .. } => {
-                say(h, &format!("{name}: {text}"));
+                lines.push(format!("{name}: {text}"));
                 push_chat(s, &name, &text);
             }
             Event::Skin { slot, model } => {
@@ -1093,21 +1384,21 @@ impl Worker {
             }
             Event::State { slot, state } => {
                 if let Some(r) = s.players.get_mut(&slot) {
-                    r.track.push(t, pose(&state));
+                    r.track.push(t, state.t, pose(&state));
                     r.last = Some(state);
                 }
             }
             Event::World { hour, minute, second, weather } => s.world = Some((hour, minute, second, weather)),
-            Event::Peds(v) => {
+            Event::Peds(sent, v) => {
                 for p in v {
                     let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror::new(false, p.model, now));
-                    mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                    mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
                 }
             }
-            Event::Vehs(v) => {
+            Event::Vehs(sent, v) => {
                 for p in v {
                     let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror::new(true, p.model, now));
-                    mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                    mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
                     if m.paint != p.colour[0] {
                         m.paint = p.colour[0];
                         m.painted = false;
@@ -1116,8 +1407,11 @@ impl Worker {
                 }
             }
             Event::Request { slot, req: crate::proto::Request::SpawnCar { model, pos, heading } } => {
-                say(h, &format!("{} asked for a car", s.players.get(&slot).map_or("someone", |r| r.name.as_str())));
-                s.car_requests.push((model, pos, heading));
+                lines.push(format!("{} asked for a car", s.players.get(&slot).map_or("someone", |r| r.name.as_str())));
+                // a few waiting at most (each is a spawn on the worker)
+                if s.car_requests.len() < SHARED_CARS {
+                    s.car_requests.push((model, pos, heading));
+                }
             }
             Event::Look { slot, look } => {
                 if let Some(r) = s.players.get_mut(&slot) {
@@ -1129,8 +1423,19 @@ impl Worker {
                 let _ = by;
             }
             Event::Note(n) => h.log(&n),
+            Event::Notice(n) => lines.push(n),
             Event::Closed(_) => {}
         });
+        if ready && with(|s| s.role) == Some(Role::Joiner) {
+            let (host, n) = with(|s| (s.players.get(&0).map(|r| r.name.clone()), s.players.len() + 1));
+            lines.push(match host {
+                Some(name) => format!("joined {name}'s world ({n} players). Y to chat, /players for the list, /leave to go"),
+                None => "joined the world".into(),
+            });
+        }
+        for l in lines {
+            say(h, &l);
+        }
     }
 
     /// Spawns and despawns puppets, at most a couple per step (each spawn blocks for a while).
@@ -1143,7 +1448,8 @@ impl Worker {
             s.players.iter().find_map(|(slot, r)| {
                 let needs = match r.puppet {
                     Puppet::None => true,
-                    Puppet::Failed(t) => now.duration_since(t) > RESPAWN_AFTER,
+                    // a skin that did not spawn is tried again later, another skin at once
+                    Puppet::Failed(t) => now.duration_since(t) > RESPAWN_AFTER || r.puppet_model != r.model,
                     Puppet::Live(_) => r.puppet_model != r.model,
                 };
                 let p = r.track.newest()?.1;
@@ -1180,10 +1486,17 @@ impl Worker {
                 Some(r) => {
                     r.puppet = got.map_or(Puppet::Failed(now), Puppet::Live);
                     r.puppet_model = model.clone();
+                    // a new body: everything it wears, holds and does is given again
                     r.anim_applied.clear();
                     r.outfit_applied = 0;
                     r.look_applied.clear();
                     r.weapon_applied = None;
+                    r.aim_applied = None;
+                    r.seated_in = None;
+                    r.leaving = None;
+                    r.health_base = None;
+                    r.killed = false;
+                    r.walk = Walk { snaps: r.walk.snaps, worst: r.walk.worst, ..Walk::default() };
                     None
                 }
                 None => got.ok(), // left meanwhile
@@ -1199,8 +1512,12 @@ impl Worker {
                 if want == r.car_model {
                     return None;
                 }
+                if matches!(r.car, Puppet::Failed(t) if now.duration_since(t) < RESPAWN_AFTER) {
+                    return None;
+                }
                 let old = std::mem::replace(&mut r.car, Puppet::None);
                 r.car_model = want;
+                r.car_smooth.reset();
                 Some((*slot, want, r.track.newest().map(|t| t.1), old))
             })
         });
@@ -1232,16 +1549,18 @@ impl Worker {
             s.players.values_mut().find_map(|r| {
                 let Puppet::Live(e) = r.puppet else { return None };
                 let want = r.last.map(|l| (l.ride, l.seat)).filter(|w| w.0 != 0);
-                if want == r.seated_in {
-                    return None;
-                }
                 match want {
                     Some((ride, seat)) => {
                         let id = ride - 1;
                         let car = if host { handles.get(&id).copied() } else { cars.get(&id).copied() }?;
-                        r.seated_in = want;
+                        // also seated again when our copy of that car was made anew
+                        if r.seated_in == Some((ride, seat, car)) {
+                            return None;
+                        }
+                        r.seated_in = Some((ride, seat, car));
                         Some((e, Some((car, seat))))
                     }
+                    None if r.seated_in.is_none() => None,
                     None => {
                         // got out: the puppet climbs out through the door (the game's leave task)
                         r.seated_in = None;
@@ -1313,7 +1632,13 @@ impl Worker {
                     stale.push(e);
                 }
             }
-            let make = s.mirrors.iter().find(|m| matches!(m.1.puppet, Puppet::None)).and_then(|(k, m)| Some((*k, m.vehicle, m.model, m.track.newest()?.1)));
+            // one that did not spawn, or that the game took away, is tried again after a while
+            let due = |p: Puppet| match p {
+                Puppet::None => true,
+                Puppet::Failed(t) => now.duration_since(t) > 2 * RESPAWN_AFTER,
+                Puppet::Live(_) => false,
+            };
+            let make = s.mirrors.iter().find(|m| due(m.1.puppet)).and_then(|(k, m)| Some((*k, m.vehicle, m.model, m.track.newest()?.1)));
             (stale, make)
         });
         for e in stale {
@@ -1426,7 +1751,7 @@ impl Worker {
     }
 }
 
-fn mirror_update(m: &mut Mirror, model: u64, t: f64, p: Pose, now: Instant, del: &mut Vec<[u64; 2]>) {
+fn mirror_update(m: &mut Mirror, model: u64, t: f64, sent: u32, p: Pose, now: Instant, del: &mut Vec<[u64; 2]>) {
     if m.model != model {
         // the host reused the id for another entity
         if let Puppet::Live(e) = m.puppet {
@@ -1434,7 +1759,7 @@ fn mirror_update(m: &mut Mirror, model: u64, t: f64, p: Pose, now: Instant, del:
         }
         *m = Mirror::new(m.vehicle, model, now);
     }
-    m.track.push(t, p);
+    m.track.push(t, sent, p);
     m.seen = now;
 }
 
@@ -1458,10 +1783,10 @@ pub fn hurt_verb(rest: &str) -> String {
 /// `/mpdebug`: puppets and placement.
 pub fn debug_text() -> String {
     with(|s| {
-        let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len());
+        let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired));
         }
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();
@@ -1479,7 +1804,7 @@ pub fn players_text() -> String {
         s.list_until = Some(Instant::now() + LIST_FOR);
         let Some(role) = s.role else { return "not in a world (/host <pass> or /join <pass>)".into() };
         let mut out = format!("{} ({}), {} players", s.status, if role == Role::Host { "host" } else { s.found_by }, s.players.len() + 1);
-        out.push_str("\n  you");
+        out.push_str(&format!("\n  {} (you)", s.my_name));
         for (slot, r) in &s.players {
             // a joiner's only connection is to the host: the others come through the host
             let path = if role == Role::Host { s.paths.get(slot).cloned().unwrap_or_else(|| "connecting".into()) } else if *slot == 0 { s.paths.get(&0).cloned().unwrap_or_else(|| "connecting".into()) } else { "via host".into() };
@@ -1492,10 +1817,26 @@ pub fn players_text() -> String {
 /// Unload while the script thread still runs: everything we spawned goes.
 pub fn unloading(h: &Host) {
     STOP.store(true, Ordering::SeqCst);
+    JOINED.store(false, Ordering::Relaxed);
+    // the tick (still running) gives the weather, the clock and the test camera back
+    let held = with(|s| {
+        s.role = None;
+        if let Some(c) = s.cam.as_mut() {
+            c.off = true;
+        }
+        s.weather_held || s.world_saved.is_some() || s.cam.is_some()
+    });
+    if held && !h.on_script_thread() {
+        let end = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < end && with(|s| s.weather_held || s.world_saved.is_some() || s.cam.is_some()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     let all: Vec<[u64; 2]> = with(|s| {
         let mut v: Vec<[u64; 2]> = s.players.values().flat_map(|r| [r.puppet, r.car]).chain(s.mirrors.values().map(|m| m.puppet)).filter_map(|p| if let Puppet::Live(e) = p { Some(e) } else { None }).collect();
         v.extend(std::mem::take(&mut s.to_delete));
         v.extend(std::mem::take(&mut s.shared_cars));
+        v.extend(std::mem::take(&mut s.kept));
         if let Some((e, _, _)) = s.model_probe.take() {
             v.push(e);
         }
@@ -1511,6 +1852,20 @@ pub fn unloading(h: &Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_puppets_shot_goes_through_its_aim_point() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        // aiming east at chest height: the shot starts 0.9 m east of the chest and runs 150 m on
+        let (from, to) = shot_line([10.0, 20.0, 5.0], 0.0, Some([50.0, 20.0, 5.45]));
+        assert!(near(from, [10.9, 20.0, 5.45]), "{from:?}");
+        assert!(near(to, [160.9, 20.0, 5.45]), "{to:?}");
+        // not aiming (a shot from the hip): straight ahead, heading 0 is north (+y)
+        let (from, to) = shot_line([0.0, 0.0, 0.0], 0.0, None);
+        assert!(near(from, [0.0, 0.9, 0.45]) && near(to, [0.0, 150.9, 0.45]));
+        // an aim point on top of the puppet says nothing about a direction: ahead
+        assert!(near(shot_line([0.0, 0.0, 0.0], 90.0, Some([0.0, 0.0, 0.5])).0, [-0.9, 0.0, 0.45]));
+    }
 
     #[test]
     fn aim_point_follows_the_camera() {

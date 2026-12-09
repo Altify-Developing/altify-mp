@@ -2,7 +2,7 @@
 //! (the path must be direct), plus a joiner with the wrong pass that must get nowhere.
 
 use altify_mp::client::Client;
-use altify_mp::net::NetConfig;
+use altify_mp::net::{NetConfig, Sim};
 use altify_mp::proto::{Move, PlayerState};
 use altify_mp::session::Event;
 use std::net::SocketAddr;
@@ -101,5 +101,176 @@ fn host_and_two_joiners_direct_and_a_wrong_pass() {
     b.leave();
     assert!(run(&mut [&mut host, &mut a], &mut logs[..2], 10, |l| has(&l[0], |e| matches!(e, Event::Left { .. })) && has(&l[1], |e| matches!(e, Event::Left { .. }))));
     a.leave();
+    host.leave();
+}
+
+fn joined(l: &[Event]) -> bool {
+    has(l, |e| matches!(e, Event::Ready { .. }))
+}
+
+/// A host and a joiner on a bad network (100 ms each way with 30 ms of jitter, 5 % loss): the
+/// join works, chat arrives complete and in order, and movement keeps flowing with the lost
+/// states simply missing (they travel as datagrams, so nothing waits for a retransmit).
+#[test]
+fn a_bad_network_loses_states_but_never_chat() {
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let mut host = Client::host("bad network pass", "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut bad = cfg.clone();
+    bad.sim = Sim { lag_ms: 100, jitter_ms: 30, loss: 5.0 };
+    let mut j = Client::join("bad network pass", "Laggy", "jason", &bad, lan_port, Some(addr)).expect("join");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut j], &mut logs, 30, |l| joined(&l[1])), "joined through the lag: {:?}", logs[1]);
+    logs.iter_mut().for_each(Vec::clear);
+
+    // 8 s of play: both send 20 states a second, the joiner chats once a second
+    let t0 = Instant::now();
+    let (mut sent, mut chats, mut next) = (0u32, 0u32, Instant::now());
+    while t0.elapsed() < Duration::from_secs(8) {
+        let now = Instant::now();
+        if now >= next {
+            next = now + Duration::from_millis(50);
+            sent += 1;
+            let st = PlayerState { pos: [sent as f32, 0.0, 0.0], health: 100, t: sent * 50, ..PlayerState::default() };
+            j.set_state(st);
+            host.set_state(st);
+            if sent % 20 == 0 {
+                chats += 1;
+                // the session allows one chat a second with a burst of five
+                j.chat(&format!("line {chats}")).unwrap();
+            }
+        }
+        logs[0].extend(host.poll(now));
+        logs[1].extend(j.poll(now));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    run(&mut [&mut host, &mut j], &mut logs, 2, |_| false);
+
+    let states = |l: &[Event]| l.iter().filter_map(|e| if let Event::State { state, .. } = e { Some(state.pos[0] as u32) } else { None }).collect::<Vec<_>>();
+    // the host batches the newest state it has 20 times a second: a repeat is not a new state
+    // (and a joiner with nothing new repeats its last state as a keepalive)
+    let (mut at_host, mut at_joiner) = (states(&logs[0]), states(&logs[1]));
+    at_host.dedup();
+    at_joiner.dedup();
+    for (who, got) in [("host", &at_host), ("joiner", &at_joiner)] {
+        let n = got.len() as u32;
+        assert!(n > sent * 80 / 100, "the {who} got most states: {n} of {sent}");
+        assert!(n < sent, "the {who} missed the lost ones instead of waiting for them: {n} of {sent}");
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "the {who} never saw a state out of order: {:?}", got.windows(2).filter(|w| w[0] >= w[1]).collect::<Vec<_>>());
+    }
+    let lines: Vec<String> = logs[0].iter().filter_map(|e| if let Event::Chat { text, .. } = e { Some(text.clone()) } else { None }).collect();
+    assert_eq!(lines, (1..=chats).map(|i| format!("line {i}")).collect::<Vec<_>>(), "every chat line, in order");
+    let stats = j.sim_stats().expect("the simulated network is on");
+    assert!(stats[1] > 0 && stats[3] > 0, "frames were lost both ways: {stats:?}");
+    j.leave();
+    host.leave();
+}
+
+/// The host vanishes without a goodbye: the joiner notices within the silence limit and says so;
+/// a new host with the same pass on the same port takes the joiner back in.
+#[test]
+fn a_host_that_drops_is_noticed_and_can_be_rejoined() {
+    let mut cfg = NetConfig::local_only();
+    cfg.port = free_udp_port();
+    let lan_port = free_udp_port();
+    let pass = "host drop pass 7";
+    let host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut host = host;
+    let mut j = Client::join(pass, "Joe", "jason", &cfg, lan_port, Some(addr)).expect("join");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut j], &mut logs, 20, |l| joined(&l[1])));
+    host.abandon();
+    let t0 = Instant::now();
+    let mut jl = vec![Vec::new()];
+    assert!(run(&mut [&mut j], &mut jl, 20, |l| has(&l[0], |e| matches!(e, Event::Closed(_)))), "the joiner noticed");
+    let Some(Event::Closed(why)) = jl[0].last() else { panic!() };
+    assert!(why.contains("host"), "{why}");
+    assert!(t0.elapsed() < Duration::from_secs(12), "within the silence limit: {:?}", t0.elapsed());
+    assert!(has(&jl[0], |e| matches!(e, Event::Left { name, .. } if name == "Hosty")) || j.roster().len() <= 2);
+
+    // the host is back (same pass, so the same node id and port): the joiner gets in again
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host again");
+    assert_eq!(host.local_port(), addr.port(), "the port was free again");
+    let mut j = Client::join(pass, "Joe", "jason", &cfg, lan_port, Some(addr)).expect("rejoin");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut j], &mut logs, 20, |l| joined(&l[1]) && has(&l[0], |e| matches!(e, Event::Joined(r) if r.name == "Joe"))), "rejoined: {:?}", logs[1]);
+    j.leave();
+    host.leave();
+}
+
+/// A kicked joiner is told why and its connection is closed; a flood of junk from a joiner
+/// neither breaks the host nor the other players; the host leaving ends the party for everyone.
+#[test]
+fn kicks_floods_and_the_host_leaving() {
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "kick and flood 99";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut a = Client::join(pass, "Ann", "jason", &cfg, lan_port, Some(addr)).expect("a");
+    let mut b = Client::join(pass, "Bob", "jason", &cfg, lan_port, Some(addr)).expect("b");
+    let mut logs = vec![Vec::new(), Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut a, &mut b], &mut logs, 20, |l| joined(&l[1]) && joined(&l[2]) && has(&l[1], |e| matches!(e, Event::Joined(r) if r.name == "Bob"))));
+
+    // Bob floods: junk down both lanes, far over any honest rate
+    for i in 0..20_000u32 {
+        let junk: Vec<u8> = (0..(40 + i % 200)).map(|k| (k as u8).wrapping_mul(31).wrapping_add(i as u8)).collect();
+        b.send_raw(i % 2 == 0, &junk);
+    }
+    a.chat("still fine").unwrap();
+    assert!(run(&mut [&mut host, &mut a, &mut b], &mut logs, 20, |l| has(&l[0], |e| matches!(e, Event::Chat { text, .. } if text == "still fine"))), "the host still serves Ann");
+    assert!(host.refused() > 0, "junk was refused");
+    assert!(host.refused() <= 20_000, "{}", host.refused());
+    assert_eq!(host.roster().len(), 3);
+
+    // kicked: told why, then the connection goes, and Ann sees Bob leave
+    assert!(host.kick("bob").is_ok());
+    assert!(run(&mut [&mut host, &mut a, &mut b], &mut logs, 15, |l| has(&l[2], |e| matches!(e, Event::Closed(w) if w.contains("kicked"))) && has(&l[1], |e| matches!(e, Event::Left { name, .. } if name == "Bob"))), "{:?}", logs[2]);
+    assert!(host.kick("nobody").is_err());
+    let t0 = Instant::now();
+    while host.paths().len() > 1 && t0.elapsed() < Duration::from_secs(5) {
+        run(&mut [&mut host, &mut a], &mut logs[..2], 1, |_| false);
+    }
+    assert_eq!(host.paths().len(), 1, "Bob's connection is closed: {:?}", host.paths());
+
+    // the host leaves: the party ends for Ann with a plain reason
+    host.leave();
+    let mut al = vec![Vec::new()];
+    assert!(run(&mut [&mut a], &mut al, 15, |l| has(&l[0], |e| matches!(e, Event::Closed(_)))));
+    let Some(Event::Closed(why)) = al[0].last() else { panic!() };
+    assert!(why.contains("the host closed the world") || why.contains("the host left"), "{why}");
+}
+
+/// A full party: the eighth joiner is told the party is full, and gets in once someone leaves.
+#[test]
+fn a_full_party_refuses_and_then_admits() {
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "full party pass 8";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut js: Vec<Client> = (1..=7).map(|i| Client::join(pass, &format!("J{i}"), "jason", &cfg, lan_port, Some(addr)).expect("join")).collect();
+    let mut logs: Vec<Vec<Event>> = vec![Vec::new(); 8];
+    {
+        let mut all: Vec<&mut Client> = std::iter::once(&mut host).chain(js.iter_mut()).collect();
+        assert!(run(&mut all, &mut logs, 40, |l| l[1..].iter().all(|x| joined(x))), "seven joined");
+    }
+    assert_eq!(host.roster().len(), 8);
+    let mut late = Client::join(pass, "Late", "jason", &cfg, lan_port, Some(addr)).expect("starts");
+    let mut ll = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut late, &mut host], &mut ll, 20, |l| has(&l[0], |e| matches!(e, Event::Closed(_)))));
+    assert!(matches!(ll[0].last(), Some(Event::Closed(w)) if w.contains("the party is full (8 players)")), "{:?}", ll[0]);
+    // one leaves: there is room
+    js.pop().unwrap().leave();
+    assert!(run(&mut [&mut host], &mut ll[1..], 10, |l| has(&l[0], |e| matches!(e, Event::Left { .. }))));
+    let mut late = Client::join(pass, "Late", "jason", &cfg, lan_port, Some(addr)).expect("starts");
+    let mut ll = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut late, &mut host], &mut ll, 20, |l| joined(&l[0])), "{:?}", ll[0]);
+    late.leave();
+    for mut j in js {
+        j.leave();
+    }
     host.leave();
 }

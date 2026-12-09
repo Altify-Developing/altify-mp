@@ -12,17 +12,28 @@
 //! Frames to and from the session are the relay-style frames session.rs expects:
 //! `[from][payload]` and `[CONTROL][kind][slot]` in, `[to][payload]` out. The host's link assigns
 //! slots 1..16 to connections (the host is 0) and tells each joiner its slot and who is present.
+//!
+//! Two lanes per connection. Reliable frames (joins, chat, skins, looks, hits) go down one
+//! ordered QUIC stream. Movement (player states, the mirrored world) goes as QUIC datagrams when
+//! the path carries them: a lost one is simply replaced by the next, so packet loss never holds
+//! the newer positions back the way a retransmit on the stream would.
+//!
+//! Nothing here grows without a limit: each joiner's reliable queue is bounded (a joiner that
+//! stops reading is dropped), frames read from a peer are rate limited before they reach the
+//! session, and datagrams that do not fit the send buffer are dropped oldest first by QUIC.
 
 use crate::crypto::Keys;
 use crate::session::{BROADCAST, CONTROL, C_FULL, C_GONE, C_PRESENT, C_YOU};
+use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 
 pub const ALPN: &[u8] = b"altify-mp/1";
 pub const DEFAULT_PORT: u16 = 27015;
@@ -30,7 +41,100 @@ const MAX_FRAME: usize = 8192;
 const MAX_JOINERS: u8 = crate::proto::PARTY_CAP as u8 - 1;
 /// The joiner's first frame: a QUIC stream reaches the other side only once data is written.
 const HELLO: &[u8] = b"altify-mp hello";
+/// Reliable frames waiting for one joiner: more than this and it is not reading (dropped).
+const WRITE_QUEUE: usize = 1024;
+/// Frames read from one peer and not yet taken by the reader's owner (backpressure beyond it).
+const READ_QUEUE: usize = 256;
+/// Frames a second one joiner may send (the game sends about 25), and the burst.
+const PEER_RATE: f64 = 300.0;
+const PEER_BURST: f64 = 600.0;
+/// Connections that have not said hello yet, at most.
+const MAX_PENDING: usize = 32;
 
+/// A bad network on purpose, for tests: every frame this link sends or receives is held for
+/// `lag_ms` (plus up to `jitter_ms`), and `loss` percent are lost. A lost datagram is gone; a
+/// lost reliable frame arrives a retransmit later and holds back the reliable frames behind it,
+/// as on a real QUIC stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sim {
+    pub lag_ms: u32,
+    pub jitter_ms: u32,
+    pub loss: f32,
+}
+
+impl Sim {
+    pub fn is_on(&self) -> bool {
+        self.lag_ms > 0 || self.jitter_ms > 0 || self.loss > 0.0
+    }
+}
+
+/// One direction of the simulated network.
+#[derive(Default)]
+struct Lane {
+    /// (due, order, reliable, frame)
+    held: Vec<(Instant, u64, bool, Vec<u8>)>,
+    n: u64,
+    reliable_due: Option<Instant>,
+}
+
+struct SimState {
+    cfg: Sim,
+    rng: u64,
+    out: Lane,
+    inn: Lane,
+    /// (sent or received, lost) per lane, for the logs.
+    pub stats: [u32; 4],
+}
+
+impl SimState {
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng % 1_000_000) as f32 / 1_000_000.0
+    }
+
+    /// Holds a frame in a lane (or loses it).
+    fn hold(&mut self, inbound: bool, reliable: bool, frame: Vec<u8>, now: Instant) {
+        let lost = self.rand() * 100.0 < self.cfg.loss;
+        let k = if inbound { 2 } else { 0 };
+        self.stats[k] += 1;
+        self.stats[k + 1] += u32::from(lost);
+        if lost && !reliable {
+            return;
+        }
+        let jitter = (self.rand() * self.cfg.jitter_ms as f32) as u64;
+        let mut due = now + Duration::from_millis(u64::from(self.cfg.lag_ms) + jitter);
+        let lane = if inbound { &mut self.inn } else { &mut self.out };
+        if reliable {
+            if lost {
+                // found missing a round trip later, then sent again
+                due += Duration::from_millis(2 * u64::from(self.cfg.lag_ms) + 100);
+            }
+            // in order: never before the reliable frame ahead of it
+            due = lane.reliable_due.map_or(due, |d| d.max(due));
+            lane.reliable_due = Some(due);
+        }
+        lane.n += 1;
+        lane.held.push((due, lane.n, reliable, frame));
+    }
+
+    /// The frames of a lane that are due (all of them when `all`), oldest first.
+    fn due(&mut self, inbound: bool, now: Instant, all: bool) -> Vec<(bool, Vec<u8>)> {
+        let lane = if inbound { &mut self.inn } else { &mut self.out };
+        let mut out: Vec<(Instant, u64, bool, Vec<u8>)> = Vec::new();
+        let mut i = 0;
+        while i < lane.held.len() {
+            if all || lane.held[i].0 <= now {
+                out.push(lane.held.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out.sort_by_key(|f| (f.0, f.1));
+        out.into_iter().map(|f| (f.2, f.3)).collect()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct NetConfig {
@@ -53,18 +157,20 @@ pub struct NetConfig {
     /// Addresses to try first (the LAN probe's find, or a typed ip:port).
     pub direct: Vec<SocketAddr>,
     pub dial_timeout: Duration,
+    /// A simulated bad network on this link (tests; off by default).
+    pub sim: Sim,
 }
 
 impl Default for NetConfig {
     fn default() -> Self {
-        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25) }
+        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default() }
     }
 }
 
 impl NetConfig {
     /// Loopback only: no relay, no lookups (tests, and a LAN/VPN-only setup).
     pub fn local_only() -> Self {
-        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10) }
+        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default() }
     }
 
     /// No way to reach anyone off this network.
@@ -77,13 +183,20 @@ impl NetConfig {
 pub type Paths = Arc<Mutex<BTreeMap<u8, (&'static str, u32)>>>;
 
 enum Cmd {
-    Send(Vec<u8>),
+    /// (reliable, `[to][payload]`)
+    Send(bool, Vec<u8>),
+    /// Host: close this joiner's connection shortly (after a kick's last words went out).
+    Drop(u8),
 }
+
+/// What the link's tasks hand to the session: (came down the reliable lane, frame).
+type Inbox = mpsc::Sender<(bool, Vec<u8>)>;
 
 pub struct Link {
     rt: Option<tokio::runtime::Runtime>,
     tx: UnboundedSender<Cmd>,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<(bool, Vec<u8>)>,
+    sim: Option<Mutex<SimState>>,
     paths: Paths,
     ep: Endpoint,
     /// The host's node id (z-base-32), for logs.
@@ -177,16 +290,29 @@ async fn read_frame(r: &mut RecvStream) -> Option<Vec<u8>> {
 /// Reads frames on a task of its own, into a channel. A `read_frame` inside `select!` would be
 /// cancelled whenever another branch wins, losing the bytes it had already read, and the stream
 /// would come apart (it did over the relay, where frames arrive in pieces).
-fn reader(mut r: RecvStream) -> (UnboundedReceiver<Vec<u8>>, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = unbounded_channel();
+fn reader(mut r: RecvStream) -> (Receiver<Vec<u8>>, tokio::task::JoinHandle<()>) {
+    // bounded: when the owner falls behind, the read stops and QUIC's flow control slows the sender
+    let (tx, rx) = channel(READ_QUEUE);
     let t = tokio::spawn(async move {
         while let Some(f) = read_frame(&mut r).await {
-            if tx.send(f).is_err() {
+            if tx.send(f).await.is_err() {
                 break;
             }
         }
     });
     (rx, t)
+}
+
+/// A frame as a datagram if the path takes one of that size now. False: use the stream.
+fn datagram(conn: &Connection, frame: &[u8]) -> bool {
+    match conn.max_datagram_size() {
+        Some(max) if frame.len() <= max => {
+            // a full send buffer drops the oldest datagram; a closing connection drops this one
+            let _ = conn.send_datagram(Bytes::copy_from_slice(frame));
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The path in use ("direct", "relay" or "connecting") and its round trip time in ms.
@@ -207,8 +333,30 @@ fn path_of(c: &Connection) -> (&'static str, u32) {
     })
 }
 
+/// Host: a joiner's reliable queue and its connection (for datagrams, and to drop it).
+#[derive(Clone)]
+struct Writer {
+    tx: Sender<Vec<u8>>,
+    conn: Connection,
+}
+
+impl Writer {
+    fn reliable(&self, frame: Vec<u8>) {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
+            // it stopped reading long ago: let it go rather than queue without end
+            self.conn.close(3u32.into(), b"too slow");
+        }
+    }
+
+    fn send(&self, reliable: bool, frame: &[u8]) {
+        if reliable || !datagram(&self.conn, frame) {
+            self.reliable(frame.to_vec());
+        }
+    }
+}
+
 /// Host: every joiner's writer.
-type Writers = Arc<Mutex<BTreeMap<u8, UnboundedSender<Vec<u8>>>>>;
+type Writers = Arc<Mutex<BTreeMap<u8, Writer>>>;
 
 impl Link {
     pub fn host(keys: &Keys, cfg: &NetConfig) -> Result<Link, String> {
@@ -219,16 +367,37 @@ impl Link {
         let (out, rx) = mpsc::channel();
         let paths: Paths = Arc::default();
         let writers: Writers = Arc::default();
-        let _ = out.send(vec![CONTROL, C_YOU, 0]);
+        let _ = out.send((true, vec![CONTROL, C_YOU, 0]));
         // accept loop
         {
             let (ep, out, paths, writers) = (ep.clone(), out.clone(), paths.clone(), writers.clone());
+            let pending = Arc::new(AtomicUsize::new(0));
             rt.spawn(async move {
                 while let Some(inc) = ep.accept().await {
-                    let (out, paths, writers) = (out.clone(), paths.clone(), writers.clone());
+                    if pending.load(Ordering::SeqCst) >= MAX_PENDING {
+                        // a flood of connections that never say hello: no more until some finish
+                        inc.refuse();
+                        continue;
+                    }
+                    pending.fetch_add(1, Ordering::SeqCst);
+                    let (out, paths, writers, pending) = (out.clone(), paths.clone(), writers.clone(), pending.clone());
                     tokio::spawn(async move {
-                        let Ok(conn) = inc.await else { return };
-                        host_conn(conn, out, paths, writers).await;
+                        let hello = tokio::time::timeout(Duration::from_secs(15), async {
+                            let conn = inc.await.ok()?;
+                            let (send, mut recv) = conn.accept_bi().await.ok()?;
+                            if tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await.ok().flatten().as_deref() != Some(HELLO) {
+                                conn.close(2u32.into(), b"bad hello");
+                                return None;
+                            }
+                            Some((conn, send, recv))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        if let Some((conn, send, recv)) = hello {
+                            host_conn(conn, send, recv, out, paths, writers).await;
+                        }
                     });
                 }
             });
@@ -237,22 +406,33 @@ impl Link {
         {
             let writers = writers.clone();
             rt.spawn(async move {
-                while let Some(Cmd::Send(f)) = cmd.recv().await {
-                    let Some((&to, payload)) = f.split_first() else { continue };
-                    let mut g = Vec::with_capacity(f.len());
-                    g.push(0);
-                    g.extend_from_slice(payload);
-                    let w = lock(&writers);
-                    for (s, w) in w.iter() {
-                        if to == BROADCAST || to == *s {
-                            let _ = w.send(g.clone());
+                while let Some(c) = cmd.recv().await {
+                    match c {
+                        Cmd::Send(reliable, f) => {
+                            let Some((&to, payload)) = f.split_first() else { continue };
+                            let mut g = Vec::with_capacity(f.len());
+                            g.push(0);
+                            g.extend_from_slice(payload);
+                            let to_whom: Vec<Writer> = lock(&writers).iter().filter(|(s, _)| to == BROADCAST || to == **s).map(|(_, w)| w.clone()).collect();
+                            for w in to_whom {
+                                w.send(reliable, &g);
+                            }
+                        }
+                        Cmd::Drop(slot) => {
+                            if let Some(w) = lock(&writers).get(&slot).cloned() {
+                                tokio::spawn(async move {
+                                    // time for the last words (the kick's reason) to go out
+                                    tokio::time::sleep(Duration::from_millis(400)).await;
+                                    w.conn.close(4u32.into(), b"kicked");
+                                });
+                            }
                         }
                     }
                 }
             });
         }
         let local_port = port_of(&ep);
-        Ok(Link { host_id: ep.id().to_string(), rt: Some(rt), tx, rx, paths, ep, local_port })
+        Ok(Link { host_id: ep.id().to_string(), rt: Some(rt), tx, rx, sim: sim_of(cfg), paths, ep, local_port })
     }
 
     pub fn join(keys: &Keys, cfg: &NetConfig) -> Result<Link, String> {
@@ -272,11 +452,11 @@ impl Link {
                 let conn = match tokio::time::timeout(wait, ep.connect(addr, ALPN)).await {
                     Ok(Ok(c)) => c,
                     Ok(Err(e)) => {
-                        let _ = out.send(close_frame(&format!("could not reach the host: {e}")));
+                        let _ = out.send((true, close_frame(&format!("could not reach the host: {e}"))));
                         return;
                     }
                     Err(_) => {
-                        let _ = out.send(close_frame("no host found with that pass"));
+                        let _ = out.send((true, close_frame("no host found with that pass (is the host in a world, and is the pass the same?)")));
                         return;
                     }
                 };
@@ -284,17 +464,41 @@ impl Link {
             });
         }
         let local_port = port_of(&ep);
-        Ok(Link { host_id: host.to_string(), rt: Some(rt), tx, rx, paths, ep, local_port })
+        Ok(Link { host_id: host.to_string(), rt: Some(rt), tx, rx, sim: sim_of(cfg), paths, ep, local_port })
     }
 
-    /// A session frame `[to][payload]`.
-    pub fn send(&self, frame: Vec<u8>) {
-        let _ = self.tx.send(Cmd::Send(frame));
+    /// A session frame `[to][payload]`, down the reliable lane or as a datagram.
+    pub fn send(&self, reliable: bool, frame: Vec<u8>) {
+        match &self.sim {
+            Some(sim) => lock(sim).hold(false, reliable, frame, Instant::now()),
+            None => {
+                let _ = self.tx.send(Cmd::Send(reliable, frame));
+            }
+        }
     }
 
     /// Frames for the session (never blocks).
     pub fn poll(&self) -> Vec<Vec<u8>> {
-        self.rx.try_iter().collect()
+        let Some(sim) = &self.sim else { return self.rx.try_iter().map(|f| f.1).collect() };
+        let now = Instant::now();
+        let mut sim = lock(sim);
+        for (reliable, f) in sim.due(false, now, false) {
+            let _ = self.tx.send(Cmd::Send(reliable, f));
+        }
+        for (reliable, f) in self.rx.try_iter() {
+            sim.hold(true, reliable, f, now);
+        }
+        sim.due(true, now, false).into_iter().map(|f| f.1).collect()
+    }
+
+    /// Host: closes a joiner's connection (after a kick).
+    pub fn drop_slot(&self, slot: u8) {
+        let _ = self.tx.send(Cmd::Drop(slot));
+    }
+
+    /// The simulated network's counts: frames out, lost out, frames in, lost in.
+    pub fn sim_stats(&self) -> Option<[u32; 4]> {
+        self.sim.as_ref().map(|s| lock(s).stats)
     }
 
     pub fn paths(&self) -> BTreeMap<u8, &'static str> {
@@ -312,6 +516,13 @@ impl Link {
 
     /// Closes every connection and stops the runtime, within about 3 s.
     pub fn close(mut self) {
+        // what the simulated network still holds goes out now (the goodbye)
+        if let Some(sim) = &self.sim {
+            for (reliable, f) in lock(sim).due(false, Instant::now(), true) {
+                let _ = self.tx.send(Cmd::Send(reliable, f));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         if let Some(rt) = self.rt.take() {
             let ep = self.ep.clone();
             let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), ep.close()).await });
@@ -328,6 +539,10 @@ impl Drop for Link {
     }
 }
 
+fn sim_of(cfg: &NetConfig) -> Option<Mutex<SimState>> {
+    cfg.sim.is_on().then(|| Mutex::new(SimState { cfg: cfg.sim, rng: 0x2545_f491_4f6c_dd1d ^ u64::from(crate::crypto::random_u32()), out: Lane::default(), inn: Lane::default(), stats: [0; 4] }))
+}
+
 /// A session-level "closed" (a control frame the session turns into Closed).
 pub const C_CLOSED: u8 = 9;
 
@@ -342,27 +557,23 @@ pub fn closed_reason(f: &[u8]) -> Option<String> {
     (f.len() >= 3 && f[0] == CONTROL && f[1] == C_CLOSED).then(|| String::from_utf8_lossy(&f[3..]).into_owned())
 }
 
-async fn host_conn(conn: Connection, out: mpsc::Sender<Vec<u8>>, paths: Paths, writers: Writers) {
-    let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
-    if tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await.ok().flatten().as_deref() != Some(HELLO) {
-        conn.close(2u32.into(), b"bad hello");
-        return;
-    }
-    let (wtx, mut wrx) = unbounded_channel::<Vec<u8>>();
+async fn host_conn(conn: Connection, mut send: SendStream, recv: RecvStream, out: Inbox, paths: Paths, writers: Writers) {
+    let (wtx, mut wrx) = channel::<Vec<u8>>(WRITE_QUEUE);
+    let me = Writer { tx: wtx, conn: conn.clone() };
     let slot = {
         let mut w = lock(&writers);
         match (1..=MAX_JOINERS).find(|s| !w.contains_key(s)) {
             None => None,
             Some(slot) => {
-        // the newcomer learns its slot and who is here; the others learn of it
-        let _ = wtx.send(vec![CONTROL, C_YOU, slot]);
-        let _ = wtx.send(vec![CONTROL, C_PRESENT, 0]);
-        for (s, o) in w.iter() {
-            let _ = wtx.send(vec![CONTROL, C_PRESENT, *s]);
-            let _ = o.send(vec![CONTROL, C_PRESENT, slot]);
-        }
-        w.insert(slot, wtx);
-        Some(slot)
+                // the newcomer learns its slot and who is here; the others learn of it
+                me.reliable(vec![CONTROL, C_YOU, slot]);
+                me.reliable(vec![CONTROL, C_PRESENT, 0]);
+                for (s, o) in w.iter() {
+                    me.reliable(vec![CONTROL, C_PRESENT, *s]);
+                    o.reliable(vec![CONTROL, C_PRESENT, slot]);
+                }
+                w.insert(slot, me);
+                Some(slot)
             }
         }
     };
@@ -373,9 +584,9 @@ async fn host_conn(conn: Connection, out: mpsc::Sender<Vec<u8>>, paths: Paths, w
         conn.close(1u32.into(), b"full");
         return;
     };
-    let _ = out.send(vec![CONTROL, C_PRESENT, slot]);
+    let _ = out.send((true, vec![CONTROL, C_PRESENT, slot]));
     lock(&paths).insert(slot, path_of(&conn));
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(f) = wrx.recv().await {
             if !write_frame(&mut send, &f).await {
                 break;
@@ -384,61 +595,88 @@ async fn host_conn(conn: Connection, out: mpsc::Sender<Vec<u8>>, paths: Paths, w
     });
     let (mut frames, read_task) = reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // what one joiner may push at the session, whatever it sends
+    let mut rate = crate::session::Bucket::new(PEER_RATE, PEER_BURST, Instant::now());
+    // a joiner's frames are payloads; the host's side of the session sees [slot][payload]
+    let tagged = |f: &[u8]| {
+        let mut g = Vec::with_capacity(f.len() + 1);
+        g.push(slot);
+        g.extend_from_slice(f);
+        g
+    };
     loop {
         tokio::select! {
             f = frames.recv() => match f {
-                // a joiner's frames are payloads; the host's side of the session sees [slot][payload]
                 Some(f) => {
-                    let mut g = Vec::with_capacity(f.len() + 1);
-                    g.push(slot);
-                    g.extend_from_slice(&f);
-                    if out.send(g).is_err() { break; }
+                    if rate.take(Instant::now()) && out.send((true, tagged(&f))).is_err() { break; }
                 }
                 None => break,
             },
+            d = conn.read_datagram() => match d {
+                Ok(d) => {
+                    if !d.is_empty() && d.len() <= MAX_FRAME && rate.take(Instant::now()) && out.send((false, tagged(&d))).is_err() { break; }
+                }
+                Err(_) => break,
+            },
+            // the writer ends when the stream breaks
+            _ = &mut writer => break,
             _ = tick.tick() => { lock(&paths).insert(slot, path_of(&conn)); }
         }
     }
     writer.abort();
     read_task.abort();
     lock(&paths).remove(&slot);
-    let others: Vec<UnboundedSender<Vec<u8>>> = {
+    let others: Vec<Writer> = {
         let mut w = lock(&writers);
         w.remove(&slot);
         w.values().cloned().collect()
     };
     for o in others {
-        let _ = o.send(vec![CONTROL, C_GONE, slot]);
+        o.reliable(vec![CONTROL, C_GONE, slot]);
     }
-    let _ = out.send(vec![CONTROL, C_GONE, slot]);
+    let _ = out.send((true, vec![CONTROL, C_GONE, slot]));
     conn.close(0u32.into(), b"bye");
 }
 
-async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: mpsc::Sender<Vec<u8>>, paths: Paths) {
+async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inbox, paths: Paths) {
     let Ok((mut send, recv)) = conn.open_bi().await else {
-        let _ = out.send(close_frame("the host did not open the world"));
+        let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     };
     if !write_frame(&mut send, HELLO).await {
-        let _ = out.send(close_frame("the host did not open the world"));
+        let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     }
     lock(&paths).insert(0, path_of(&conn));
     let (mut frames, read_task) = reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let gone = |conn: &Connection| {
+        let why = conn.close_reason().map(|e| format!(" ({e})")).unwrap_or_default();
+        close_frame(&format!("the host left{why}"))
+    };
     loop {
         tokio::select! {
             f = frames.recv() => match f {
-                Some(f) => { if out.send(f).is_err() { break; } }
+                Some(f) => { if out.send((true, f)).is_err() { break; } }
                 None => {
-                    let why = conn.close_reason().map(|e| format!(" ({e})")).unwrap_or_default();
-                    let _ = out.send(close_frame(&format!("the host left{why}")));
+                    let _ = out.send((true, gone(&conn)));
+                    break;
+                }
+            },
+            d = conn.read_datagram() => match d {
+                // control frames only ever come down the stream
+                Ok(d) => { if !d.is_empty() && d.len() <= MAX_FRAME && d[0] != CONTROL && out.send((false, d.to_vec())).is_err() { break; } }
+                Err(_) => {
+                    let _ = out.send((true, gone(&conn)));
                     break;
                 }
             },
             c = cmd.recv() => match c {
                 // to the host: the payload only
-                Some(Cmd::Send(f)) => { if f.len() > 1 && !write_frame(&mut send, &f[1..]).await { break; } }
+                Some(Cmd::Send(reliable, f)) => {
+                    if f.len() > 1 && (reliable || !datagram(&conn, &f[1..])) && !write_frame(&mut send, &f[1..]).await { break; }
+                }
+                Some(Cmd::Drop(_)) => {}
                 None => break,
             },
             _ = tick.tick() => { lock(&paths).insert(0, path_of(&conn)); }
@@ -468,5 +706,35 @@ mod tests {
         c.relays = vec!["not a url".into()];
         assert!(relay_mode(&c).is_err());
         assert!(NetConfig::local_only().lan_only());
+    }
+
+    fn sim(cfg: Sim) -> SimState {
+        SimState { cfg, rng: 0x1234_5678_9abc_def1, out: Lane::default(), inn: Lane::default(), stats: [0; 4] }
+    }
+
+    #[test]
+    fn the_simulated_network_delays_loses_and_keeps_reliable_order() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        // lag only: nothing before 100 ms, everything after, in order
+        let mut s = sim(Sim { lag_ms: 100, jitter_ms: 0, loss: 0.0 });
+        for i in 0..10u8 {
+            s.hold(false, i % 2 == 0, vec![i], t);
+        }
+        assert!(s.due(false, ms(99), false).is_empty());
+        assert_eq!(s.due(false, ms(100), false).into_iter().map(|f| f.1[0]).collect::<Vec<_>>(), (0..10).collect::<Vec<_>>());
+        // loss and jitter: datagrams go missing, reliable frames all arrive and in order
+        let mut s = sim(Sim { lag_ms: 50, jitter_ms: 40, loss: 20.0 });
+        for i in 0..200u8 {
+            s.hold(true, true, vec![i], ms(u64::from(i) * 5));
+            s.hold(true, false, vec![i], ms(u64::from(i) * 5));
+        }
+        let got = s.due(true, ms(60_000), false);
+        let rel: Vec<u8> = got.iter().filter(|f| f.0).map(|f| f.1[0]).collect();
+        let unrel = got.iter().filter(|f| !f.0).count();
+        assert_eq!(rel, (0..200).collect::<Vec<_>>(), "reliable: all of them, in order");
+        assert!((120..190).contains(&unrel), "about a fifth of the datagrams lost: {unrel} left");
+        assert!(s.stats[3] > 40, "{:?}", s.stats);
+        assert!(!Sim::default().is_on());
     }
 }

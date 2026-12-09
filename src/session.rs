@@ -79,23 +79,32 @@ pub enum Event {
     Anim { slot: u8, name: String },
     State { slot: u8, state: PlayerState },
     World { hour: u8, minute: u8, second: u8, weather: u32 },
-    Peds(Vec<EntPed>),
-    Vehs(Vec<EntVeh>),
+    /// The host's clock (ms) of the snapshot, and a part of it.
+    Peds(u32, Vec<EntPed>),
+    Vehs(u32, Vec<EntVeh>),
     Request { slot: u8, req: Request },
     /// A player's look changed (sizes and clothes).
     Look { slot: u8, look: String },
     /// Someone hit our puppet in their world: our player takes `amount`.
     Hurt { by: u8, amount: u16, weapon: u32 },
-    /// Not fatal (a refused frame, a second host).
+    /// Not fatal (a refused frame, a second host): for the log.
     Note(String),
+    /// Not fatal, but the player should read it (someone with another version tried to join).
+    Notice(String),
     /// The session is over.
     Closed(String),
 }
 
 #[derive(Debug)]
 struct Peer {
-    /// The sender's (session, last counter), fixed by its first good frame.
-    seen: Option<(u32, u64)>,
+    /// The sender's (session, last reliable counter, last unreliable counter), the session fixed
+    /// by its first good frame.
+    seen: Option<(u32, u64, u64)>,
+    /// Host: kicked, so a new Join on this connection is refused.
+    kicked: bool,
+    /// A frame in another protocol version was already reported for this peer.
+    odd_version: bool,
+    cars: Bucket,
     /// In the roster (host: after Join; joiner: from the host's roster).
     info: Option<Roster>,
     heard: Instant,
@@ -110,7 +119,7 @@ struct Peer {
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, cars: Bucket::new(0.2, 2.0, now) }
     }
 }
 
@@ -126,6 +135,8 @@ pub struct Session {
     closed: bool,
     sid: u32,
     counter: u64,
+    /// The counter of frames sent unreliably (its own space, see proto::UNRELIABLE).
+    ucounter: u64,
     /// Relay slots present, with what we know of them.
     peers: BTreeMap<u8, Peer>,
     own: Option<PlayerState>,
@@ -135,8 +146,15 @@ pub struct Session {
     last_states: Instant,
     /// Frames that failed to open or parse.
     pub refused: u32,
-    out: Vec<Vec<u8>>,
+    /// Frames for the link: (reliable, `[to][sealed]`).
+    out: Vec<(bool, Vec<u8>)>,
     events: Vec<Event>,
+}
+
+/// Movement and the mirrored world are sent again all the time: a lost one is not worth waiting
+/// for, so they travel as datagrams when the link has them.
+fn reliable(msg: &Msg) -> bool {
+    !matches!(msg, Msg::State(_) | Msg::States(_) | Msg::Peds(..) | Msg::Vehs(..))
 }
 
 /// Cleans a name for the roster: printable, trimmed, at most MAX_NAME bytes.
@@ -166,6 +184,7 @@ impl Session {
             closed: false,
             sid: random_u32(),
             counter: 0,
+            ucounter: 0,
             peers: BTreeMap::new(),
             own: None,
             own_look: None,
@@ -207,8 +226,8 @@ impl Session {
         v
     }
 
-    /// Frames for the relay (`[to][sealed]`).
-    pub fn take_out(&mut self) -> Vec<Vec<u8>> {
+    /// Frames for the link: (reliable, `[to][sealed]`).
+    pub fn take_out(&mut self) -> Vec<(bool, Vec<u8>)> {
         std::mem::take(&mut self.out)
     }
     pub fn take_events(&mut self) -> Vec<Event> {
@@ -219,12 +238,19 @@ impl Session {
         if self.closed {
             return;
         }
-        self.counter += 1;
-        let plain = encode(&Envelope { session: self.sid, counter: self.counter, msg });
+        let rel = reliable(&msg);
+        let counter = if rel {
+            self.counter += 1;
+            self.counter
+        } else {
+            self.ucounter += 1;
+            self.ucounter | UNRELIABLE
+        };
+        let plain = encode(&Envelope { session: self.sid, counter, msg });
         let mut f = Vec::with_capacity(plain.len() + 64);
         f.push(to);
         f.extend_from_slice(&self.keys.seal(&plain));
-        self.out.push(f);
+        self.out.push((rel, f));
     }
 
     fn close(&mut self, why: &str) {
@@ -236,6 +262,26 @@ impl Session {
 
     fn joined(&self) -> impl Iterator<Item = u8> + '_ {
         self.peers.iter().filter(|p| p.1.info.is_some()).map(|p| *p.0)
+    }
+
+    /// Host: `name`, or `name (2)`... when someone in the world already has it (two players
+    /// called "Player" would be told apart by nothing in the chat and the list).
+    fn free_name(&self, name: &str) -> String {
+        let taken = |n: &str| self.name.eq_ignore_ascii_case(n) || self.peers.values().any(|p| p.info.as_ref().is_some_and(|r| r.name.eq_ignore_ascii_case(n)));
+        if !taken(name) {
+            return name.to_string();
+        }
+        (2..=MAX_PLAYERS + 1)
+            .map(|i| {
+                let tail = format!(" ({i})");
+                let mut end = name.len().min(MAX_NAME - tail.len());
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}{tail}", &name[..end])
+            })
+            .find(|n| !taken(n))
+            .unwrap_or_else(|| name.to_string())
     }
 
     fn name_of(&self, slot: u8) -> String {
@@ -320,16 +366,16 @@ impl Session {
         }
     }
 
-    /// Host: the mirrored ambient world, split into frames.
-    pub fn send_entities(&mut self, peds: &[EntPed], vehs: &[EntVeh]) {
+    /// Host: the mirrored ambient world as it was at `t` (our clock, ms), split into frames.
+    pub fn send_entities(&mut self, t: u32, peds: &[EntPed], vehs: &[EntVeh]) {
         if self.role != Role::Host || !self.ready || self.joined().next().is_none() {
             return;
         }
-        for c in peds.chunks(MAX_ENTS_PER_FRAME).take(MAX_PEDS.div_ceil(MAX_ENTS_PER_FRAME)) {
-            self.send(BROADCAST, Msg::Peds(c.to_vec()));
+        for c in peds.chunks(PEDS_PER_FRAME).take(MAX_PEDS.div_ceil(PEDS_PER_FRAME)) {
+            self.send(BROADCAST, Msg::Peds(t, c.to_vec()));
         }
-        for c in vehs.chunks(MAX_ENTS_PER_FRAME).take(MAX_VEHS.div_ceil(MAX_ENTS_PER_FRAME)) {
-            self.send(BROADCAST, Msg::Vehs(c.to_vec()));
+        for c in vehs.chunks(VEHS_PER_FRAME).take(MAX_VEHS.div_ceil(VEHS_PER_FRAME)) {
+            self.send(BROADCAST, Msg::Vehs(t, c.to_vec()));
         }
     }
 
@@ -340,6 +386,9 @@ impl Session {
         }
         self.send(slot, Msg::Refused { why: "kicked by the host".into() });
         self.drop_peer(slot, true);
+        if let Some(p) = self.peers.get_mut(&slot) {
+            p.kicked = true;
+        }
         true
     }
 
@@ -499,22 +548,48 @@ impl Session {
             Ok(e) => e,
             Err(Bad(why)) => {
                 self.refused += 1;
-                self.events.push(Event::Note(format!("refused a frame from #{from}: {why}")));
+                match version_of(&plain) {
+                    Some(v) if v != VERSION => self.other_version(from, v),
+                    _ => self.events.push(Event::Note(format!("refused a frame from #{from}: {why}"))),
+                }
                 return;
             }
         };
-        let p = self.peers.get_mut(&from).expect("checked");
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        // reliable and unreliable frames count separately: each must rise within its own space
+        let (unrel, n) = (env.counter & UNRELIABLE != 0, env.counter & !UNRELIABLE);
         match p.seen {
-            Some((sid, last)) if sid != env.session || env.counter <= last => {
-                self.refused += 1;
+            Some((sid, rel, un)) if sid != env.session || n <= if unrel { un } else { rel } => {
+                // a replay, or a datagram overtaken by a newer one: dropped
+                self.refused += u32::from(!unrel || sid != env.session);
                 return;
             }
-            _ => p.seen = Some((env.session, env.counter)),
+            Some((sid, rel, un)) => p.seen = Some(if unrel { (sid, rel, n) } else { (sid, n, un) }),
+            None => p.seen = Some(if unrel { (env.session, 0, n) } else { (env.session, n, 0) }),
         }
         p.heard = now;
         match self.role {
             Role::Host => self.host_msg(from, env.msg, now),
             Role::Joiner => self.joiner_msg(from, env.msg),
+        }
+    }
+
+    /// A frame sealed with our pass but written in another protocol version.
+    fn other_version(&mut self, from: u8, v: u8) {
+        let who = |newer: bool, a: &str, b: &str| if newer { a.to_string() } else { b.to_string() };
+        match self.role {
+            // only the host talks to a joiner: its version is not ours, so this world is closed to us
+            Role::Joiner => {
+                let fix = who(v > VERSION, "update your Altify MP", "the host needs to update Altify MP");
+                self.close(&format!("version mismatch: the host runs protocol {v}, you run {VERSION} ({fix})"));
+            }
+            Role::Host => {
+                let Some(p) = self.peers.get_mut(&from) else { return };
+                if !std::mem::replace(&mut p.odd_version, true) {
+                    let fix = who(v > VERSION, "update your Altify MP to play with them", "they need to update");
+                    self.events.push(Event::Notice(format!("a player with another Altify MP version tried to join (protocol {v}, yours is {VERSION}): {fix}")));
+                }
+            }
         }
     }
 
@@ -546,8 +621,13 @@ impl Session {
 
     fn host_msg(&mut self, from: u8, msg: Msg, now: Instant) {
         let joined = self.peers.get(&from).is_some_and(|p| p.info.is_some());
-        let p = self.peers.get_mut(&from).expect("checked");
+        let Some(p) = self.peers.get_mut(&from) else { return };
         match msg {
+            Msg::Join { .. } if p.kicked => {
+                if p.misc.take(now) {
+                    self.send(from, Msg::Refused { why: "kicked by the host".into() });
+                }
+            }
             Msg::Join { name, model } if !joined => {
                 if !p.misc.take(now) {
                     return;
@@ -556,8 +636,8 @@ impl Session {
                     self.send(from, Msg::Refused { why: format!("the party is full ({PARTY_CAP} players)") });
                     return;
                 }
-                let r = Roster { slot: from, name: clean_name(&name), model };
-                let p = self.peers.get_mut(&from).expect("checked");
+                let r = Roster { slot: from, name: self.free_name(&clean_name(&name)), model };
+                let Some(p) = self.peers.get_mut(&from) else { return };
                 p.info = Some(r.clone());
                 let roster = self.roster();
                 self.send(from, Msg::Welcome { roster });
@@ -605,7 +685,8 @@ impl Session {
                 }
             }
             Msg::Request(req) => {
-                if p.misc.take(now) {
+                // a car at most every few seconds per player (each one costs the host a spawn)
+                if p.cars.take(now) {
                     self.events.push(Event::Request { slot: from, req });
                 }
             }
@@ -694,8 +775,8 @@ impl Session {
             Msg::World { hour, minute, second, weather } => self.events.push(Event::World { hour, minute, second, weather }),
             Msg::HitYou { by, amount, weapon } if by != self.me.unwrap_or(u8::MAX) => self.events.push(Event::Hurt { by, amount, weapon }),
             Msg::LookOf { slot, look } if Some(slot) != self.me => self.events.push(Event::Look { slot, look }),
-            Msg::Peds(v) => self.events.push(Event::Peds(v)),
-            Msg::Vehs(v) => self.events.push(Event::Vehs(v)),
+            Msg::Peds(t, v) => self.events.push(Event::Peds(t, v)),
+            Msg::Vehs(t, v) => self.events.push(Event::Vehs(t, v)),
             Msg::Bye => self.close("the host closed the world"),
             _ => {}
         }
@@ -729,7 +810,7 @@ mod tests {
                 let mut moved = false;
                 for i in 0..self.s.len() {
                     self.s[i].tick(now);
-                    for f in self.s[i].take_out() {
+                    for (_, f) in self.s[i].take_out() {
                         moved = true;
                         for j in 0..self.s.len() {
                             if j != i && (f[0] == BROADCAST || f[0] as usize == j) {
@@ -785,7 +866,7 @@ mod tests {
         });
         // J sends a chat; capture its frame and replay it to the host
         room.s[1].chat("once").unwrap();
-        let f = room.s[1].take_out().pop().unwrap();
+        let f = room.s[1].take_out().pop().unwrap().1;
         let mut g = vec![1u8];
         g.extend_from_slice(&f[1..]);
         room.s[0].on_frame(&g, t);
@@ -870,6 +951,132 @@ mod tests {
         assert_eq!(room.s[0].roster().len(), PARTY_CAP);
         let last = room.s[n - 1].take_events();
         assert!(matches!(last.last(), Some(Event::Closed(w)) if w.contains("party is full")), "{last:?}");
+    }
+
+    /// A frame as `from` would send it, in protocol version `v`.
+    fn frame_in_version(from: &Session, slot: u8, v: u8, msg: Msg) -> Vec<u8> {
+        let mut plain = encode(&Envelope { session: from.sid, counter: from.counter + 100, msg });
+        plain[2] = v;
+        let mut g = vec![slot];
+        g.extend_from_slice(&from.keys.seal(&plain));
+        g
+    }
+
+    #[test]
+    fn another_version_is_named_not_just_refused() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        // the host's hello in a newer version reaches the joiner: it gives up at once and says why
+        let f = frame_in_version(&room.s[0], 0, VERSION + 1, Msg::HostHello { name: "H".into(), model: "jason".into() });
+        room.s[1].on_frame(&f, t);
+        assert!(room.s[1].is_closed());
+        let ev = room.s[1].take_events();
+        assert!(matches!(ev.last(), Some(Event::Closed(w)) if w.contains("version mismatch") && w.contains(&format!("protocol {}", VERSION + 1)) && w.contains("update your Altify MP")), "{ev:?}");
+        // an older joiner's Join reaches the host: the host is told once, nobody joins, nothing breaks
+        let f = frame_in_version(&room.s[1], 1, VERSION - 1, Msg::Join { name: "J".into(), model: "jason".into() });
+        room.s[0].on_frame(&f, t);
+        room.s[0].on_frame(&f, t);
+        let ev = room.s[0].take_events();
+        assert_eq!(ev.iter().filter(|e| matches!(e, Event::Notice(w) if w.contains("another Altify MP version") && w.contains("they need to update"))).count(), 1, "{ev:?}");
+        assert!(!room.s[0].is_closed());
+        assert_eq!(room.s[0].roster().len(), 1);
+        // an older host: the joiner is told the host must update
+        let mut j = Session::new(keys(), Role::Joiner, "J", "jason", t);
+        j.on_frame(&[CONTROL, C_YOU, 1], t);
+        j.on_frame(&[CONTROL, C_PRESENT, 0], t);
+        j.on_frame(&frame_in_version(&room.s[0], 0, VERSION - 1, Msg::HostHello { name: "H".into(), model: "jason".into() }), t);
+        assert!(matches!(j.take_events().last(), Some(Event::Closed(w)) if w.contains("the host needs to update")));
+    }
+
+    #[test]
+    fn datagrams_and_reliable_frames_count_apart() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.pump(t);
+        room.s[0].take_events();
+        let st = |h: u16| PlayerState { health: h, ..PlayerState::default() };
+        // three states and a chat leave the joiner; the network delivers state 3, the chat, then
+        // the late states 1 and 2
+        for h in 1..=3 {
+            room.s[1].set_state(st(h));
+        }
+        room.s[1].chat("still here").unwrap();
+        let out = room.s[1].take_out();
+        assert_eq!(out.iter().map(|f| f.0).collect::<Vec<_>>(), [false, false, false, true], "states unreliable, chat reliable");
+        let frame = |i: usize| {
+            let mut g = vec![1u8];
+            g.extend_from_slice(&out[i].1[1..]);
+            g
+        };
+        for i in [2, 3, 0, 1] {
+            room.s[0].on_frame(&frame(i), t);
+        }
+        let ev = room.s[0].take_events();
+        let states: Vec<u16> = ev.iter().filter_map(|e| if let Event::State { state, .. } = e { Some(state.health) } else { None }).collect();
+        assert_eq!(states, [3], "the newest state only: late ones are dropped, not shown out of order");
+        assert!(ev.iter().any(|e| matches!(e, Event::Chat { text, .. } if text == "still here")), "a datagram ahead does not block the chat behind it");
+        // and a replayed chat is still refused
+        let before = room.s[0].refused;
+        room.s[0].on_frame(&frame(3), t);
+        assert_eq!(room.s[0].refused, before + 1);
+    }
+
+    #[test]
+    fn a_kicked_player_stays_out_and_names_are_told_apart() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "Player", "jason", t), Session::new(keys(), Role::Joiner, "Player", "jason", t), Session::new(keys(), Role::Joiner, "player", "jason", t)], t);
+        room.pump(t);
+        let names: Vec<String> = room.s[0].roster().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["Player", "Player (2)", "player (3)"]);
+        assert!(room.s[0].kick(1));
+        room.pump(t);
+        assert!(room.s[1].is_closed());
+        // the same connection asks again (a changed client): refused, not let back in
+        let mut again = Session::new(keys(), Role::Joiner, "Back", "jason", t);
+        again.on_frame(&[CONTROL, C_YOU, 1], t);
+        again.on_frame(&[CONTROL, C_PRESENT, 0], t);
+        room.s[1] = again;
+        // a new session id on the old slot is not accepted either: the host fixed it at the first frame
+        room.pump(t + Duration::from_secs(3));
+        room.pump(t + Duration::from_secs(5));
+        assert_eq!(room.s[0].roster().len(), 2, "{:?}", room.s[0].roster());
+    }
+
+    #[test]
+    fn garbage_frames_never_panic_a_session() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.pump(t);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..5_000 {
+            let n = (rnd() % 120) as usize;
+            let mut f: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
+            if !f.is_empty() && i % 3 == 0 {
+                f[0] = [0, 1, CONTROL, BROADCAST, 15, 16][(rnd() % 6) as usize];
+            }
+            // a control frame with a made-up kind or slot, or a closed-reason frame, included
+            if i % 50 != 0 || f.first() != Some(&CONTROL) || f.get(1) != Some(&crate::net::C_CLOSED) {
+                for s in room.s.iter_mut() {
+                    if f.first() == Some(&CONTROL) && f.get(1) == Some(&crate::net::C_CLOSED) {
+                        continue;
+                    }
+                    s.on_frame(&f, t);
+                }
+            }
+        }
+        // sealed with the pass but nonsense inside: refused and counted
+        let before = room.s[0].refused;
+        let mut g = vec![1u8];
+        g.extend_from_slice(&keys().seal(b"AM\x03 not a message at all"));
+        room.s[0].on_frame(&g, t);
+        assert_eq!(room.s[0].refused, before + 1);
+        assert!(!room.s[0].is_closed());
     }
 
     #[test]

@@ -75,8 +75,8 @@ impl Client {
 
     fn flush(&mut self) {
         if let Some(l) = &self.link {
-            for f in self.sess.take_out() {
-                l.send(f);
+            for (reliable, f) in self.sess.take_out() {
+                l.send(reliable, f);
             }
         }
     }
@@ -104,8 +104,8 @@ impl Client {
         self.sess.send_world(h, m, s, weather);
         self.flush();
     }
-    pub fn send_entities(&mut self, peds: &[EntPed], vehs: &[EntVeh]) {
-        self.sess.send_entities(peds, vehs);
+    pub fn send_entities(&mut self, t: u32, peds: &[EntPed], vehs: &[EntVeh]) {
+        self.sess.send_entities(t, peds, vehs);
         self.flush();
     }
     pub fn kick(&mut self, name: &str) -> Result<String, String> {
@@ -114,6 +114,9 @@ impl Client {
             return Err("only the host can kick".into());
         }
         self.flush();
+        if let Some(l) = &self.link {
+            l.drop_slot(slot);
+        }
         Ok(format!("{name} was removed from the party"))
     }
     pub fn set_look(&mut self, look: &str) {
@@ -142,6 +145,10 @@ impl Client {
     pub fn node_id(&self) -> String {
         self.link.as_ref().map(Link::node_id).unwrap_or_default()
     }
+    /// The simulated network's counts, when one is on (tests).
+    pub fn sim_stats(&self) -> Option<[u32; 4]> {
+        self.link.as_ref().and_then(Link::sim_stats)
+    }
     pub fn local_port(&self) -> u16 {
         self.link.as_ref().map_or(0, |l| l.local_port)
     }
@@ -154,6 +161,28 @@ impl Client {
             std::thread::sleep(Duration::from_millis(100));
             l.close();
         }
+    }
+}
+
+impl Client {
+    /// Gone without a goodbye, as when the game crashes or the cable is pulled (tests).
+    pub fn abandon(mut self) {
+        drop(self.link.take());
+        self._lan = None;
+    }
+
+    /// A raw frame for the host, as a changed or broken client might send (tests).
+    pub fn send_raw(&self, reliable: bool, payload: &[u8]) {
+        if let Some(l) = &self.link {
+            let mut f = vec![0u8];
+            f.extend_from_slice(payload);
+            l.send(reliable, f);
+        }
+    }
+
+    /// Frames the session refused (not ours, replayed, malformed).
+    pub fn refused(&self) -> u32 {
+        self.sess.refused
     }
 }
 

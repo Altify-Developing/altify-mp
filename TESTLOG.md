@@ -220,3 +220,14 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
   the cause is inferred from the timing and the trainer's own cap.
 - **Round 7:** same load with the cap. The game was still up 40 s after all 7 joined; the 20
   minute soak is running (round7-soak.log).
+- **Round 7 soak result** (00:31 to 00:52, 1,280 s): host plus 7 person bots with everything on.
+  - No crash and no bot dropped; all 7 puppets live in every sample (63 of 63 over 9 samples).
+  - perf: the script-thread frame cost 176 ms/s (192 us average, 918 calls/s); the worker
+    tick 180 ms/s.
+- **Tried and backed out:** steering people only 20 times a second. The script-thread cost
+  stayed about the same (170 ms/s; much of that frame time is the host's own per-frame work),
+  and snaps rose to 25 to 38 per puppet in 3 minutes (some from the bots' 5 s deaths). Not kept;
+  the soak-tested code stays.
+- **Night end** (01:00): game closed unsaved, settings restored from `.user-backup`, bots and
+  guards stopped. Installed: core = worldsmith main `271bdc1` (API 1.5); `altify_mp.dll` from
+  altify-mp `7204da4`, the build that passed the soak.

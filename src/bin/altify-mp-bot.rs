@@ -1,0 +1,314 @@
+// Altify MP bot (GPL-3.0-or-later): a headless player for testing, no game. Uses the plugin's own
+// client, session and network code.
+//
+//   altify-mp-bot join <pass> [options]          one bot joins
+//   altify-mp-bot swarm <pass> <n> [options]     n bots join (threads)
+//   altify-mp-bot host <pass> [options]          hosts a fake world (clock, weather, peds)
+//
+// options:
+//   --addr ip[:port]   dial this address (skips discovery)
+//   --name NAME        bot name (swarm: NAME1, NAME2...)
+//   --script S         circle | run | follow | stand | chatty | rejoin | all (default all)
+//   --secs N           stop after N seconds (default 600)
+//   --local            relay and internet lookups off (LAN / loopback only)
+//   --port P           host: the UDP port (default 27015)
+//   --lan-port P       the LAN probe port (default 27016)
+
+use altify_mp::client::{Client, parse_addr};
+use altify_mp::net::NetConfig;
+use altify_mp::proto::{EntPed, EntVeh, Move, NO_DRIVER, PlayerState};
+use altify_mp::session::Event;
+use altify_mp::ws_api::joaat;
+use std::time::{Duration, Instant};
+
+const SOLDIER: u64 = 0x3fdc_a8bf_d9f8_00ae;
+const SKINS: [&str; 2] = ["jason", "3fdca8bfd9f800ae"];
+const LINES: [&str; 5] = ["hi from a bot", "anyone there?", "walking in circles, as one does", "nice weather", "brb"];
+
+#[derive(Clone)]
+struct Opts {
+    pass: String,
+    addr: Option<std::net::SocketAddr>,
+    name: String,
+    script: String,
+    secs: u64,
+    cfg: NetConfig,
+    lan_port: u16,
+}
+
+fn log(who: &str, t0: Instant, msg: &str) {
+    println!("[{:7.2}] {who}: {msg}", t0.elapsed().as_secs_f32());
+}
+
+fn args() -> (String, Opts, usize) {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.len() < 2 {
+        eprintln!("usage: altify-mp-bot join|swarm|host <pass> [n] [--addr ip[:port]] [--name N] [--script S] [--secs N] [--local] [--port P] [--lan-port P]");
+        std::process::exit(2);
+    }
+    let mode = a[0].clone();
+    let mut o = Opts { pass: a[1].clone(), addr: None, name: "Bot".into(), script: "all".into(), secs: 600, cfg: NetConfig::default(), lan_port: altify_mp::lan::LAN_PORT };
+    let mut n = 1;
+    let mut i = 2;
+    if mode == "swarm" {
+        n = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(3);
+        i = 3;
+    }
+    while i < a.len() {
+        let v = a.get(i + 1).cloned().unwrap_or_default();
+        match a[i].as_str() {
+            "--addr" => o.addr = Some(parse_addr(&v).unwrap_or_else(|e| panic!("{e}"))),
+            "--name" => o.name = v,
+            "--script" => o.script = v,
+            "--secs" => o.secs = v.parse().unwrap_or(600),
+            "--port" => o.cfg.port = v.parse().unwrap_or(27015),
+            "--lan-port" => o.lan_port = v.parse().unwrap_or(27016),
+            "--local" => {
+                let port = o.cfg.port;
+                o.cfg = NetConfig::local_only();
+                o.cfg.port = port;
+                i += 1;
+                continue;
+            }
+            x => panic!("unknown option {x}"),
+        }
+        i += 2;
+    }
+    (mode, o, n)
+}
+
+fn main() {
+    let (mode, o, n) = args();
+    let t0 = Instant::now();
+    match mode.as_str() {
+        "join" => joiner(o, 0, t0),
+        "swarm" => {
+            let hs: Vec<_> = (1..=n)
+                .map(|i| {
+                    let mut o = o.clone();
+                    o.name = format!("{}{i}", o.name);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400 * i as u64));
+                        joiner(o, i, t0)
+                    })
+                })
+                .collect();
+            for h in hs {
+                let _ = h.join();
+            }
+        }
+        "host" => host(o, t0),
+        m => panic!("unknown mode {m}"),
+    }
+}
+
+fn connect(o: &Opts, t0: Instant) -> Option<Client> {
+    match Client::join(&o.pass, &o.name, "jason", &o.cfg, o.lan_port, o.addr) {
+        Ok(c) => {
+            log(&o.name, t0, &format!("dialing ({})", c.found_by));
+            Some(c)
+        }
+        Err(e) => {
+            log(&o.name, t0, &format!("could not join: {e}"));
+            None
+        }
+    }
+}
+
+/// A heading in degrees for a velocity (0 = north, counter-clockwise, as the game's).
+fn heading_of(v: [f32; 3]) -> f32 {
+    (-v[0]).atan2(v[1]).to_degrees().rem_euclid(360.0)
+}
+
+fn joiner(o: Opts, k: usize, t0: Instant) {
+    let end = t0 + Duration::from_secs(o.secs);
+    let Some(mut c) = connect(&o, t0) else { return };
+    let mut host_pos: Option<[f32; 3]> = None;
+    let mut centre: Option<[f32; 3]> = None;
+    let (mut last_state, mut last_chat, mut last_skin) = (Instant::now(), Instant::now(), Instant::now());
+    let mut joined_at: Option<Instant> = None;
+    let mut skin = 0;
+    let phase = k as f32 * 0.7;
+    let mut stats = (0u32, 0u32);
+    while Instant::now() < end {
+        let now = Instant::now();
+        for e in c.poll(now) {
+            match e {
+                Event::Ready { slot } => {
+                    joined_at = Some(now);
+                    log(&o.name, t0, &format!("in the world as #{slot}, paths {:?}", c.paths()));
+                }
+                Event::State { slot: 0, state } => {
+                    host_pos = Some(state.pos);
+                    stats.0 += 1;
+                }
+                Event::State { .. } => stats.0 += 1,
+                Event::Chat { name, text, .. } => log(&o.name, t0, &format!("chat {name}: {text}")),
+                Event::Joined(r) => log(&o.name, t0, &format!("{} joined ({})", r.name, r.model)),
+                Event::Left { name, .. } => log(&o.name, t0, &format!("{name} left")),
+                Event::World { hour, minute, weather, .. } => {
+                    if stats.1 % 30 == 0 {
+                        log(&o.name, t0, &format!("world {hour:02}:{minute:02} weather {weather:08x}"));
+                    }
+                    stats.1 += 1;
+                }
+                Event::Closed(why) => {
+                    log(&o.name, t0, &format!("closed: {why}"));
+                    if (o.script == "rejoin" || o.script == "all") && !why.contains("full") {
+                        std::thread::sleep(Duration::from_secs(3));
+                        match connect(&o, t0) {
+                            Some(n) => {
+                                c = n;
+                                joined_at = None;
+                                continue;
+                            }
+                            None => return,
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(at) = joined_at else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let alive = now.duration_since(at).as_secs_f32();
+        if centre.is_none() {
+            // near the host, or (a host that waits for us, like the bot host) a default spot
+            centre = host_pos.map(|p| [p[0] + 3.0, p[1] + 3.0, p[2]]).or_else(|| (alive > 2.0).then(|| std::env::var("BOT_AT").ok().and_then(|v| {
+                let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (n.len() == 3).then(|| [n[0], n[1], n[2]])
+            }).unwrap_or([0.0, 0.0, 0.0])));
+        }
+        // movement, 20 times a second
+        if now.duration_since(last_state) >= Duration::from_millis(50)
+            && let Some(cn) = centre
+        {
+            last_state = now;
+            let script = if o.script == "all" { ["circle", "run", "follow", "stand"][(alive as usize / 20) % 4] } else { o.script.as_str() };
+            let (pos, vel, mv) = match script {
+                "run" | "circle" => {
+                    let (r, w) = if script == "run" { (10.0, 0.5) } else { (4.0, 0.35) };
+                    let a = alive * w + phase;
+                    let pos = [cn[0] + r * a.cos(), cn[1] + r * a.sin(), cn[2]];
+                    let vel = [-r * w * a.sin(), r * w * a.cos(), 0.0];
+                    (pos, vel, Move::from_speed(r * w))
+                }
+                "follow" => {
+                    let hp = host_pos.unwrap_or(cn);
+                    let p = [hp[0] - 2.0 - k as f32, hp[1] - 2.0, hp[2]];
+                    (p, [0.0; 3], Move::Idle)
+                }
+                _ => (cn, [0.0; 3], Move::Idle),
+            };
+            let heading = if mv == Move::Idle { 0.0 } else { heading_of(vel) };
+            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: 0 });
+        }
+        if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
+            last_chat = now;
+            let line = LINES[(alive as usize / 15 + k) % LINES.len()];
+            let _ = c.chat(&format!("{line} ({})", o.name));
+        }
+        if o.script == "all" && now.duration_since(last_skin) >= Duration::from_secs(45) {
+            last_skin = now;
+            skin = (skin + 1) % SKINS.len();
+            let _ = c.set_skin(SKINS[skin]);
+            log(&o.name, t0, &format!("skin {}", SKINS[skin]));
+        }
+        if matches!(o.script.as_str(), "rejoin") && alive > 30.0 {
+            log(&o.name, t0, "leaving to rejoin");
+            c.leave();
+            std::thread::sleep(Duration::from_secs(3));
+            match connect(&o, t0) {
+                Some(n) => {
+                    c = n;
+                    joined_at = None;
+                }
+                None => return,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    log(&o.name, t0, &format!("done: {} states seen, leaving", stats.0));
+    c.leave();
+}
+
+/// A fake world: the clock runs fast, the weather changes, a few peds walk around the first
+/// joiner, two cars drive circles.
+fn host(o: Opts, t0: Instant) {
+    let end = t0 + Duration::from_secs(o.secs);
+    let mut c = match Client::host(&o.pass, &o.name, "jason", &o.cfg, o.lan_port) {
+        Ok(c) => c,
+        Err(e) => return log(&o.name, t0, &format!("could not host: {e}")),
+    };
+    log(&o.name, t0, &format!("hosting on UDP {} (node {})", c.local_port(), c.node_id()));
+    let weathers = ["am_clear", "am_clouds", "am_rain", "am_fog"].map(joaat);
+    let mut origin: Option<[f32; 3]> = None;
+    let (mut last_state, mut last_world, mut last_ents) = (Instant::now(), Instant::now(), Instant::now());
+    let veh_model: u64 = std::env::var("BOT_VEHICLE").ok().and_then(|v| u64::from_str_radix(&v, 16).ok()).unwrap_or(0);
+    while Instant::now() < end {
+        let now = Instant::now();
+        for e in c.poll(now) {
+            match e {
+                Event::State { state, .. } => {
+                    if origin.is_none() {
+                        log(&o.name, t0, &format!("first joiner at {:?}", state.pos));
+                    }
+                    origin.get_or_insert(state.pos);
+                }
+                Event::Joined(r) => log(&o.name, t0, &format!("{} joined ({})", r.name, r.model)),
+                Event::Left { name, .. } => log(&o.name, t0, &format!("{name} left")),
+                Event::Chat { name, text, .. } => {
+                    log(&o.name, t0, &format!("chat {name}: {text}"));
+                    let _ = c.chat(&format!("bot host heard: {text}"));
+                }
+                Event::Skin { slot, model } => log(&o.name, t0, &format!("#{slot} skin {model}")),
+                Event::Closed(why) => return log(&o.name, t0, &format!("closed: {why}")),
+                _ => {}
+            }
+        }
+        let t = t0.elapsed().as_secs_f32();
+        if let Some(org) = origin {
+            if now.duration_since(last_state) >= Duration::from_millis(50) {
+                last_state = now;
+                let a = t * 0.3;
+                let vel = [-1.5 * a.sin(), 1.5 * a.cos(), 0.0];
+                c.set_state(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0 });
+            }
+            if now.duration_since(last_ents) >= Duration::from_millis(100) {
+                last_ents = now;
+                let peds: Vec<EntPed> = (0..4u16)
+                    .map(|i| {
+                        let a = t * 0.2 + f32::from(i) * 1.57;
+                        let r = 8.0 + f32::from(i) * 2.0;
+                        let vel = [-r * 0.2 * a.sin(), r * 0.2 * a.cos(), 0.0];
+                        EntPed { id: i, model: SOLDIER, pos: [org[0] + r * a.cos(), org[1] + r * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk }
+                    })
+                    .collect();
+                let vehs: Vec<EntVeh> = if veh_model == 0 {
+                    Vec::new()
+                } else {
+                    (0..2u16)
+                        .map(|i| {
+                            let a = t * 0.15 + f32::from(i) * 3.14;
+                            let vel = [-25.0 * 0.15 * a.sin(), 25.0 * 0.15 * a.cos(), 0.0];
+                            EntVeh { id: i, model: veh_model, pos: [org[0] + 25.0 * a.cos(), org[1] + 25.0 * a.sin(), org[2]], heading: heading_of(vel), vel, driver: NO_DRIVER, colour: [0, 0] }
+                        })
+                        .collect()
+                };
+                c.send_entities(&peds, &vehs);
+            }
+        }
+        if now.duration_since(last_world) >= Duration::from_secs(1) {
+            last_world = now;
+            // a game hour every 30 s, the weather every 2 minutes
+            let mins = (t * 2.0) as u32 + 12 * 60;
+            c.send_world(((mins / 60) % 24) as u8, (mins % 60) as u8, 0, weathers[(t as usize / 120) % weathers.len()]);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    log(&o.name, t0, "done, closing the world");
+    c.leave();
+}

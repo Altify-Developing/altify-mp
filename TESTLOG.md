@@ -192,3 +192,15 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
 - **Not tested live yet:** seating a mirrored driver in a mirrored car, and repainting the
   mirrored car on a joiner. That needs the game as a joiner of a world with real traffic (the
   bot host now streams seated drivers and `BOT_PAINT` for it).
+- **Outfits** (host API 1.5 `ped_outfit`, worldsmith `271bdc1`): the outfit hash rides in every
+  player state, and a puppet is dressed whenever it changes. Live: the bot's outfit reached the
+  game and was put on its puppet (`mpdebug`: `outfit ae2449ef worn ae2449ef`). But the player's
+  own look reads as 0: `GET_EQUIPPED_OUTFIT_FOR_PED` on the player returns 0 (checked with
+  `nat`), because the player's look is built from individual worn items, not one outfit. Syncing
+  real players' clothes needs a host API that reads and puts on the worn item list (outfit.rs
+  already has `worn`).
+- **Body and face sliders:** not synced. The trainer keeps them per model (`body_sizes=<model>:...`)
+  and its skeleton hook scales every ped of that model, so one player's sliders on their puppet
+  would reshape every other ped of that model too. It needs a per-ped size table in the trainer
+  first; the plugin side would be a small message carrying the slider code.
+- Round 5 ended 00:47: game closed unsaved, settings restored from `.user-backup`, bots stopped.

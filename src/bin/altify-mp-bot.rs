@@ -235,6 +235,9 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     log(&o.name, t0, &format!("in the world as #{slot} after {:.2} s, paths {:?} rtt {:?} ms", now.duration_since(t0).as_secs_f32(), c.paths(), c.rtts()));
                 }
                 Event::State { slot: 0, state } => {
+                    if host_pos.is_none() {
+                        log(&o.name, t0, &format!("host state: health {} outfit {:08x} vehicle {:016x}", state.health, state.outfit, state.vehicle));
+                    }
                     host_pos = Some(state.pos);
                     stats.0 += 1;
                 }
@@ -317,7 +320,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 let lane = if k % 2 == 1 { 1.2 } else { -1.2 };
                 let pos = [cn[0] + x, cn[1] + lane, cn[2]];
                 let vel = [1.5 * dir, 0.0, 0.0];
-                c.set_state(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0 });
+                c.set_state(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0, outfit: bot_outfit() });
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -330,7 +333,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 // BOT_DIE=1: dead for 5 s of every 30 s (death and respawn tests)
                 let dead = std::env::var("BOT_DIE").is_ok() && (alive % 30.0) > 25.0;
                 let (vel, mv) = if dead { ([0.0; 3], Move::Idle) } else { (vel, mv) };
-                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: 0, vehicle: o.drive });
+                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: 0, vehicle: o.drive, outfit: bot_outfit() });
                 // BOT_HIT=<amount>: hits the host's player every 5 s (damage tests)
                 if let Some(a) = std::env::var("BOT_HIT").ok().and_then(|v| v.parse::<u16>().ok())
                     && now.duration_since(last_hit) >= Duration::from_secs(5)
@@ -359,7 +362,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
             };
             let heading = if mv == Move::Idle { 0.0 } else { heading_of(vel) };
             let mv = if o.drive != 0 { Move::InVehicle } else { mv };
-            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: o.drive });
+            c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: o.drive, outfit: bot_outfit() });
         }
         if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
             last_chat = now;
@@ -430,7 +433,7 @@ fn host(o: Opts, t0: Instant) {
                 last_state = now;
                 let a = t * 0.3;
                 let vel = [-1.5 * a.sin(), 1.5 * a.cos(), 0.0];
-                c.set_state(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0 });
+                c.set_state(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: 0, vehicle: 0, outfit: bot_outfit() });
             }
             if now.duration_since(last_ents) >= Duration::from_millis(100) {
                 last_ents = now;
@@ -468,4 +471,9 @@ fn host(o: Opts, t0: Instant) {
     }
     log(&o.name, t0, "done, closing the world");
     c.leave();
+}
+
+/// BOT_OUTFIT=<outfit hash in hex>: the outfit the bot says it wears (outfit sync tests).
+fn bot_outfit() -> u32 {
+    std::env::var("BOT_OUTFIT").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0)
 }

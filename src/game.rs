@@ -26,6 +26,7 @@ const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
 const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
 const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
 const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+const GET_EQUIPPED_OUTFIT_FOR_PED: u64 = 0xC876_0534_6745_7493;
 const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
 const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
@@ -80,6 +81,8 @@ pub struct Remote {
     car: Puppet,
     car_model: u64,
     walk: Walk,
+    /// The outfit our puppet wears (0 none put on yet).
+    outfit_applied: u32,
     /// The puppet's full health (read once), and whether it was laid down for a dead player.
     health_base: Option<u32>,
     dead: bool,
@@ -159,6 +162,8 @@ pub struct Shared {
     to_delete: Vec<[u64; 2]>,
     /// place_entity results since the last /mpdebug: (ok, last error).
     pub placed: (u32, i32),
+    /// When our outfit was last read.
+    outfit_read: Option<Instant>,
     /// `/mphurt`: damage to give a puppet on the next tick (testing).
     test_hurt: Option<(u8, u32)>,
     /// Damage others did to us, still to take from our own health (script thread).
@@ -414,7 +419,15 @@ pub fn tick(h: &Host) {
         let mv = if s.in_vehicle { Move::InVehicle } else { Move::from_speed(speed) };
         let anim = s.own.map_or(0, |o| o.anim);
         let vel = if vel.iter().all(|c| c.is_finite() && c.abs() < 400.0) { vel } else { [0.0; 3] };
-        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model });
+        // the outfit is read about once a second (it changes rarely)
+        let outfit = match s.own {
+            Some(o) if s.outfit_read.is_some_and(|t| now.duration_since(t).as_millis() < 1000) => o.outfit,
+            _ => {
+                s.outfit_read = Some(now);
+                n(GET_EQUIPPED_OUTFIT_FOR_PED, &me).map_or(0, |r| r[0] as u32)
+            }
+        };
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit });
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -925,7 +938,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0 });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -1027,6 +1040,7 @@ impl Worker {
                     r.puppet = got.map_or(Puppet::Failed(now), Puppet::Live);
                     r.puppet_model = model.clone();
                     r.anim_applied.clear();
+                    r.outfit_applied = 0;
                     None
                 }
                 None => got.ok(), // left meanwhile
@@ -1066,6 +1080,19 @@ impl Worker {
                     h.delete_entity(e);
                 }
             }
+        }
+        // outfits: a puppet wears what its player wears (one change per step, it blocks a while)
+        let dress = with(|s| {
+            s.players.values_mut().find_map(|r| match (r.puppet, r.last.map_or(0, |l| l.outfit)) {
+                (Puppet::Live(e), o) if o != 0 && o != r.outfit_applied => {
+                    r.outfit_applied = o;
+                    Some((e, o))
+                }
+                _ => None,
+            })
+        });
+        if let Some((e, o)) = dress {
+            h.ped_outfit(e, o);
         }
         // actions on player puppets
         let act = with(|s| s.players.values_mut().find_map(|r| if let (Puppet::Live(e), true) = (r.puppet, r.anim != r.anim_applied) { r.anim_applied = r.anim.clone(); Some((e, r.anim.clone())) } else { None }));
@@ -1229,7 +1256,7 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at));
+            out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied));
         }
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();

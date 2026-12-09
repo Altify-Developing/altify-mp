@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 4;
+    pub const ABI_MINOR: u32 = 5;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -207,6 +207,11 @@ pub mod abi {
         /// Any thread: seats a ped this plugin spawned in a vehicle it spawned (`seat` -1 the
         /// driver, 0.. passengers). Queued to the ped's own thread, like `ped_move`.
         pub ped_seat: unsafe extern "C" fn(h: *mut c_void, p0: u64, p1: u64, v0: u64, v1: u64, seat: i32) -> i32,
+
+        // ---- 1.5 ----
+        /// Not on the script thread: dresses a ped this plugin spawned in an outfit (the game's
+        /// outfit hash, as GET_EQUIPPED_OUTFIT_FOR_PED gives it).
+        pub ped_outfit: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, outfit: u32) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -440,6 +445,10 @@ impl Host {
     /// 1.4, any thread: seat a plugin ped in a plugin vehicle (-1 the driver).
     pub fn ped_seat(&self, ped: [u64; 2], veh: [u64; 2], seat: i32) -> bool {
         unsafe { (self.a().ped_seat)(self.h(), ped[0], ped[1], veh[0], veh[1], seat) == OK }
+    }
+    /// 1.5, not on the script thread: dress a plugin ped in an outfit hash.
+    pub fn ped_outfit(&self, e: [u64; 2], outfit: u32) -> bool {
+        unsafe { (self.a().ped_outfit)(self.h(), e[0], e[1], outfit) == OK }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

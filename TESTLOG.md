@@ -382,3 +382,186 @@ again, set its LastWriteTime to now.
   the guard and checked by hash, no bots or guards left. Installed: core = worldsmith `94fc7aa`,
   `altify_mp.dll` from this commit. Backups: mods-custom\worldsmith_core.dll.bak-df03218 and
   F:\gta6-work\altify_mp.dll.bak-1fed1ce.
+
+## 2026-12-09, round 13: hardening
+
+Core: worldsmith `41258c9` on top of `94fc7aa` (plugin API 1.9: `ped_shoot`; a deleted plugin ped
+leaves no order behind). Protocol version 3. One launch (10:22), the core and the plugin hot
+swapped in between. Tools: `F:\gta6-work\tools\mp-launch.sh`, `mp-end.sh`, `mp-swap.sh`, `dc.sh`
+(a devcmd and what the log says after), `mpcargo.sh` (cargo, pinned, output on
+`F:\gta6-work\cargo-target-mp`).
+
+### Audit: what was wrong, and what was done
+
+- **Movement shared one ordered stream with everything else.** A lost packet held back every
+  newer position until the retransmit came (about a round trip plus 100 ms). Player states and
+  the mirrored world now travel as QUIC datagrams; chat, joins, looks and hits stay on the
+  stream. The two lanes have their own counters (protocol 3), so a late datagram is dropped and
+  never blocks a chat line. Entity frames are cut to 24 people or 20 cars so each fits one
+  datagram.
+- **Puppets were timed by arrival.** Jitter, the host's 50 ms batching and repeated states (the
+  host sends the newest state it has in every batch, so the same one often came twice) all
+  shook the track. Every state now carries the sender's clock; receivers play back on that
+  clock, behind by two sample intervals plus the jitter seen (100 to 600 ms), between samples
+  along a curve through positions and velocities. Repeats are dropped.
+- **Vehicles were put on the track's spot every frame**, so every correction was a jump. A
+  smoothing step now carries the shown pose along the velocity and blends only the remaining
+  error (150 ms); it snaps past 15 m only.
+- **Unbounded queues:** each joiner's send queue and each connection's read queue had no limit.
+  Now: 1,024 reliable frames per joiner (a joiner that stops reading is dropped), 256 frames read
+  ahead (then QUIC's flow control slows the sender), 300 frames a second per joiner into the
+  session, 32 connections waiting to say hello, 8 car requests waiting, a car request every 5 s
+  per player.
+- **Version mismatch** was "refused a frame: version" in the log and a 30 s wait for "no host
+  answered". Now the joiner closes at once with "version mismatch: the host runs protocol X, you
+  run Y" and who must update; the host is told once in chat.
+- **A kicked player could join again** on the same connection (the kick only dropped it from the
+  roster). The slot now stays refused and the connection is closed 400 ms after the reason went.
+- **A player dropped for silence stayed a ghost:** it kept seeing everyone and nobody saw it. It
+  is now told ("timed out") and rejoins by itself.
+- **Host drop:** a joiner whose host vanished had to type `/join` again. It now tries 4 times, 6 s
+  apart, and says so; `/leave` stops it.
+- **Stale handles:** a puppet the game removed was still placed, tasked and read forever. The
+  tick now checks that each puppet exists (players every tick, mirrors every 250 ms); a lost one
+  is forgotten here and in the trainer and made again. In the trainer, deleting a plugin ped
+  now also drops its waiting orders and its "armed" and "aiming" notes (the game reuses handles,
+  and the next ped with that handle came out armed).
+- **Killing blow sent many times:** a dead puppet reported the full hit on every tick until the
+  worker replaced it (up to 15 a second). Once per puppet now.
+- **A remade puppet kept old notes:** seat, health base and aim were not cleared, so a respawned
+  rider was never seated again. All cleared on spawn; a rider is seated again when our copy of
+  its car is made anew.
+- **Leaving:** the joiner's own clock and weather are saved when the host's are first put on and
+  given back on leaving (before, only the weather freeze was lifted). The car we sit in is not
+  deleted under us when its world ends; it goes once we are out. The test camera is let go.
+  Unloading gives the weather, the clock and the camera back too.
+- **Density natives are this-frame natives** but ran behind the 9 ms tick throttle, so a game
+  faster than about 110 frames a second would have skipped frames. They now run on every script
+  frame.
+- **Chat lines were said while the shared state was locked** (the script thread waits on that
+  lock every frame). They are collected and said after.
+- **No panic on network input:** the two `expect`s on peer lookups are gone; the parser has
+  random and mutation tests (20,000 noise frames, 2,000 mutations of every message), and the
+  session takes 5,000 junk frames.
+- **Tests and bots opened sockets on every interface**, which made Windows Firewall ask about
+  each newly built test program. `NetConfig::local_only()` (the tests, and bots with `--local`)
+  now binds 127.0.0.1 only: iroh, the LAN responder and the LAN probe.
+
+### Offline results
+
+- `cargo test`: 45 unit tests, 5 loopback tests (all on 127.0.0.1). Core: 354 pass.
+- Smoothness, simulated (a car at 25 to 31 m/s on a winding road, 60 s, 10 seeds, a watcher at
+  100 frames a second; "lurch" is the worst difference between a frame's step and the car's real
+  step):
+
+  | rate | one-way lag | jitter | loss | lurch, track alone | lurch, smoothed | snaps |
+  |---|---|---|---|---|---|---|
+  | 20/s | 20 ms | 0 | 0 % | 2.0 cm | 0.1 cm | 0 |
+  | 20/s | 50 ms | 20 ms | 2 % | 32.0 cm | 2.9 cm | 0 |
+  | 20/s | 100 ms | 40 ms | 3 % | 31.7 cm | 3.1 cm | 0 |
+  | 20/s | 150 ms | 60 ms | 5 % | 31.5 cm | 3.2 cm | 0 |
+  | 20/s | 150 ms | 100 ms | 10 % | 34.6 cm | 4.4 cm | 0 |
+  | 10/s (mirrors) | 100 ms | 40 ms | 5 % | 31.3 cm | 3.3 cm | 0 |
+
+  A frame's own step at that speed is 25 to 31 cm, so the track alone stalls or doubles a frame
+  now and then; smoothed, the worst is about a tenth of a step.
+- Loopback with a simulated bad link (100 ms each way, 30 ms jitter, 5 % loss): the join works,
+  over 80 % of states arrive and never out of order, the lost ones are simply missing, and every
+  chat line arrives in order.
+- Bot host plus 8 bots on a bad link (120 ms, 40 ms jitter, 4 % loss): 7 in, the 8th told the
+  party is full, about 2,100 states each in 25 s.
+
+### Live (the game hosting unless said; bots on a simulated bad link where noted)
+
+- **Chat feedback**, read from the trainer log (every `[MP]` chat line is now also logged as
+  `chat: ...`): `/players` and `/say` out of a world say so; `/host` and `/join` while hosting say
+  to `/leave` first; `/leave` says "closed your world (1 player sent home)"; joining says
+  "looking for the host...", "connecting (LAN / VPN)", "joined BotHost's world (2 players). Y to
+  chat, /players for the list, /leave to go"; no host: "could not join: no host with that pass on
+  this network (LAN / VPN only mode ...)"; "Shooter joined (2 in the world)".
+- **A walker on a bad link** (100 ms each way, 40 ms jitter, 4 % loss, 2 minutes): 0 snaps, the
+  puppet's delay settled at 160 to 170 ms. Clip videos\mp-r13-walk-lag.mp4, sheet
+  mp-r13-walk-lag-sheet.png (mid-stride in every frame, the camera following).
+- **A driver on the same bad link** (a winding 25 m/s loop): 0 snaps; the worst lurch of the car
+  puppet in a 20 s window was 10.8 cm, then 6.2 cm (a frame's own step is about 25 cm). Clip
+  videos\mp-r13-drive-lag.mp4. The bot's road is a circle through buildings, so the clip shows
+  only that the camera stays on the car.
+- **Shooting works.** `_TASK_FORCE_SHOOT_AT_COORD_WHILE_AIMING` (0xF3B516B4BECDC0B1: ped, point,
+  ms, firing pattern, 1), found in the native table and not among the five tried in round 12,
+  makes an aiming ped fire one real shot per call: IS_PED_SHOOTING is true for a tick and
+  IS_BULLET_IN_AREA sees the bullet. Host API 1.9 `ped_shoot` runs it on the ped thread; before a
+  ped's first shot its damage is set to nothing (SET_PED_TO_PLAYER_WEAPON_DAMAGE_MODIFIER and
+  _SET_AI_PED_DAMAGE_MODIFIER at 0) and its clip made endless. Players count their shots in every
+  state (a held trigger counts on every 110 ms), and the puppet fires as many. Seen:
+  mp-r13-shoot2-zoom.png, first row, sixth frame: the orange flash at the rifle's muzzle, and
+  the rifle kicking between frames. `/mpdebug` counts per puppet the shots ordered, the ticks the
+  game said it was shooting, and the ticks a bullet was near it.
+  Tried first and dropped: SHOOT_SINGLE_BULLET_BETWEEN_COORDS from the puppet's chest. It makes
+  bullets (IS_BULLET_IN_AREA) but no flash, no recoil and no sound from the gun.
+- **Open on shooting:** about a third to a half of the ordered shots show as shooting ticks on
+  Jason puppets and almost none on the neutral person (the puppets past the story cap), in the
+  same test. Not found why yet: the weapon is in hand on both (`armed true`).
+- **Aiming on the move.** The game's aiming walk pauses at every new order and walks slower than
+  a player: with the aim kept up, walking puppets fell 4 m behind again and again and were put on
+  the spot (about 15 snaps a minute per puppet in the first soak). Now a puppet whose player
+  moves raises its weapon only to fire, drops it when more than 2.5 m behind until it has caught
+  up, gets a sprint when over 3 m behind, and keeps a run's room (what the player covers in
+  1.5 s, at most 12 m) for 3 s after the run. In the trainer, an aim change no longer makes a
+  walking ped stand. `snap_log=1` in the settings logs every snap with its numbers.
+- **The game as a joiner** of a bot host: 4 of 4 people and 2 of 2 cars live, both drivers
+  seated, both cars painted, the clock from the host (12:32 against our own 09:00).
+  - The host process killed: "lost the host (the host went quiet): trying to rejoin, /leave to
+    stop", "rejoining (1 of 4)...", and when a host with the same pass was back, "joined
+    BotHost's world".
+  - The host closing its world: "disconnected: the host closed the world"; our clock was back at
+    09:00 and the weather hash as before the join; no puppet left (`to delete 0`).
+- **Hot swaps:** the plugin, and the core with it, were swapped about 15 times while hosting with
+  bots in. Every unload was clean and hosting again worked each time.
+- **Found on the way:** a bot killed without a goodbye kept its place at the link level until
+  QUIC's own timeout, so a swarm restarted 11 s later was told "the party is full". A player
+  dropped for silence is now told and its connection closed (loopback test
+  `a_crashed_joiner_frees_its_place`).
+- **The host died during the first soak:** 7 bots each hitting the host for 1 every 5 s killed
+  it; the game respawned it by the water, 500 m away, where puppets waded and fell behind. The
+  second soak ran without the hits, on the flat lot.
+
+### Soaks
+
+- **Soak 5** (11:03 to 11:33, 30 minutes, plugin `bc2a0df` minus the aim fixes): the game hosting
+  7 person bots on a bad link (60 ms each way, 30 ms jitter, 3 % loss) that walk, run, hold a
+  rifle, aim, fire 1.5 s of every 4 s, die 5 s of every 30 s, hit the host and emote.
+  - No crash, no bot dropped, 7 of 7 puppets live in all 16 samples, `lost 0`, `to delete 0`.
+  - Handles 2,097 at the start, 2,111 at the end; threads 182 to 179. Private memory 22.4 GB at
+    the start, 23.3 to 24.2 GB from minute 8 on with no trend in the second half (23.9 GB at the
+    end). Log: F:\gta6-work\round13-soak.log.
+  - About 4,030 shots ordered per puppet. But about 450 snaps per puppet: the aiming walk
+    (above). That is what the fixes after it are for.
+- **Soak 6** (12:24, the final build `8490370` with core `823963a`, the same load without the
+  hits on the host): cut short at 12 minutes by the session's usage limit, so **the 30 minute
+  soak of the final build is still to do**. Until then: no crash, 7 of 7 puppets live, handles
+  2,134 to 2,143, private memory 24.9 to 25.2 GB flat. Snaps: 6 to 24 per puppet in 10 minutes
+  (about 2 a minute, against 15 before), all from armed puppets that fire while walking or start
+  a run from a standstill. Plain walkers and drivers on a bad link: 0 snaps. Log:
+  F:\gta6-work\round13b-soak.log.
+
+### Still open
+
+- The 30 minute soak of the final build.
+- Armed puppets that fire on the move still fall behind now and then (about 2 snaps a minute
+  per puppet under the bot load, whose bots go from 0 to 4.5 m/s in one step).
+- Part of the ordered shots do not show as fired, mostly on the neutral person model.
+- Scenario emotes on puppets, `twerk:5` (its clip is a base pose by its data: "Standing A,
+  base"; the moving variants are the scenarios 1 to 4 and the idle clips from 15 on): not
+  reached. To try: `_REQUEST_SCENARIO_TYPE_FOR_PED` (0x1E5C6769E414BD3C) before the start,
+  TASK_START_SCENARIO_AT_POSITION, and a female model (the twerk scenarios have only female
+  clips).
+- The crash with 7 story puppets: not reproduced or explained (no record of it in crashes.log).
+  The cap of 3 stays.
+- Clothes across models: not worked on.
+- Not seen live: version mismatch, a full party and a kick (unit and loopback tests only).
+
+Round end (12:36): game closed unsaved (nosave on), settings.ini and options.ini restored from
+`.user-backup` and compared, the test settings file of the plugin removed (shipped defaults), no
+bots, guards or samplers left. Installed: core = worldsmith `823963a` (API 1.9), `altify_mp.dll`
+from `8490370`. Backups: mods-custom\worldsmith_core.dll.bak-94fc7aa and
+F:\gta6-work\altify_mp.dll.bak-fb6230c.

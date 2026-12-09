@@ -231,3 +231,28 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
 - **Night end** (01:00): game closed unsaved, settings restored from `.user-backup`, bots and
   guards stopped. Installed: core = worldsmith main `271bdc1` (API 1.5); `altify_mp.dll` from
   altify-mp `7204da4`, the build that passed the soak.
+
+### Rounds 8 and 9: per-ped body sizes, looks, joiner traffic (01:07 to 01:30)
+
+- **Per-ped body sizes** (worldsmith `815d4fe`, crash fixed in `476bac6`):
+  - bodyscale now has 6 size slots after you and the partner, keyed by the ped itself, so a
+    puppet carries its player's body and face sliders without reshaping other peds of its model;
+  - the early-out for unscaled peds is unchanged.
+- **Plugin API 1.6:** `player_look` (your size code and worn kits) and `ped_look` (sizes, then
+  undress and put on the kits).
+- **Looks over the network:** each player's look is sent when it changes, and to everyone who
+  joins later.
+- **Live:**
+  - the game's own look reached a bot (sizes plus 2 kits, 87 bytes);
+  - a bot claiming arms, forearms and hands at 7.5x and head, neck and feet at 2x got exactly
+    that on its puppet only (mp-look-arms2.png: big head, thick forearms, huge hands). The diag
+    line showed slot 0 with the hook hitting it (795, then 989 hits) and factors
+    [1.5, 7.5, 7.5, 2.0].
+- **Crash found and fixed** (round 8): a hot swap aborted the game. The per-body sex table in
+  bodyscale was still sized 2, so the hook went out of bounds on plugin slot 2. That poisoned
+  the hook's lock, and the unload then aborted on the poisoned lock ("non-unwinding panic"). Both
+  fixed; the fixed core was installed before the next launch.
+- **Joiner-side drivers and paint:** the game joined a bot host streaming 4 peds and 2 cars
+  whose drivers are peds 0 and 1, with paint `feca9f48`. On the game: 4 of 4 peds and 2 of 2
+  cars live, both drivers seated in their cars, both cars painted `feca9f48`. The overhead shots
+  (mp-traffic-top.png) cannot tell mirrored cars from local traffic, so the counts are the proof.

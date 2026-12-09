@@ -1301,6 +1301,9 @@ pub fn debug_text() -> String {
         }
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();
+        let seated = s.mirrors.values().filter(|m| !m.vehicle && m.seated).count();
+        let painted: Vec<String> = s.mirrors.values().filter(|m| m.vehicle && m.painted).map(|m| format!("{:08x}", m.paint)).collect();
+        out.push_str(&format!("\n  seated drivers {seated}, painted cars {painted:?}"));
         out.push_str(&format!("\n  mirrors {} (peds live {}, vehicles live {}, failed {}) world from host {:?} applied {:?}", s.mirrors.len(), live(false), live(true), failed, s.world, s.world_applied));
         out
     })

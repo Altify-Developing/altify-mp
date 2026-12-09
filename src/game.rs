@@ -100,6 +100,8 @@ pub struct Shared {
     pub list_until: Option<Instant>,
     pub paths: BTreeMap<u8, &'static str>,
     to_delete: Vec<[u64; 2]>,
+    /// place_entity results since the last /mpdebug: (ok, last error).
+    pub placed: (u32, i32),
     /// /skin by name: (probe ped, model name), its key read by the tick.
     model_probe: Option<([u64; 2], String, Option<u64>)>,
 }
@@ -162,6 +164,11 @@ pub fn net_config(h: &Host) -> NetConfig {
     c
 }
 
+/// The model key "jason" means: the `jason_key` setting, else the model we started with.
+fn jason_key(h: &Host, own: u64) -> u64 {
+    h.setting("jason_key").and_then(|k| u64::from_str_radix(k.trim(), 16).ok()).filter(|&k| k != 0).unwrap_or(own)
+}
+
 fn lan_port(h: &Host) -> u16 {
     h.setting("lan_port").and_then(|p| p.trim().parse().ok()).unwrap_or(crate::lan::LAN_PORT)
 }
@@ -212,7 +219,10 @@ pub fn tick(h: &Host) {
     for r in s.players.values_mut() {
         let Some(p) = r.track.at(t) else { continue };
         if let Puppet::Live(e) = r.puppet {
-            h.place_entity(e, p.pos, p.heading, Some(p.vel));
+            match h.place_entity(e, p.pos, p.heading, Some(p.vel)) {
+                OK => s.placed.0 += 1,
+                err => s.placed.1 = err,
+            }
         }
         let head = crate::ws_api::v3([p.pos[0], p.pos[1], p.pos[2] + 1.1]);
         let (mut x, mut y) = (0f32, 0f32);
@@ -566,8 +576,10 @@ impl Worker {
     /// Spawns and despawns puppets, at most a couple per step (each spawn blocks for a while).
     fn puppets(&mut self, h: &Host, now: Instant) {
         // players first
+        let own = with(|s| s.own_model_key);
+        let jason = jason_key(h, own);
         let want = with(|s| {
-            let fallback = s.own_model_key;
+            let fallback = jason;
             s.players.iter().find_map(|(slot, r)| {
                 let needs = match r.puppet {
                     Puppet::None => true,
@@ -650,7 +662,7 @@ impl Worker {
             }
         }
         // our own body: Play-as needs the model key
-        let fallback = with(|s| s.own_model_key);
+        let fallback = jason_key(h, with(|s| s.own_model_key));
         if model.len() == 16 && model.bytes().all(|b| b.is_ascii_hexdigit()) {
             let r = h.run_line(LINE_DEVCMD, &format!("playas {model} {model}"));
             say(h, &r);
@@ -697,6 +709,21 @@ pub fn push_chat(s: &mut Shared, name: &str, text: &str) {
     while s.chat.len() > CHAT_KEEP {
         s.chat.pop_front();
     }
+}
+
+/// `/mpdebug`: puppets and placement.
+pub fn debug_text() -> String {
+    with(|s| {
+        let mut out = format!("own {:?} key {:016x} placed ok {} last err {}", s.own.map(|o| o.pos), s.own_model_key, s.placed.0, s.placed.1);
+        s.placed = (0, 0);
+        for (slot, r) in &s.players {
+            out.push_str(&format!("
+  #{slot} {} model {} puppet {:?} last {:?} screen {:?}", r.name, r.model, r.puppet, r.last.map(|l| l.pos), r.screen));
+        }
+        out.push_str(&format!("
+  mirrors {}", s.mirrors.len()));
+        out
+    })
 }
 
 /// `/players`.

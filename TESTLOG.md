@@ -12,3 +12,33 @@
   and everyone left cleanly. Logs: F:\gta6-work\bot-host.log, F:\gta6-work\bot-swarm.log.
 - Fixed: bots and the bot host waited for each other's position before moving. Bots now start
   from `BOT_AT` (x,y,z) or the origin after 2 s.
+
+### Live round 1, game hosts (20:09)
+
+Setup: light settings (720p), core = worldsmith main `ddb43a7` (API 1.2), plugin installed,
+settings LAN only (relay, dns, dht and mdns off), the game muted, below normal priority.
+
+- The plugin loads in the game (`Altify MP 0.1.0 ... ready in 7 ms`), next to Altify M.A.P and
+  the Lua Executor.
+- `host mptest round one` from devcmd. A bot (`--local`) finds the game by LAN discovery in
+  under 2 s, with a direct path, and gets the game's real clock and weather (14:16, then 14:22,
+  14:27 as the game clock runs).
+- `players`: `Bot1 [jason] direct`. `say hello from the game` reaches the bot.
+- The puppet spawns and is placed every script frame (`mpdebug`: thousands of placements, no
+  errors). It moves around the circle the bot walks (screenshots mp-r1-a to d in
+  F:\gta6-work\shots). Its tag position (0.75, 0.40) matches the head on screen. Screenshots
+  can't show the HUD: shot.ps1 captures the game window, not the overlay window above it.
+- **Problem:** the "jason" fallback is the player's own model key. The trainer's partner swap
+  maps Lucia's key to the partner model, so the puppets come out as the partner (blonde). Jason's
+  64-bit key is in neither the host nor the data lists. Added a `jason_key` setting; the real
+  key is still to be found.
+- Hot swap mid-session (renamed the plugin aside, copied the new one, re-triggered the core
+  reload): the game unloads Altify MP cleanly, the bot gets "the host closed the world", and the
+  plugins load again. Hosting again works.
+
+### Round 2, 7 more bots (20:13)
+
+- A swarm of 7 against the game host (Bot1 already in): 6 get in (slots 2 to 7), and the 7th
+  gets "the party is full (8 players)". The real host enforces the cap of 8.
+- `mpdebug`: 7 live puppets, all placed every frame. A 20 minute soak is running
+  (F:\gta6-work\round2-soak.log).

@@ -130,6 +130,10 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let mut skin = 0;
     let phase = k as f32 * 0.7;
     let mut stats = (0u32, 0u32);
+    // the host's mirrored world: ids seen, a sample vehicle model, when last logged
+    let (mut peds, mut vehs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let mut veh_model = 0u64;
+    let mut last_ents = Instant::now();
     while Instant::now() < end {
         let now = Instant::now();
         for e in c.poll(now) {
@@ -152,6 +156,13 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     }
                     stats.1 += 1;
                 }
+                Event::Peds(v) => peds.extend(v.iter().map(|p| p.id)),
+                Event::Vehs(v) => {
+                    vehs.extend(v.iter().map(|p| p.id));
+                    if let Some(x) = v.first() {
+                        veh_model = x.model;
+                    }
+                }
                 Event::Closed(why) => {
                     log(&o.name, t0, &format!("closed: {why}"));
                     if (o.script == "rejoin" || o.script == "all") && !why.contains("full") {
@@ -169,6 +180,10 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 }
                 _ => {}
             }
+        }
+        if now.duration_since(last_ents) >= Duration::from_secs(30) && (k <= 1) {
+            last_ents = now;
+            log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen, sample vehicle {veh_model:016x}", peds.len(), vehs.len()));
         }
         let Some(at) = joined_at else {
             std::thread::sleep(Duration::from_millis(10));

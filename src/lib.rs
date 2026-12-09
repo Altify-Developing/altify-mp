@@ -165,6 +165,7 @@ pub fn verb(line: &str) -> Option<String> {
             "leaving".into()
         }
         "players" => game::players_text(),
+        "mpdebug" => game::debug_text(),
         "say" if !rest.is_empty() => {
             game::queue(game::Cmd::Say(rest.to_string()));
             String::new()
@@ -219,6 +220,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("skin", "<model>: your model, as the others see it"),
         ("anim", "<action> | stop: play an action the others see"),
         ("mpname", "<name>: your name in worlds"),
+        ("mpdebug", "puppets and placement, for testing"),
     ] {
         h.add_verb(v, VERB_CHAT | VERB_DEVCMD, help, on_verb, std::ptr::null_mut());
     }

@@ -272,3 +272,18 @@ devcmds within 1 s, so the round went on with it. Host API 1.4 (`vehicle_paint`,
   story characters at 5 because they are heavy), but the crash cause is still unknown; the core
   frames in that crash could not be symbolized here (no PDB tool, and that build was since
   replaced).
+
+### Round 10, third soak (01:34 to 01:55)
+
+- **Load:** host plus 7 person bots with everything on, in a fresh launch:
+  - each bot sends a size look;
+  - each bot dies for 5 s of every 30 and hits the host for 1 every 5 s;
+  - the game spawned a shared car, and every bot rides it. The bots of one swarm share their
+    ride choice, so all 7 claim seat 0 of the same car, a harder seating test than intended.
+- **Result** (1,280 s): no crash, no bot dropped, all 7 puppets present in every sample (63 of
+  63), seated in the shared car the whole time (`ride Some((1, 0))` in every sample).
+- **perf:** the script-thread frame cost 42 ms/s (46 us average, 911 calls/s; seated puppets need
+  no steering); the worker tick 189 ms/s.
+- **Night end** (01:56): game closed unsaved, settings restored from `.user-backup`, bots and
+  guards stopped. Installed: core = worldsmith main `476bac6` (API 1.6); `altify_mp.dll` from
+  altify-mp `fb96f87`, the build that passed this soak.

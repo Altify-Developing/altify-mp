@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 2;
+    pub const ABI_MINOR: u32 = 3;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -190,6 +190,13 @@ pub mod abi {
         /// show and return 0 when there is nothing. HUDs of every plugin are layered together;
         /// they are not drawn while the menu or a full overlay is up.
         pub overlay_layer: unsafe extern "C" fn(h: *mut c_void, mode: u32),
+
+        // ---- 1.3 ----
+        /// Any thread: a ped this plugin spawned walks (`blend` about 1), runs (2) or sprints
+        /// (3) straight to `pos` (3 floats) and ends facing `heading`; `blend` 0 stands and turns
+        /// to `heading`. The game moves it (its own animation, gravity, collision). Queued: the
+        /// latest order per ped is applied on the thread that owns the ped within a frame or two.
+        pub ped_move: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, pos: *const f32, blend: f32, heading: f32) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -406,6 +413,11 @@ impl Host {
     /// 1.2: OVERLAY_HIDDEN, OVERLAY_FULL or OVERLAY_HUD.
     pub fn overlay_layer(&self, mode: u32) {
         unsafe { (self.a().overlay_layer)(self.h(), mode) }
+    }
+    /// 1.3, any thread: walk (blend about 1), run (2), sprint (3) to `pos`, ending facing
+    /// `heading`; blend 0 stands and turns. Queued to the ped's own thread.
+    pub fn ped_move(&self, e: [u64; 2], pos: [f32; 3], blend: f32, heading: f32) -> i32 {
+        unsafe { (self.a().ped_move)(self.h(), e[0], e[1], pos.as_ptr(), blend, heading) }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

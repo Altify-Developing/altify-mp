@@ -277,7 +277,7 @@ mod tests {
     fn refuses_a_null_host_and_matches_the_abi() {
         assert!(unsafe { worldsmith_plugin_init(std::ptr::null()) }.is_null());
         assert_eq!(INFO.0.abi_version, ABI_VERSION);
-        assert_eq!(ABI_VERSION, 1 << 16 | 2, "needs the 1.2 host API (HUD layers)");
+        assert_eq!(ABI_VERSION, 1 << 16 | 3, "needs the 1.3 host API (ped moves)");
     }
 
     #[test]

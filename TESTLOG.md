@@ -131,3 +131,26 @@ the round within 2 minutes and restores the settings.
   stable over the relay, about 19 states a second.
 - **Limits of this test:** both ends are on one PC and one network. It proves the lookup and
   the relay fallback, not hole punching through two real NATs.
+
+### Puppets walk (22:00 to 22:25), from the user's report
+
+The user saw stiff puppets that floated and twitched in place (one standing on a pickup's bed),
+all facing one way. Causes and fixes:
+
+- **Stiff and twitching:** every frame the puppet was put on the spot with SET_ENTITY_COORDS
+  while the trainer's stand-still task held it. That fought the game's own physics and
+  animation, and froze the pose. Now the game moves it: a go-to task toward where the remote is
+  heading, at the remote's pace (continuous walk, run and sprint blend, plus a catch-up boost
+  when it trails), and the idle animation with a turn to the remote's heading when it stands.
+  It is put on the spot only when more than 4 m off (rare), and nudged out of any car it
+  spawns in.
+- **Tasks did nothing at first:** the game ignores tasks given from a script thread other than
+  the one that owns the ped (the trainer always tasks its peds through its ped thread). The
+  host got API 1.3 `ped_move` (worldsmith `7e93e79`), which applies the latest order per ped on
+  the owning thread. `TASK_GO_STRAIGHT_TO_COORD` still did not move the ped (its two pointer
+  arguments are unknown in this game); `TASK_GO_TO_COORD_ANY_MEANS` does.
+- **Bots:** the new `person` script walks 25 to 45 m legs (or `BOT_ROUTE`), sometimes runs,
+  stops, looks around, faces where it goes, and can emote (`BOT_EMOTE`).
+- **Result** (`mpdebug`, one walker): 0 snaps, error under 1.3 m while walking, and the height
+  follows the ground. Clip mp-run1.mp4 with mp-run1-zoom.png: the Jason puppet runs across the
+  lot mid-stride with its shadow on the ground, and a second puppet strides in the distance.

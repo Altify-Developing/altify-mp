@@ -72,6 +72,7 @@ pub struct Remote {
     /// The vehicle puppet while this player drives, and its model.
     car: Puppet,
     car_model: u64,
+    walk: Walk,
 }
 
 struct Mirror {
@@ -80,6 +81,26 @@ struct Mirror {
     track: Track,
     seen: Instant,
     puppet: Puppet,
+    walk: Walk,
+}
+
+/// How a puppet is being moved: the game walks it (a go-to task with gravity, collision and
+/// its own animation); we only steer, and snap it when it falls far behind.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Walk {
+    /// When the last task was given, and its pace (0 idle, 1 walk, 2 run, 3 sprint).
+    tasked: Option<Instant>,
+    pace: u8,
+    /// The last heading an idle puppet was turned to.
+    idle_heading: Option<f32>,
+    /// Checked once after spawn: moved out of any car it spawned in.
+    settled: bool,
+    /// Distance from where it should be, last tick (m), and the worst since /mpdebug.
+    pub error: f32,
+    pub worst: f32,
+    pub snaps: u32,
+    /// Where the puppet really is, last tick.
+    pub at: [f32; 3],
 }
 
 #[derive(Default)]
@@ -280,11 +301,15 @@ pub fn tick(h: &Host) {
             h.place_entity(c, p.pos, p.heading, Some(p.vel));
         }
         if let Puppet::Live(e) = r.puppet {
-            // while driving the person waits out of sight under the car
-            let at = if driving { [p.pos[0], p.pos[1], p.pos[2] - 40.0] } else { p.pos };
-            match h.place_entity(e, at, p.heading, Some(if driving { [0.0; 3] } else { p.vel })) {
-                OK => s.placed.0 += 1,
-                err => s.placed.1 = err,
+            if driving {
+                // while driving the person waits out of sight under the car
+                h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
+                r.walk = Walk::default();
+            } else {
+                match steer(h, e, &r.track, t, &mut r.walk, now) {
+                    OK => s.placed.0 += 1,
+                    err => s.placed.1 = err,
+                }
             }
         }
         let head = crate::ws_api::v3([p.pos[0], p.pos[1], p.pos[2] + 1.1]);
@@ -299,9 +324,14 @@ pub fn tick(h: &Host) {
             for id in PED_DENSITY.iter().chain(&TRAFFIC_DENSITY) {
                 n(*id, &[f(0.0)]);
             }
-            for m in s.mirrors.values() {
-                if let (Puppet::Live(e), Some(p)) = (m.puppet, m.track.at(t)) {
-                    h.place_entity(e, p.pos, p.heading, Some(p.vel));
+            for m in s.mirrors.values_mut() {
+                let Puppet::Live(e) = m.puppet else { continue };
+                if m.vehicle {
+                    if let Some(p) = m.track.at(t) {
+                        h.place_entity(e, p.pos, p.heading, Some(p.vel));
+                    }
+                } else {
+                    steer(h, e, &m.track, t, &mut m.walk, now);
                 }
             }
             if let Some((hh, mm, ss, w)) = s.world
@@ -318,6 +348,88 @@ pub fn tick(h: &Host) {
         }
         Role::Host => host_world(h, s, now),
     }
+}
+
+/// Behind by more than this (m): snap to the spot instead of walking there. Below it the pace
+/// is raised a little to catch up (the soft band).
+const SNAP_AT: f32 = 4.0;
+/// A new go-to task at most this often (a fresh task restarts the stride).
+const RETASK: Duration = Duration::from_millis(400);
+/// Steer toward where the remote will be this far ahead (s).
+const LOOKAHEAD: f32 = 1.5;
+
+/// The pace for a ground speed (m/s): 0 idle, 1 walk, 2 run, 3 sprint; and its move blend ratio.
+pub fn pace_of(speed: f32) -> (u8, f32) {
+    // move blend ratio: 1 walks about 1.4 m/s, 2 runs about 4 m/s, 3 sprints about 6.5 m/s
+    match speed {
+        v if v < 0.3 => (0, 0.0),
+        v if v < 2.5 => (1, (v / 1.4).clamp(0.6, 1.6)),
+        v if v < 5.5 => (2, (1.0 + v / 4.0).clamp(1.6, 2.6)),
+        _ => (3, 3.0),
+    }
+}
+
+/// The blend with the catch-up for being `err` m behind (soft correction).
+pub fn catch_up(blend: f32, err: f32) -> f32 {
+    if err > 0.8 { (blend * (1.0 + (err - 0.8) * 0.35)).min(3.0) } else { blend }
+}
+
+/// Script thread: moves a person puppet like a person. The game simulates it (gravity,
+/// collision, its own walk and idle animations); we give it a go-to task toward where the remote
+/// is heading, at the remote's pace, and turn it to the remote's heading when idle. Only when it
+/// is more than SNAP_AT behind (a teleport, a lag spike) is it put on the spot.
+fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant) -> i32 {
+    let n = |id: u64, a: &[u64]| h.native(id, a).ok();
+    let Some(p) = track.at(t) else { return OK };
+    let Some(cur) = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)) else { return ERR_NO_NATIVE };
+    let err = (cur[0] - p.pos[0]).hypot(cur[1] - p.pos[1]);
+    w.at = cur;
+    w.error = err;
+    w.worst = w.worst.max(err);
+    if !w.settled {
+        w.settled = true;
+        // spawned in or on a car: out to the side, clear of it
+        if let Some(c) = h.nearby(NEARBY_VEHICLES, cur, 2.5, 1).first() {
+            let (dx, dy) = (cur[0] - c.pos[0], cur[1] - c.pos[1]);
+            let l = dx.hypot(dy).max(0.1);
+            let out = [c.pos[0] + dx / l * 3.5, c.pos[1] + dy / l * 3.5, p.pos[2]];
+            return h.place_entity(e, out, p.heading, Some([0.0; 3]));
+        }
+    }
+    if err > SNAP_AT || (cur[2] - p.pos[2]).abs() > 4.0 {
+        w.snaps += 1;
+        w.tasked = None;
+        // the remote's own z (it reports where it stands); gravity settles the rest
+        return h.place_entity(e, p.pos, p.heading, Some(p.vel));
+    }
+    let speed = p.vel[0].hypot(p.vel[1]);
+    let (pace, blend) = pace_of(speed);
+    let blend = catch_up(blend, err);
+    if pace == 0 {
+        // standing: let it idle, facing the remote's way
+        let turned = |hd: f32| ((p.heading - hd + 540.0).rem_euclid(360.0) - 180.0).abs() > 10.0;
+        if w.pace != 0 || w.idle_heading.is_none_or(turned) {
+            w.pace = 0;
+            w.idle_heading = Some(p.heading);
+            if err > 0.6 {
+                // a little short of the spot: a short walk there first
+                h.ped_move(e, p.pos, 1.0, p.heading);
+            } else {
+                h.ped_move(e, p.pos, 0.0, p.heading);
+            }
+            w.tasked = Some(now);
+        }
+        return OK;
+    }
+    if w.pace == pace && w.tasked.is_some_and(|at| now.duration_since(at) < RETASK) {
+        return OK;
+    }
+    let ahead = [p.pos[0] + p.vel[0] * LOOKAHEAD, p.pos[1] + p.vel[1] * LOOKAHEAD, p.pos[2]];
+    h.ped_move(e, ahead, blend, p.heading);
+    w.pace = pace;
+    w.idle_heading = None;
+    w.tasked = Some(now);
+    OK
 }
 
 /// Host: the clock, the weather and the ambient entities near any player.
@@ -598,7 +710,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default() });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -633,13 +745,13 @@ impl Worker {
             Event::World { hour, minute, second, weather } => s.world = Some((hour, minute, second, weather)),
             Event::Peds(v) => {
                 for p in v {
-                    let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror { vehicle: false, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None });
+                    let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror { vehicle: false, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default() });
                     mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
                 }
             }
             Event::Vehs(v) => {
                 for p in v {
-                    let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror { vehicle: true, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None });
+                    let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror { vehicle: true, model: p.model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default() });
                     mirror_update(m, p.model, t, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
                 }
             }
@@ -813,7 +925,7 @@ fn mirror_update(m: &mut Mirror, model: u64, t: f64, p: Pose, now: Instant, del:
         if let Puppet::Live(e) = m.puppet {
             del.push(e);
         }
-        *m = Mirror { vehicle: m.vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None };
+        *m = Mirror { vehicle: m.vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default() };
     }
     m.track.push(t, p);
     m.seen = now;
@@ -832,7 +944,7 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} key {:016x} placed ok {} last err {}", s.own.map(|o| o.pos), s.own_model_key, s.placed.0, s.placed.1);
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen));
+            out.push_str(&format!("\n  #{slot} {} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?}", r.name, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at));
         }
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
         let failed = s.mirrors.values().filter(|m| matches!(m.puppet, Puppet::Failed(_))).count();

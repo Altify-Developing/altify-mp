@@ -8,7 +8,9 @@
 // options:
 //   --addr ip[:port]   dial this address (skips discovery)
 //   --name NAME        bot name (swarm: NAME1, NAME2...)
-//   --script S         circle | run | follow | stand | chatty | rejoin | all (default all)
+//   --script S         person | circle | run | follow | stand | chatty | rejoin | all (default all)
+//                      person: walks 25 to 45 m routes, stops, looks around, runs at times
+//                      (BOT_EMOTE=<action> plays an action now and then)
 //   --secs N           stop after N seconds (default 600)
 //   --local            relay and internet lookups off (LAN / loopback only)
 //   --port P           host: the UDP port (default 27015)
@@ -140,6 +142,70 @@ fn heading_of(v: [f32; 3]) -> f32 {
     (-v[0]).atan2(v[1]).to_degrees().rem_euclid(360.0)
 }
 
+/// A walker that behaves like a person: walks (sometimes runs) 25 to 45 m to a point, stops a
+/// few seconds, looks around, goes on; now and then an emote.
+struct Person {
+    pos: [f32; 3],
+    target: Option<[f32; 3]>,
+    speed: f32,
+    heading: f32,
+    rest_until: Instant,
+    look_to: f32,
+    seed: u64,
+}
+
+impl Person {
+    fn new(at: [f32; 3], k: usize) -> Self {
+        Person { pos: at, target: None, speed: 0.0, heading: 0.0, rest_until: Instant::now(), look_to: 0.0, seed: 0x9e37_79b9_7f4a_7c15 ^ (k as u64 * 7919 + 1) }
+    }
+    fn rand(&mut self) -> f32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed % 10_000) as f32 / 10_000.0
+    }
+    /// One step of `dt` s around `centre`: (position, velocity, move state, heading, emote now).
+    fn step(&mut self, centre: [f32; 3], dt: f32, now: Instant) -> ([f32; 3], [f32; 3], Move, f32, bool) {
+        if let Some(t) = self.target {
+            let (dx, dy) = (t[0] - self.pos[0], t[1] - self.pos[1]);
+            let d = dx.hypot(dy);
+            if d < 0.3 {
+                self.target = None;
+                self.rest_until = now + Duration::from_secs_f32(2.0 + self.rand() * 2.0);
+                self.look_to = (self.heading + 60.0 + self.rand() * 240.0).rem_euclid(360.0);
+                let emote = self.rand() < 0.25;
+                return (self.pos, [0.0; 3], Move::Idle, self.heading, emote);
+            }
+            let step = (self.speed * dt).min(d);
+            let v = [dx / d * self.speed, dy / d * self.speed, 0.0];
+            self.pos = [self.pos[0] + dx / d * step, self.pos[1] + dy / d * step, centre[2]];
+            self.heading = heading_of(v);
+            return (self.pos, v, Move::from_speed(self.speed), self.heading, false);
+        }
+        if now < self.rest_until {
+            // standing: turn slowly to look around
+            let d = (self.look_to - self.heading + 540.0).rem_euclid(360.0) - 180.0;
+            self.heading = (self.heading + d.clamp(-90.0 * dt, 90.0 * dt)).rem_euclid(360.0);
+            return (self.pos, [0.0; 3], Move::Idle, self.heading, false);
+        }
+        // the next point: 25 to 45 m away, kept within 45 m of the centre
+        let a = self.rand() * std::f32::consts::TAU;
+        // BOT_ROUTE=min,max (m) for tests that keep the walker in a camera's view
+        let (lo, hi) = std::env::var("BOT_ROUTE").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?)))).unwrap_or((25.0, 45.0));
+        let r = lo + self.rand() * (hi - lo);
+        let mut t = [self.pos[0] + r * a.cos(), self.pos[1] + r * a.sin(), centre[2]];
+        let (cx, cy) = (t[0] - centre[0], t[1] - centre[1]);
+        let cd = cx.hypot(cy);
+        if cd > hi {
+            t = [centre[0] + cx / cd * hi, centre[1] + cy / cd * hi, centre[2]];
+        }
+        self.target = Some(t);
+        let fixed = std::env::var("BOT_SPEED").ok().and_then(|v| v.parse::<f32>().ok());
+        self.speed = fixed.unwrap_or(if self.rand() < 0.3 { 4.5 } else { 1.5 });
+        (self.pos, [0.0; 3], Move::Idle, self.heading, false)
+    }
+}
+
 fn joiner(o: Opts, k: usize, t0: Instant) {
     let end = t0 + Duration::from_secs(o.secs);
     let Some(mut c) = connect(&o, t0) else { return };
@@ -147,6 +213,8 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let mut centre: Option<[f32; 3]> = None;
     let (mut last_state, mut last_chat, mut last_skin) = (Instant::now(), Instant::now(), Instant::now());
     let mut joined_at: Option<Instant> = None;
+    let mut person: Option<Person> = None;
+    let emote = std::env::var("BOT_EMOTE").unwrap_or_default();
     let mut skin = 0;
     let phase = k as f32 * 0.7;
     let mut stats = (0u32, 0u32);
@@ -224,6 +292,16 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
         {
             last_state = now;
             let script = if o.script == "all" { ["circle", "run", "follow", "stand"][(alive as usize / 20) % 4] } else { o.script.as_str() };
+            if script == "person" {
+                let p = person.get_or_insert_with(|| Person::new(cn, k));
+                let (pos, vel, mv, heading, wave) = p.step(cn, 0.05, now);
+                if wave && !emote.is_empty() {
+                    let _ = c.set_anim(&emote);
+                }
+                c.set_state(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: 0, vehicle: o.drive });
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             let (pos, vel, mv) = match script {
                 "run" | "circle" => {
                     let (r, w) = if script == "run" { (10.0, 0.5) } else { (4.0, 0.35) };

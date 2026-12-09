@@ -313,7 +313,7 @@ mod tests {
     fn refuses_a_null_host_and_matches_the_abi() {
         assert!(unsafe { worldsmith_plugin_init(std::ptr::null()) }.is_null());
         assert_eq!(INFO.0.abi_version, ABI_VERSION);
-        assert_eq!(ABI_VERSION, 1 << 16 | 7, "needs the 1.7 host API (weapons, emotes)");
+        assert_eq!(ABI_VERSION, 1 << 16 | 8, "needs the 1.8 host API (aiming, getting out)");
     }
 
     #[test]

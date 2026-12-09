@@ -299,8 +299,8 @@ impl Session {
     }
 
     pub fn set_anim(&mut self, name: &str) -> Result<(), String> {
-        if !(name.is_empty() || ident_ok(name)) || name.len() > MAX_ANIM {
-            return Err("an action name is letters, digits and _".into());
+        if !crate::proto::anim_ok(name) || name.len() > MAX_ANIM {
+            return Err("an action name is letters, digits and _, with a variant after : (twerk:3)".into());
         }
         match (self.role, self.host) {
             (Role::Host, _) if self.ready => {

@@ -6,7 +6,7 @@
 //! bytes.
 
 pub const MAGIC: [u8; 2] = *b"AM";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const MAX_PLAIN: usize = 4096;
 pub const MAX_NAME: usize = 24;
 pub const MAX_MODEL: usize = 32;
@@ -78,6 +78,9 @@ pub struct PlayerState {
     /// Riding in a streamed car: its stream id + 1 (0 = not in one), and the seat (-1 driver).
     pub ride: u16,
     pub seat: i8,
+    /// 0 not aiming, 1 aiming, 2 aiming and firing; and the point aimed at.
+    pub aim: u8,
+    pub aim_at: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -223,6 +226,8 @@ impl W {
         self.u32(s.outfit);
         self.u16(s.ride);
         self.u8(s.seat as u8);
+        self.u8(s.aim);
+        self.v3(s.aim_at);
     }
     fn roster(&mut self, r: &Roster) {
         self.u8(r.slot);
@@ -391,6 +396,11 @@ pub fn text_ok(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
+/// An action name: letters, digits, `_` and a variant after `:` (`twerk:3`), or empty (stop).
+pub fn anim_ok(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+}
+
 pub fn ident_ok(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -467,7 +477,14 @@ impl<'a> R<'a> {
         Ok(PlayerState { pos: self.v3(WORLD)?, heading: self.heading()?, vel: self.v3(MAX_SPEED)?, mv: self.mv()?, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()?, outfit: self.u32()?, ride: self.u16()?, seat: {
             let s = self.u8()? as i8;
             if (-1..=8).contains(&s) { s } else { return Err(Bad("seat")) }
-        } })
+        }, aim: {
+            let a = self.u8()?;
+            if a <= 2 { a } else { return Err(Bad("aim")) }
+        }, aim_at: self.v3(WORLD)? })
+    }
+    fn anim(&mut self) -> Result<String, Bad> {
+        let s = self.str(MAX_ANIM, Text::Free, true)?;
+        if anim_ok(&s) { Ok(s) } else { Err(Bad("characters")) }
     }
     fn roster(&mut self) -> Result<Roster, Bad> {
         Ok(Roster { slot: self.slot()?, name: self.name()?, model: self.model()? })
@@ -501,8 +518,8 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
         8 => Msg::ChatFrom { slot: r.slot()?, text: r.str(MAX_CHAT, Text::Free, false)? },
         9 => Msg::Skin { model: r.model()? },
         10 => Msg::SkinOf { slot: r.slot()?, model: r.model()? },
-        11 => Msg::Anim { name: r.str(MAX_ANIM, Text::Ident, true)? },
-        12 => Msg::AnimOf { slot: r.slot()?, name: r.str(MAX_ANIM, Text::Ident, true)? },
+        11 => Msg::Anim { name: r.anim()? },
+        12 => Msg::AnimOf { slot: r.slot()?, name: r.anim()? },
         13 => Msg::State(r.state()?),
         14 => {
             let n = r.count(MAX_PLAYERS)?;
@@ -550,7 +567,7 @@ mod tests {
     use super::*;
 
     fn st() -> PlayerState {
-        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0 }
+        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0, aim: 2, aim_at: [4.0, 5.0, 31.0] }
     }
 
     fn all() -> Vec<Msg> {
@@ -566,7 +583,7 @@ mod tests {
             Msg::ChatFrom { slot: 1, text: "yo".into() },
             Msg::Skin { model: "lucia".into() },
             Msg::SkinOf { slot: 2, model: "lucia".into() },
-            Msg::Anim { name: "wave".into() },
+            Msg::Anim { name: "twerk:3".into() },
             Msg::AnimOf { slot: 2, name: String::new() },
             Msg::State(st()),
             Msg::States(vec![(0, st()), (5, st())]),

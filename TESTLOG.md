@@ -331,3 +331,54 @@ Host API 1.7 (worldsmith `df03218`): `ped_weapon`, and `ped_action` also takes d
 - **Round end** (02:30): game closed unsaved, settings restored, bots and guards stopped.
   Installed: core = worldsmith main `df03218` (API 1.7); plugin built from altify-mp `1fed1ce`
   (later commits change only the bot, the README and the log).
+
+### Round 12: weapons in hand, aiming, emotes, car doors (02:41 to 03:24)
+
+Host API 1.8 (worldsmith `94fc7aa`): `ped_aim` and `ped_leave`, and the devcmd probes `pnat <hash>
+[args]` (a native on every plugin ped, on the ped thread) and `plugaim`. Bot options for these
+tests: `--script stand` with `BOT_EMOTES=a,b,c` (and `BOT_EMOTE_EVERY`), `BOT_AIM=dx,dy,dz`,
+`BOT_FIRE=1`, `BOT_RIDE_CYCLE=N`. One launch; the core and the plugin were hot swapped in between.
+Note for hot swaps: the loader looks at the core copy's time, so after copying the same core
+again, set its LastWriteTime to now.
+
+- **Why puppets did not show a weapon:** the weapon was given, but drawing it
+  (SET_CURRENT_PED_WEAPON) ran on the main script thread. The game ignores that for a ped the ped
+  thread owns, the same rule as for tasks. With `pnat` on the ped thread the weapon came out at
+  once. Now the ped gets the guards' loadout the first time (the game's loadout task, as for
+  bodyguards), then the weapon itself if it lacks it, then it is drawn on the ped thread, retried
+  until the ped is armed. Log: `5dd5e66d had, in hand 5595784f armed true after 2 tries`.
+  Unarmed puppets get no loadout (it drew a rifle).
+  Shots: r12-weapon-rifle-hud.png (rifle in both hands), r12-weapon-b-zoom.png (the earlier
+  `a856495a`, a bat-like weapon, in the right hand).
+- **Aiming works.** There is no TASK_AIM_GUN_AT_COORD or TASK_SHOOT_AT_COORD in rvamap.tsv, by
+  name or by their GTA V or RDR hashes. TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD (13 cells) does
+  aim: walking, the ped raises its weapon at the point (r12-aim-b-hud.png, IS_PED_AIMING 1).
+  Standing, a target on the spot drops the aim at once; pace 0 toward a point 4 m along the aim
+  keeps the ped in place, weapon up. The aim point and a firing flag now ride in every player
+  state (`aim`, `aim_at`: where the camera looks, 40 m out; protocol version 2). A bot with
+  `BOT_AIM` showed its puppet aiming through the whole sync path (r12-aim-sync2-hud.png).
+- **Firing: not achieved.** The aim task's fire flag, `_SHOOT_TRIGGER_AT_COORDS`,
+  `TASK_COMBAT_PED_AT_COORDS`, a full auto firing pattern and an infinite clip: IS_PED_SHOOTING
+  stayed 0 in every sample. `_SET_PED_FORCE_AIM` and `_SET_GAME_AIM_TARGET_FOR_PED` did not aim
+  either. Not tried: combat against a hidden target ped (it would fire real bullets in every
+  viewer's world, on top of the shared hits). The flag is sent, so firing can follow if a native
+  turns up.
+- **Emotes:** none played on puppets before. The actions ran their tasks on the main script
+  thread (ignored, as above), and `twerk:5` never even arrived: the protocol and the sender only
+  allowed letters, digits and `_` in action names, so every variant (`twerk:2` in soak 4 too) was
+  dropped. Both fixed: actions on plugin peds run routed to the ped thread, and names may carry
+  `:variant`. Scenario actions still do not start on puppets, so for them `/e dance` plays the
+  `dance_sexy_techno` clip and `/e wave` (a bone pose on the player) the `cheer_gesture` clip.
+  Clip videos\mp-r12-emotes.mp4, sheet mp-r12-emotes-sheet.png: the dance with arms over the
+  head, then `twerk:5` (Standing A, base), then the wave gesture, each logged as played.
+- **Car doors:** seating a puppet within 12 m of the car now uses TASK_ENTER_VEHICLE, and getting
+  out TASK_LEAVE_ANY_VEHICLE (the puppet is no longer remade on foot). Sampled every 0.5 s on a
+  bot that rides 15 s and stands 15 s: the enter task ran about 3.7 s before the puppet was in
+  (a warp is instant), then it got out and was steered again. Clip videos\mp-r12-seats3.mp4,
+  sheet mp-r12-seats3-sheet.png: the puppet walks round a parked pickup to the car behind it,
+  sits, climbs out and walks back. The door itself is hidden behind the pickup in that clip.
+- Tests: worldsmith core 353 passed; altify-mp 30 unit tests and the loopback pass.
+- Round end (03:24): game closed unsaved (nosave on), settings restored from `.user-backup` by
+  the guard and checked by hash, no bots or guards left. Installed: core = worldsmith `94fc7aa`,
+  `altify_mp.dll` from this commit. Backups: mods-custom\worldsmith_core.dll.bak-df03218 and
+  F:\gta6-work\altify_mp.dll.bak-1fed1ce.

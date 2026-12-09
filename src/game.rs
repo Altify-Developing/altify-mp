@@ -58,6 +58,17 @@ const DEAD_ACTION: &str = "play_dead";
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+const IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
+const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
+const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+const GET_GAMEPLAY_CAM_ROT: u64 = 0xA7D6_A859_FDAD_2D4A;
+/// How far out along the camera our aim point is put (m).
+const AIM_REACH: f32 = 40.0;
+/// A puppet's aim moves when its player's moves more than this (m), and is given again this often.
+const AIM_MOVE: f32 = 1.0;
+const AIM_AGAIN: Duration = Duration::from_millis(700);
+/// How long a puppet is left to get out of a car before it is steered again.
+const LEAVE_FOR: Duration = Duration::from_millis(2500);
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
 const REDRAW_EVERY: Duration = Duration::from_millis(50);
 /// How long `/players` keeps the list on screen.
@@ -97,6 +108,11 @@ pub struct Remote {
     /// The puppet's full health (read once), and whether it was laid down for a dead player.
     health_base: Option<u32>,
     dead: bool,
+    /// The aim our puppet was given (point, firing) and when (given again now and then while it
+    /// stands aiming); and when it was told to get out of a car (no steering while it does).
+    aim_applied: Option<([f32; 3], bool)>,
+    aim_at: Option<Instant>,
+    leaving: Option<Instant>,
 }
 
 struct Mirror {
@@ -463,7 +479,20 @@ pub fn tick(h: &Host) {
             }
             None => (0, -1),
         };
-        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit, ride, seat });
+        // aiming (and firing): at where the camera looks, AIM_REACH out
+        let aiming = veh.is_none() && weapon != 0 && n(IS_PED_AIMING, &me).is_some_and(|r| r[0] & 0xff != 0);
+        let (aim, aim_at) = if aiming {
+            let firing = n(IS_PED_SHOOTING, &me).is_some_and(|r| r[0] & 0xff != 0);
+            let at = match (n(GET_GAMEPLAY_CAM_COORD, &[]).map(|r| to_v3(&r)), n(GET_GAMEPLAY_CAM_ROT, &[2]).map(|r| to_v3(&r))) {
+                (Some(c), Some(r)) => aim_point(c, r),
+                _ => pos,
+            };
+            (if firing { 2 } else { 1 }, at)
+        } else {
+            (0, [0.0; 3])
+        };
+        let aim_at = if aim_at.iter().all(|c| c.is_finite() && c.abs() < 1.0e5) { aim_at } else { [0.0; 3] };
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at });
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -511,7 +540,11 @@ pub fn tick(h: &Host) {
                 // back from the dead: up again
                 r.dead = false;
                 r.anim.clear();
+            } else if r.leaving.is_some_and(|at| now.duration_since(at) < LEAVE_FOR) {
+                // getting out of a car: the game's leave task runs, not ours
             } else {
+                r.leaving = None;
+                aim_puppet(h, e, r, now);
                 let first = !r.walk.settled;
                 match steer(h, e, &r.track, t, &mut r.walk, now) {
                     OK => s.placed.0 += 1,
@@ -570,6 +603,28 @@ pub fn tick(h: &Host) {
             }
         }
         Role::Host => host_world(h, s, now),
+    }
+}
+
+/// Our aim point: AIM_REACH out from the camera at `cam` along its rotation (degrees: pitch,
+/// roll, yaw).
+pub fn aim_point(cam: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
+    let (p, y) = (rot[0].to_radians(), rot[2].to_radians());
+    [cam[0] - y.sin() * p.cos() * AIM_REACH, cam[1] + y.cos() * p.cos() * AIM_REACH, cam[2] + p.sin() * AIM_REACH]
+}
+
+/// Script thread: the puppet aims (and fires) where its player does, or stops aiming.
+fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
+    let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0).map(|l| (l.aim_at, l.aim == 2));
+    let again = match (want, r.aim_applied) {
+        (None, None) => false,
+        (None, Some(_)) | (Some(_), None) => true,
+        (Some((p, f)), Some((q, g))) => f != g || (p[0] - q[0]).hypot(p[1] - q[1]).hypot(p[2] - q[2]) > AIM_MOVE || r.aim_at.is_none_or(|t| now.duration_since(t) > AIM_AGAIN),
+    };
+    if again {
+        h.ped_aim(e, want.map(|w| w.0), want.is_some_and(|w| w.1));
+        r.aim_applied = want;
+        r.aim_at = Some(now);
     }
 }
 
@@ -1010,7 +1065,7 @@ impl Worker {
             }
             Event::Joined(r) => {
                 say(h, &format!("{} joined", r.name));
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, leaving: None });
             }
             Event::Left { slot, name } => {
                 say(h, &format!("{name} left"));
@@ -1188,16 +1243,22 @@ impl Worker {
                         Some((e, Some((car, seat))))
                     }
                     None => {
-                        // got out: a fresh puppet on foot where they are
+                        // got out: the puppet climbs out through the door (the game's leave task)
                         r.seated_in = None;
-                        r.puppet_model.clear();
+                        r.leaving = Some(now);
                         Some((e, None))
                     }
                 }
             })
         });
-        if let Some((e, Some((car, seat)))) = ride {
-            h.ped_seat(e, car, i32::from(seat));
+        match ride {
+            Some((e, Some((car, seat)))) => {
+                h.ped_seat(e, car, i32::from(seat));
+            }
+            Some((e, None)) => {
+                h.ped_leave(e);
+            }
+            None => {}
         }
         // weapons: a puppet holds what its player holds
         let arm = with(|s| {
@@ -1444,5 +1505,19 @@ pub fn unloading(h: &Host) {
     });
     for e in all {
         h.delete_entity(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aim_point_follows_the_camera() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        // yaw 0 looks north (+y), yaw 90 west (-x), pitch 90 straight up
+        assert!(near(aim_point([1.0, 2.0, 3.0], [0.0, 0.0, 0.0]), [1.0, 2.0 + AIM_REACH, 3.0]));
+        assert!(near(aim_point([0.0; 3], [0.0, 0.0, 90.0]), [-AIM_REACH, 0.0, 0.0]));
+        assert!(near(aim_point([0.0; 3], [90.0, 0.0, 0.0]), [0.0, 0.0, AIM_REACH]));
     }
 }

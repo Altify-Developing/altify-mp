@@ -25,7 +25,7 @@ There's nothing to set up: no port forwarding, no VPN, no server. `/host <pass>`
 
 ## Install
 
-1. You need worldsmith-expanded with plugin API **1.7** or newer. Menu > Plugins lists the
+1. You need worldsmith-expanded with plugin API **1.8** or newer. Menu > Plugins lists the
    plugins it loaded, with their versions. Every player needs the same plugin version.
 2. Get `altify_mp.dll` from the Releases page and check its SHA-256 (see
    [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build)), or build it yourself.
@@ -97,7 +97,8 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 - **You:** position, heading and pace (walking, running and sprinting are animated, not sliding);
   your real model (Jason, Lucia, or whoever you play as) unless you chose a `/skin`; health; the
-  weapon you hold; the car you drive; the seat you sit in.
+  weapon you hold, and where you aim it; the car you drive; the seat you sit in (puppets walk to
+  the door and climb in and out).
 - **Your look:** body and face sliders and the clothes you wear, item by item, including clothes
   you take off. Your puppet gets them, and other people of that model in their world are not
   changed.
@@ -114,8 +115,11 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 - **Driving a shared car together:** the driver's own copy is the one that moves, and the
   passengers ride in their copies of it.
-- **Aiming and shooting animations:** the weapon is held, but no aiming or shooting pose. The
-  hits themselves are shared.
+- **Shooting animation:** puppets aim where their player aims, but do not fire. The game's aim
+  task takes a fire flag that does nothing on these peds, and no other task tried made them
+  shoot. The hits themselves are shared.
+- **Scenario emotes on puppets:** emotes that are scenarios do not start on puppets; `/e dance`
+  plays a dance clip on them instead, and `/e wave` a gesture clip.
 - **Missions, story progress, wanted levels, money and saves:** each player's own.
 - **Mixed models:** clothes fit only on the same body model; a Lucia look on a Jason puppet
   can look wrong.
@@ -166,7 +170,7 @@ skin.<world id>=...  # your skin per world (set by /skin)
 | No name tags or chat on screen | The HUD shows only while the game window has the focus and the menu is closed |
 | Windows Firewall prompt | Allow on private networks (see [Host a world](#host-a-world)) |
 | Antivirus warning | See [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build) |
-| Menu > Plugins shows Altify MP "not loaded" | The worldsmith core is too old for this plugin (it needs plugin API 1.7) |
+| Menu > Plugins shows Altify MP "not loaded" | The worldsmith core is too old for this plugin (it needs plugin API 1.8) |
 | A puppet's clothes look wrong | Clothes fit only the same body model: ask the player for a `/skin` of the model they play |
 
 ## Limits

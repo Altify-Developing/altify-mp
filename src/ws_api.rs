@@ -7,7 +7,7 @@ pub mod abi {
 
     /// Major changes break plugins; minor ones only add fields at the end of `Api`.
     pub const ABI_MAJOR: u32 = 1;
-    pub const ABI_MINOR: u32 = 7;
+    pub const ABI_MINOR: u32 = 8;
     pub const ABI_VERSION: u32 = ABI_MAJOR << 16 | ABI_MINOR;
     pub const INIT_SYMBOL: &str = "worldsmith_plugin_init";
 
@@ -225,9 +225,17 @@ pub mod abi {
 
         // ---- 1.7 ----
         /// Any thread: a ped this plugin spawned holds that weapon (the game's weapon hash, 0
-        /// unarmed). Queued to the ped's own thread; the first time it is given the guards' weapon
-        /// collections so most weapons are at hand.
+        /// unarmed), armed like the trainer's bodyguards: the guards' loadout the first time, the
+        /// weapon itself given when the ped lacks it, then drawn into its hand.
         pub ped_weapon: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, weapon: u32) -> i32,
+
+        // ---- 1.8 ----
+        /// Any thread: a ped this plugin spawned aims its weapon at `at` (x, y, z), and fires at
+        /// it while `fire` is 1; `at` null stops aiming. It keeps aiming while `ped_move` walks it.
+        pub ped_aim: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64, at: *const f32, fire: i32) -> i32,
+        /// Any thread: a ped this plugin spawned gets out of its vehicle (the game's leave task,
+        /// door and all). `ped_seat` walks a ped that is near the car in through the door too.
+        pub ped_leave: unsafe extern "C" fn(h: *mut c_void, e0: u64, e1: u64) -> i32,
     }
 
     pub const OVERLAY_HIDDEN: u32 = 0;
@@ -479,6 +487,15 @@ impl Host {
     /// 1.7, any thread: a plugin ped holds that weapon (0 unarmed).
     pub fn ped_weapon(&self, e: [u64; 2], weapon: u32) -> bool {
         unsafe { (self.a().ped_weapon)(self.h(), e[0], e[1], weapon) == OK }
+    }
+    /// 1.8, any thread: a plugin ped aims at `at` (firing while `fire`), or stops (None).
+    pub fn ped_aim(&self, e: [u64; 2], at: Option<[f32; 3]>, fire: bool) -> bool {
+        let p = at.as_ref().map_or(std::ptr::null(), |a| a.as_ptr());
+        unsafe { (self.a().ped_aim)(self.h(), e[0], e[1], p, i32::from(fire)) == OK }
+    }
+    /// 1.8, any thread: a plugin ped gets out of its vehicle.
+    pub fn ped_leave(&self, e: [u64; 2]) -> bool {
+        unsafe { (self.a().ped_leave)(self.h(), e[0], e[1]) == OK }
     }
     /// Script thread.
     pub fn nearby(&self, kind: u32, at: [f32; 3], r: f32, max: usize) -> Vec<Nearby> {

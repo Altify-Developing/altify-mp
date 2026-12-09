@@ -7,7 +7,7 @@ tags and chat.
 
 ## Requirements
 
-- worldsmith-expanded with plugin API 1.2 or newer (Menu > Plugins lists the plugins it loaded).
+- worldsmith-expanded with plugin API 1.5 or newer (Menu > Plugins lists the plugins it loaded).
 
 ## Install
 
@@ -32,6 +32,7 @@ through a relay, or not connect at all on a LAN.
 | `/skin <model>` | Your model as everyone sees it: a ped-models name or a 16-digit key. It is remembered per world |
 | `/anim <action>`, `/anim stop` | Plays an action from the `act` list that the others see |
 | `/mpname <name>` | Your name in worlds you join |
+| `/mpcar [model key]` | A car for everyone: the host makes it in its world (the car you are in, or that model) |
 
 The pass needs at least 8 characters; 4 or more random words are better. Anyone with the pass
 can join, so share it only with people you trust. Remote players start as Jason until they
@@ -63,6 +64,20 @@ want a fully private setup:
    broadcasts, type the host's VPN address instead: `/join <pass> 10.147.17.5`. The default port
    is 27015.
 4. For VPN only, set `relay=off`, `dns=off`, `dht=off` in the settings (below).
+
+## What is shared
+
+- Players: position, heading, pace (walk, run, sprint), health, the car they drive, their skin
+  and outfit hash. Remote players are people the game walks and animates, not sliding
+  statues; a dead player's puppet lies down until they respawn.
+- Damage: shooting or hitting another player's puppet hurts that player in their own game.
+- From the host: time of day, weather, and up to 64 people and 32 cars within 150 m of any
+  player, with their drivers and paint. Joiners' own people and traffic are turned off.
+- Shared cars (`/mpcar`), made in the host's world for everyone.
+
+Not yet: the player's own clothes item by item (this game's player look is not one outfit),
+body and face sliders (the trainer keeps them per model, not per person), driving a shared car
+together.
 
 ## On screen
 

@@ -729,6 +729,12 @@ ones. Sampled on all five with `pnat` while they stood aiming: IS_PED_AIMING 1, 
 the others, and the forced shot does nothing on it. Same in both soaks (0 shooting ticks on puppets 4 to 7). Cause not found;
 the spawn setup in the trainer is the same for both models, so it is something in the model's own data. Open.
 
+Tried on the neutral puppets while they stood aiming, with `pnat` on all five, shooting ticks read before and 8 and 16 s
+after: SET_PED_SHOOT_RATE 1000, SET_PED_ACCURACY 100, SET_PED_FIRING_PATTERN full auto, SET_PED_COMBAT_ABILITY 2,
+SET_PED_COMBAT_ATTRIBUTES 5 and 46, and (second run) the Jason puppets' relationship group `a448ef1c` in place of the
+neutral model's `ad7b8c13`. The Jasons went on firing (29 to 83 ticks), the neutral two stayed at 0. Accuracy reads 35 on
+all five.
+
 ### `armed_rule=1` against the old rule (plan step 4)
 
 The soak load (7 person bots, 60 ms each way, 30 ms jitter, 3 % loss, rifle, aim, fire 1.5 s of every 4 s, dead 5 s of every
@@ -749,3 +755,9 @@ The rule stays off by default until someone has looked at a running, firing pupp
 
 - Muzzle flash picture or clip: no capture is possible with the window minimized.
 - Scenario emotes on puppets (plan step 5): not run.
+
+Round end (23:16): game closed unsaved (nosave on, saves blocked), settings.ini and options.ini equal to their
+`.user-backup` copies, `pluginsltify_mp.settings.txt` removed, no bots, guards or watchers left. A second short launch
+(23:11 to 23:15) checked the launch tool with the minimize watch and the trainer's `perf` after a load. Installed: core =
+worldsmith `083395b`, `altify_mp.dll` = main (`f355ac2` code). Backups: mods-custom\worldsmith_core.dll.bak-9ffc8b9 and
+F:\gta6-workltify_mp.dll.bak-48ee856. Plugin tests: 53 unit, 6 loopback, all pass.

@@ -185,6 +185,12 @@ impl Client {
         }
     }
 
+    /// This client plays a player whose build has another protocol number (tests). Before the
+    /// first `poll`.
+    pub fn pretend_version(&mut self, v: u8) {
+        self.sess.pretend_version(v);
+    }
+
     /// Frames the session refused (not ours, replayed, malformed).
     pub fn refused(&self) -> u32 {
         self.sess.refused

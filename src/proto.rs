@@ -262,9 +262,15 @@ impl W {
 }
 
 pub fn encode(e: &Envelope) -> Vec<u8> {
+    encode_as(e, VERSION)
+}
+
+/// `encode` under another version number (a session that plays a player with another build, for
+/// the version mismatch tests; the body is ours whatever the number says).
+pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
     let mut w = W::default();
     w.0.extend_from_slice(&MAGIC);
-    w.u8(VERSION);
+    w.u8(version);
     w.u32(e.session);
     w.u64(e.counter);
     match &e.msg {
@@ -525,6 +531,11 @@ impl<'a> R<'a> {
 }
 
 pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
+    decode_as(b, VERSION)
+}
+
+/// `decode` for a session that runs `version` (see `encode_as`).
+pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
     if b.len() > MAX_PLAIN {
         return Err(Bad("too big"));
     }
@@ -532,7 +543,7 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
     if r.take(2)? != MAGIC {
         return Err(Bad("magic"));
     }
-    if r.u8()? != VERSION {
+    if r.u8()? != version {
         return Err(Bad("version"));
     }
     let (session, counter) = (r.u32()?, r.u64()?);

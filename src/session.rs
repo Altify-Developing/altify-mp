@@ -60,11 +60,14 @@ pub struct Timing {
     /// Nothing from the host (joiner) or a joiner (host) for this long: gone.
     pub silence: Duration,
     pub state_every: Duration,
+    /// Host: a connection that is not in the party this long after it came (or after it left
+    /// the party) is closed. It holds one of the places a joiner needs to get in.
+    pub join_within: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { hello_every: Duration::from_secs(2), join_every: Duration::from_secs(1), no_host: Duration::from_secs(30), silence: Duration::from_secs(8), state_every: Duration::from_millis(50) }
+        Timing { hello_every: Duration::from_secs(2), join_every: Duration::from_secs(1), no_host: Duration::from_secs(30), silence: Duration::from_secs(8), state_every: Duration::from_millis(50), join_within: Duration::from_secs(20) }
     }
 }
 
@@ -104,6 +107,10 @@ struct Peer {
     kicked: bool,
     /// A frame in another protocol version was already reported for this peer.
     odd_version: bool,
+    /// Host: since when it is here without being in the party, and whether the link was already
+    /// told to close its connection.
+    idle_since: Instant,
+    closing: bool,
     cars: Bucket,
     /// In the roster (host: after Join; joiner: from the host's roster).
     info: Option<Roster>,
@@ -119,7 +126,7 @@ struct Peer {
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, cars: Bucket::new(0.2, 2.0, now) }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now) }
     }
 }
 
@@ -134,6 +141,8 @@ pub struct Session {
     ready: bool,
     closed: bool,
     sid: u32,
+    /// The protocol version we write and accept (ours, except in the version mismatch tests).
+    version: u8,
     counter: u64,
     /// The counter of frames sent unreliably (its own space, see proto::UNRELIABLE).
     ucounter: u64,
@@ -185,6 +194,7 @@ impl Session {
             ready: false,
             closed: false,
             sid: random_u32(),
+            version: VERSION,
             counter: 0,
             ucounter: 0,
             peers: BTreeMap::new(),
@@ -202,6 +212,11 @@ impl Session {
 
     pub fn room(&self) -> String {
         self.keys.room()
+    }
+    /// Tests: this session plays a player whose build has another protocol number.
+    #[doc(hidden)]
+    pub fn pretend_version(&mut self, v: u8) {
+        self.version = v;
     }
     pub fn me(&self) -> Option<u8> {
         self.me
@@ -233,7 +248,8 @@ impl Session {
     pub fn take_out(&mut self) -> Vec<(bool, Vec<u8>)> {
         std::mem::take(&mut self.out)
     }
-    /// Host: the slots dropped for silence since the last call.
+    /// Host: the slots whose connections the link should close, since the last call: dropped for
+    /// silence, another version, or never in the party.
     pub fn take_gone(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.gone)
     }
@@ -253,7 +269,7 @@ impl Session {
             self.ucounter += 1;
             self.ucounter | UNRELIABLE
         };
-        let plain = encode(&Envelope { session: self.sid, counter, msg });
+        let plain = encode_as(&Envelope { session: self.sid, counter, msg }, self.version);
         let mut f = Vec::with_capacity(plain.len() + 64);
         f.push(to);
         f.extend_from_slice(&self.keys.seal(&plain));
@@ -485,6 +501,19 @@ impl Session {
                     self.send(s, Msg::Refused { why: "timed out (nothing heard from you for a while)".into() });
                     self.drop_peer(s, true);
                     self.gone.push(s);
+                    if let Some(p) = self.peers.get_mut(&s) {
+                        p.closing = true;
+                    }
+                }
+                // connected but not in the party for too long (it never asked to join, it left
+                // and stayed, a build that cannot talk to us): each holds one of the places a
+                // joiner needs, and enough of them would have everyone told "the party is full"
+                let limit = self.timing.join_within;
+                for (s, p) in self.peers.iter_mut() {
+                    if p.info.is_none() && !p.closing && now.duration_since(p.idle_since) > limit {
+                        p.closing = true;
+                        self.gone.push(*s);
+                    }
                 }
             }
             Role::Joiner => {
@@ -524,6 +553,8 @@ impl Session {
         p.seen = None;
         p.state = None;
         let Some(info) = p.info.take() else { return };
+        // out of the party from its last word on
+        p.idle_since = p.heard;
         self.events.push(Event::Left { slot, name: info.name });
         if tell && self.role == Role::Host {
             self.send(BROADCAST, Msg::PeerLeave { slot });
@@ -555,12 +586,12 @@ impl Session {
             self.refused += 1;
             return;
         };
-        let env = match decode(&plain) {
+        let env = match decode_as(&plain, self.version) {
             Ok(e) => e,
             Err(Bad(why)) => {
                 self.refused += 1;
                 match version_of(&plain) {
-                    Some(v) if v != VERSION => self.other_version(from, v),
+                    Some(v) if v != self.version => self.other_version(from, v),
                     _ => self.events.push(Event::Note(format!("refused a frame from #{from}: {why}"))),
                 }
                 return;
@@ -588,21 +619,26 @@ impl Session {
     /// A frame sealed with our pass but written in another protocol version.
     fn other_version(&mut self, from: u8, v: u8) {
         let who = |newer: bool, a: &str, b: &str| if newer { a.to_string() } else { b.to_string() };
+        let ours = self.version;
         match self.role {
             // only the host talks to a joiner: its version is not ours, so this world is closed to us
             Role::Joiner => {
-                let fix = who(v > VERSION, "update your Altify MP", "the host needs to update Altify MP");
+                let fix = who(v > ours, "update your Altify MP", "the host needs to update Altify MP");
                 // our hello goes out once all the same: live, the joiner gave up on the host's
                 // first frame before it had said anything, so the host was never told
                 let (name, model) = (self.name.clone(), self.model.clone());
                 self.send(from, Msg::Join { name, model });
-                self.close(&format!("version mismatch: the host runs protocol {v}, you run {VERSION} ({fix})"));
+                self.close(&format!("version mismatch: the host runs protocol {v}, you run {ours} ({fix})"));
             }
             Role::Host => {
                 let Some(p) = self.peers.get_mut(&from) else { return };
                 if !std::mem::replace(&mut p.odd_version, true) {
-                    let fix = who(v > VERSION, "update your Altify MP to play with them", "they need to update");
-                    self.events.push(Event::Notice(format!("a player with another Altify MP version tried to join (protocol {v}, yours is {VERSION}): {fix}")));
+                    let fix = who(v > ours, "update your Altify MP to play with them", "they need to update");
+                    self.events.push(Event::Notice(format!("a player with another Altify MP version tried to join (protocol {v}, yours is {ours}): {fix}")));
+                }
+                // it can never join: its connection goes, so it does not keep a place
+                if !std::mem::replace(&mut p.closing, true) {
+                    self.gone.push(from);
                 }
             }
         }
@@ -1004,12 +1040,40 @@ mod tests {
         assert_eq!(ev.iter().filter(|e| matches!(e, Event::Notice(w) if w.contains("another Altify MP version") && w.contains("they need to update"))).count(), 1, "{ev:?}");
         assert!(!room.s[0].is_closed());
         assert_eq!(room.s[0].roster().len(), 1);
+        assert_eq!(room.s[0].take_gone(), [1], "its connection is to be closed, once: it can never join");
         // an older host: the joiner is told the host must update
         let mut j = Session::new(keys(), Role::Joiner, "J", "jason", t);
         j.on_frame(&[CONTROL, C_YOU, 1], t);
         j.on_frame(&[CONTROL, C_PRESENT, 0], t);
         j.on_frame(&frame_in_version(&room.s[0], 0, VERSION - 1, Msg::HostHello { name: "H".into(), model: "jason".into() }), t);
         assert!(matches!(j.take_events().last(), Some(Event::Closed(w)) if w.contains("the host needs to update")));
+    }
+
+    #[test]
+    fn a_connection_that_is_not_in_the_party_is_closed_after_a_while() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "A", "jason", t), Session::new(keys(), Role::Joiner, "B", "jason", t)], t);
+        room.pump(t);
+        assert_eq!(room.s[0].roster().len(), 3);
+        // a third connection says hello to the link and then nothing to us
+        room.s[0].on_frame(&[CONTROL, C_PRESENT, 3], t);
+        // B says goodbye but keeps its connection
+        room.s[2].leave();
+        room.pump(at(1));
+        assert_eq!(room.s[0].roster().len(), 2);
+        // A keeps playing
+        let mut gone = Vec::new();
+        for s in 2..=45 {
+            room.s[1].set_state(PlayerState::default());
+            room.pump(at(s));
+            gone.extend(room.s[0].take_gone().into_iter().map(|slot| (slot, s)));
+        }
+        // 20 s after it came, and 20 s after it left the party: each once, and never the player
+        assert_eq!(gone, [(3, 21), (2, 22)], "{gone:?}");
+        assert_eq!(room.s[0].roster().len(), 2);
+        // a joiner's own side never closes anything
+        assert!(room.s[1].take_gone().is_empty());
     }
 
     #[test]

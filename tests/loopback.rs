@@ -300,3 +300,78 @@ fn a_full_party_refuses_and_then_admits() {
     }
     host.leave();
 }
+
+/// A joiner whose build has another protocol number, end to end: it is told at once with both
+/// numbers and who has to update, the host is told once per try, nobody crashes, the party stays
+/// as it was, and the place the connection held is free again even when the joiner stays
+/// connected.
+#[test]
+fn another_version_is_told_on_both_sides_and_takes_no_place() {
+    use altify_mp::proto::{PARTY_CAP, VERSION};
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "version mismatch 4 5";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut ann = Client::join(pass, "Ann", "jason", &cfg, lan_port, Some(addr)).expect("ann");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut ann], &mut logs, 20, |l| joined(&l[1])));
+    logs.iter_mut().for_each(Vec::clear);
+
+    let notices = |l: &[Event]| l.iter().filter_map(|e| if let Event::Notice(n) = e { Some(n.clone()) } else { None }).collect::<Vec<_>>();
+    // a newer build, then an older one; each stays connected after it was told (it never leaves)
+    let mut lingering = Vec::new();
+    for (theirs, told, host_told) in [
+        (VERSION + 1, format!("version mismatch: the host runs protocol {VERSION}, you run {} (the host needs to update Altify MP)", VERSION + 1), format!("a player with another Altify MP version tried to join (protocol {}, yours is {VERSION}): update your Altify MP to play with them", VERSION + 1)),
+        (VERSION - 1, format!("version mismatch: the host runs protocol {VERSION}, you run {} (update your Altify MP)", VERSION - 1), format!("a player with another Altify MP version tried to join (protocol {}, yours is {VERSION}): they need to update", VERSION - 1)),
+    ] {
+        let mut odd = Client::join(pass, "Odd", "jason", &cfg, lan_port, Some(addr)).expect("starts");
+        odd.pretend_version(theirs);
+        let t0 = Instant::now();
+        let mut ol = vec![Vec::new(), Vec::new(), Vec::new()];
+        let done = run(&mut [&mut odd, &mut host, &mut ann], &mut ol, 15, |l| has(&l[0], |e| matches!(e, Event::Closed(_))) && !notices(&l[1]).is_empty());
+        assert!(done, "both were told: joiner {:?}, host {:?}", ol[0], notices(&ol[1]));
+        // the host says hello every 2 s: told well before the 30 s of "no host answered"
+        assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
+        assert_eq!(ol[0].iter().filter_map(|e| if let Event::Closed(w) = e { Some(w.as_str()) } else { None }).collect::<Vec<_>>(), [told.as_str()], "the joiner's one message");
+        assert!(!has(&ol[0], |e| matches!(e, Event::Ready { .. } | Event::Joined(_))), "it never got in: {:?}", ol[0]);
+        // its connection is closed by the host although it is still there: the place is free
+        let t0 = Instant::now();
+        while host.paths().len() > 1 && t0.elapsed() < Duration::from_secs(5) {
+            run(&mut [&mut odd, &mut host, &mut ann], &mut ol, 1, |_| false);
+        }
+        assert_eq!(host.paths().len(), 1, "only Ann holds a place: {:?}", host.paths());
+        assert_eq!(notices(&ol[1]), [host_told], "the host's one notice");
+        assert!(!has(&ol[1], |e| matches!(e, Event::Joined(_) | Event::Left { .. } | Event::Closed(_))), "the party did not change: {:?}", ol[1]);
+        assert!(!has(&ol[2], |e| matches!(e, Event::Joined(_) | Event::Left { .. } | Event::Closed(_) | Event::Notice(_))), "Ann saw nothing of it: {:?}", ol[2]);
+        assert_eq!(host.roster().len(), 2);
+        lingering.push(odd);
+    }
+    // a joiner that tries again and again (the game tries 4 times) is one notice per try
+    let mut tries = vec![Vec::new(), Vec::new(), Vec::new()];
+    for n in 1..=3 {
+        let mut odd = Client::join(pass, "Odd", "jason", &cfg, lan_port, Some(addr)).expect("starts");
+        odd.pretend_version(VERSION + 1);
+        tries[0].clear();
+        assert!(run(&mut [&mut odd, &mut host, &mut ann], &mut tries, 15, |l| has(&l[0], |e| matches!(e, Event::Closed(_))) && notices(&l[1]).len() == n), "try {n}: {:?}", notices(&tries[1]));
+        odd.leave();
+    }
+    run(&mut [&mut host, &mut ann], &mut tries[1..], 1, |_| false);
+    assert_eq!(notices(&tries[1]).len(), 3);
+    assert_eq!(host.roster().len(), 2);
+    // the party still fills up to its cap with players of our version, and they talk
+    let mut js: Vec<Client> = (0..PARTY_CAP - 2).map(|i| Client::join(pass, &format!("J{i}"), "jason", &cfg, lan_port, Some(addr)).expect("join")).collect();
+    let mut logs: Vec<Vec<Event>> = vec![Vec::new(); PARTY_CAP];
+    {
+        let mut all: Vec<&mut Client> = [&mut host, &mut ann].into_iter().chain(js.iter_mut()).collect();
+        assert!(run(&mut all, &mut logs, 40, |l| l[2..].iter().all(|x| joined(x))), "the party is full of good players: {:?}", host.paths());
+    }
+    assert_eq!(host.roster().len(), PARTY_CAP);
+    js[0].chat("all here").unwrap();
+    assert!(run(&mut [&mut host, &mut ann, &mut js[0]], &mut logs[..3], 10, |l| has(&l[1], |e| matches!(e, Event::Chat { text, .. } if text == "all here"))));
+    for mut c in lingering.into_iter().chain(js) {
+        c.leave();
+    }
+    ann.leave();
+    host.leave();
+}

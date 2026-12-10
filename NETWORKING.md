@@ -1,7 +1,21 @@
 # Altify MP networking
 
-How players reach each other with nothing but `/host <pass>` and `/join <pass>`: no port
+How players reach each other with nothing but `/host [pass]` and `/join <pass>`: no port
 forwarding, no VPN to install, no server run by us.
+
+## Security and privacy, in short
+
+- The pass is both the key and the address: the host's iroh id is derived from it. Anyone with
+  the pass can join and can also host as the same id (take over new joins and rejoins). Unrelated
+  parties on the same pass meet. Common passes are refused, `/host` alone makes a 40 bit pass of
+  five words, and each guess costs Argon2id at 64 MiB and 3 passes.
+- Without the pass nobody gets a place, reads or changes a message: the joiner's first frame
+  proves the pass, bound to that one connection, before the host gives it a place.
+- Players can only move, dress and arm their own puppet and car, at a bounded rate; chat is shown
+  and never run; nothing is executed or written from the network.
+- IP addresses: seen by the relay always, and by the peer on a direct path (a joiner's by the
+  host only). Nothing but the relay URL is published to n0's DNS and the DHT, and joiners publish
+  nothing at all. `relay_only=1` keeps a player's IP from the other players.
 
 ## What ships
 
@@ -39,7 +53,10 @@ DHT make up most of that size.
 
 ### How the pass becomes a connection
 
-1. `Argon2id(pass, fixed app salt)` gives 80 bytes (`src/crypto.rs`):
+1. `Argon2id(pass, fixed app salt "altify-mp/v2/pass", 64 MiB, 3 passes, 1 lane)` gives 80
+   bytes (`src/crypto.rs`). The cost is RFC 9106's second recommended setting; protocol 4 used
+   19 MiB and 2 passes (OWASP's floor for stored passwords). The salt can't be per host (a joiner
+   has nothing but the pass), so the cost per guess is the only brake on guessing:
    - bytes 0 to 31: the XChaCha20-Poly1305 key for game frames;
    - bytes 32 to 47: the room id (used by the LAN probe);
    - bytes 48 to 79: the host's iroh secret key (ed25519).
@@ -51,9 +68,16 @@ DHT make up most of that size.
 3. A joiner derives the same node id and dials it, with a fresh random key of its own. iroh
    resolves the addresses, tries direct paths, punches holes and keeps a relay path as a
    fallback. Once a direct path works, traffic moves to it.
-4. Inside the connection, the joiner's first stream carries a short hello. After that, every
-   game frame is sealed with the pass key: fresh nonce, room id as associated data, and a
-   sender session id and counter that must rise.
+4. Inside the connection, the joiner's first stream carries its hello: `"AMH"`, the protocol
+   version, and a constant sealed with the pass key with both endpoint ids as associated data.
+   The host checks it before giving a place (slot): a connection that can't prove the pass is
+   closed and never reaches the session, and a hello can't be replayed on another connection.
+   A hello of another version is answered "version mismatch" in words. After that, every game
+   frame is sealed with the pass key: fresh nonce, room id as associated data, and a sender
+   session id and counter that must rise.
+5. The host's hello carries a random instance number per hosting. The LAN probe's answer carries
+   it too, so two hosts on one network with the same pass are listed and never picked for the
+   player; a rejoin that lands in another instance says so.
 
 ### Two lanes, and what a bad link does
 
@@ -69,10 +93,20 @@ DHT make up most of that size.
   read, a little behind (two sample intervals plus the jitter seen on the link, 100 to 600 ms),
   so jitter, the host's batching and lost datagrams do not shake the puppets.
 - Limits: a joiner that stops reading its reliable lane (1,024 frames waiting) is dropped; frames
-  from one joiner beyond 300 a second are discarded before they reach the session; at most 32
-  connections may be waiting to say hello.
-- **Versions:** the protocol version (4 now: a state says whether its player is in the air) is
-  in every sealed frame. A frame of another version is
+  from one joiner beyond 300 a second, and from the host beyond 1,000 a second, are discarded
+  before they reach the session; at most 32 connections may be waiting to say hello, 4 from one
+  source (an IP address, or an endpoint id through a relay), each for 15 s at most (5 s for the
+  hello once the stream is open); a source whose hellos failed 5 times is shut out for a minute.
+  Seven joiners at the rate limit cost the host about 340 frames and 170 KB a second of relaying
+  (`session::tests::a_full_party_at_the_rate_limit_costs_the_host_a_bounded_amount`).
+- Per player and kind (`src/session.rs`): states 40 a second; chat 1 a second (burst 5); looks
+  and actions 2 a second; skins (a respawn in every game) one per 5 s (burst 3); a change of car,
+  outfit or weapon one a second (burst 4), beyond which the last ones are kept; car requests one
+  per 5 s, within 30 m of the player asking; hits only between players within 1 km of each other;
+  aim points within 80 m of the player. Mirrored entity ids stay within the budgets (64 people,
+  32 cars), and a host can't have a joiner make story leads as its people.
+- **Versions:** the protocol version (5 now: the stronger pass keys, the hello that proves the
+  pass, the host's instance number) is in every sealed frame. A frame of another version is
   never parsed; the joiner is told "version mismatch" with both numbers and who must update, and
   the host is told once that someone with another version tried to join.
 
@@ -88,7 +122,9 @@ Settings in `mods\worldsmith\plugins\altify_mp.settings.txt`:
 relay=default        # n0's public relays: default, off, or custom (only `relays`)
 relays=              # self-hosted iroh relays, comma separated (RELAY.md)
 dns=on               # n0 DNS / pkarr lookups
+dns_server=          # your own pkarr server instead of n0's (https://.../pkarr)
 dht=on               # BitTorrent mainline DHT lookups
+relay_only=0         # 1: relay only, no IP socket at all (hides the IP from other players)
 mdns=on              # mDNS on the LAN
 port=27015           # the host's UDP port (a free one is used if taken)
 lan_port=27016       # the LAN probe port
@@ -106,15 +142,35 @@ https://www.iroh.computer/docs.
 - **The pass is the membership.** Anyone with the pass can join, read the world's traffic and
   chat.
 - **Anyone with the pass can also impersonate the host.** The host's iroh key comes from the
-  pass, so a pass holder could run an endpoint with the host's node id and publish competing
-  addresses. A second layer can't fix this either: everything the host can prove, any pass holder
-  can prove too. Treat the pass like a key to your house: share it only with people you trust,
-  and use a long one.
+  pass, so a pass holder can run an endpoint with the host's node id. What happens then: the
+  relay serves the newest endpoint with an id (the older one is put aside), and n0's DNS and
+  the DHT keep the newest record, so new joiners, and joiners on a relay path that lose their
+  link and rejoin, land in the impostor's world. Joiners on a direct path stay. A second layer
+  can't fix this: everything the host can prove, any pass holder can prove too. The instance
+  number makes it visible (a rejoin says "new world on this pass"; two hosts on one LAN are
+  listed), not impossible. Treat the pass like a key to your house.
+- **Collisions.** Two unrelated parties on the same pass are the same thing by accident: they
+  take each other's joiners. With thousands of parties a pass like `12345678` would collide
+  daily; common passes are therefore refused (`crypto::is_common`), short ones get a note, and
+  `/host` alone makes one of 2^40.
 - **Outsiders can do nothing.** Without the pass they can't derive the node id, read frames,
-  forge frames or answer LAN probes. QUIC TLS also encrypts each connection with the joiner's own
-  random key.
+  forge frames or answer LAN probes. Someone who learns the node id anyway (a relay operator, a
+  DHT node storing the record, someone on the LAN) can dial the host but can't prove the pass,
+  so they get no place in the party; at most they use up handshake slots, which are bounded per
+  source and in all.
+- **Offline guessing.** The node id (and the LAN probe's room id) are public while hosting and
+  both are derived from the pass by Argon2id with a fixed salt. One dictionary run can therefore
+  be checked against every host seen, so the per guess cost (64 MiB, 3 passes) and the pass
+  rules are what protect a pass. A made pass (5 words of 256) needs on average 2^39 Argon2id
+  runs.
 - **Relays and lookup services** see IP addresses, node ids, timing and sizes, never content.
-  The DHT and n0's DNS see the host's node id and addresses while it hosts.
+  n0's DNS and the DHT get only the host's node id and its relay URL (iroh's default
+  `AddrFilter::relay_only`); IP addresses are not published. Joiners publish nothing.
+- **A hostile host** can show its joiners any world it likes (clock, weather, up to 64 people and
+  32 cars near them) and hurt them; it can't run anything, spawn beyond the budgets, put long or
+  odd text in their chat (its last words are cleaned and cut to 160 bytes) or reach their files.
+- **A hostile joiner** can move, dress, arm and animate only its own puppet and car, at the
+  rates above; its chat is shown with its name, never run.
 - **Joiners can't impersonate each other** to the host or to other joiners. The host labels each
   joiner's frames with the joiner's slot, and joiners accept world messages from the host only.
 - **Replays** inside one connection are refused by the counters. After a reconnect, the session
@@ -186,3 +242,21 @@ pass key. The joiner then dials the host's iroh port at the answer's source IP. 
 
 Done since: vehicle drivers and colours in the stream, outfits and body sliders, QUIC datagrams
 for movement (protocol 3), shots.
+
+## Scale: thousands of parties
+
+What each party puts on shared infrastructure, from the code's rates (a party of 8, near traffic):
+
+| Service | Per party | 1,000 parties | What breaks first |
+|---|---|---|---|
+| Relay (n0's by default) | Only links that can't punch through: per relayed joiner about 60 KB/s from the host (states 13 KB/s, mirrored world 50 KB/s) and 3 KB/s back | If a fifth of links need the relay (a guess: CGNAT and symmetric NATs do): about 1,400 relayed joiners, 85 MB/s in and out | **This.** n0's public relays are free, rate limited per client and best effort. A host whose 7 joiners are all relayed pushes 420 KB/s through one relay connection, and is the first to stutter |
+| n0 DNS (pkarr) | The host republishes its relay URL every 5 minutes (iroh's default) and when its relay changes; each join is one lookup. Joiners publish nothing | About 3 publishes a second | Not soon; n0 may still ask heavy users to run their own (`dns_server=`) |
+| Mainline DHT | The host puts its record about once an hour (iroh's default); each join is one lookup | About 0.3 puts a second, spread over millions of DHT nodes | Not soon. Every player with `dht=on` runs a small DHT client while in a world |
+| mDNS, LAN probe | Local network only | None | Nothing shared |
+
+Idle hosts republish no more than these defaults: the record holds the relay URL only, so a
+change of IP address or NAT mapping causes no extra publish. Failover: give several relays
+(`relays=a,b`); iroh picks the nearest that answers as its home relay and moves to another when
+it stops answering, and the player is told when none answers for 20 s. RELAY.md says how to run
+relays and a DNS server and make them the release default (`net::DEFAULT_RELAYS`,
+`net::DEFAULT_DNS_SERVER`).

@@ -5,7 +5,7 @@ pass. Every player runs their own game. The host's world sets the time, the weat
 people and traffic around the players. Everyone else appears as a real person in your world who
 walks, runs, drives, rides, emotes and falls when hit, wearing their own clothes and body sliders.
 
-There's nothing to set up: no port forwarding, no VPN, no server. `/host <pass>` and
+There's nothing to set up: no port forwarding, no VPN, no server. `/host` and
 `/join <pass>` are all you need.
 
 ## Contents
@@ -19,7 +19,7 @@ There's nothing to set up: no port forwarding, no VPN, no server. `/host <pass>`
 7. [Settings](#settings)
 8. [Troubleshooting](#troubleshooting)
 9. [Limits](#limits)
-10. [Security](#security)
+10. [Security and privacy](#security-and-privacy)
 11. [Why antivirus may flag this, and how to verify the build](#why-antivirus-may-flag-this-and-how-to-verify-the-build)
 12. [Build it yourself](#build-it-yourself)
 
@@ -27,7 +27,9 @@ There's nothing to set up: no port forwarding, no VPN, no server. `/host <pass>`
 
 1. You need worldsmith-expanded with plugin API **1.9** or newer. Menu > Plugins lists the
    plugins it loaded, with their versions. Every player needs the same plugin version: a
-   player with another one is told "version mismatch" and who has to update.
+   player with another one is told "version mismatch" and who has to update. Protocol 5 turns
+   the pass into keys differently from protocol 4, so a protocol 4 player and a protocol 5 host
+   don't find each other at all ("no host found"): everyone updates together.
 2. Get `altify_mp.dll` from the Releases page and check its SHA-256 (see
    [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build)), or build it yourself.
 3. Put it in `mods\worldsmith\plugins\`.
@@ -38,9 +40,13 @@ To uninstall, delete the DLL. It doesn't change your game files or saves.
 ## Host a world
 
 1. Load your save and stand where you want to play.
-2. Type `/host <pass>`. Pick a pass of at least 8 characters; four or more random words are
-   best, for example `/host purple tiger river lamp`.
-3. Give the pass to your friends, in a private message. Anyone with it can join.
+2. Type `/host` alone: the plugin makes a strong pass of five words and shows it, for example
+   `otter-moon-cliff-salt-ruby`. Or pick your own with `/host <pass>`: at least 8 characters,
+   and not a common one (`12345678`, `password1`, `gta6gta6` and the like are refused, because
+   other parties pick them too and would land in your world). A short pass is accepted with a
+   note; four or more random words are best.
+3. Give the pass to your friends, in a private message. Anyone with it can join, and the pass
+   is also how they find you, so treat it like a key.
 4. `/players` shows who is in and how each is connected (`direct` or `relay`, and the round trip).
 5. `/leave` closes your world. When the host leaves, the party ends for everyone: they get "the
    host closed the world" and return to their own game, with their own clock, weather, people
@@ -80,6 +86,8 @@ What the chat tells you on the way in:
 | `could not join: the party is full (8 players)` | Someone has to leave first |
 | `could not join: version mismatch: the host runs protocol X, you run Y` | It also says who has to update |
 | `could not join: the host refused: kicked by the host` | The host removed you |
+| `could not join: 2 parties on your network use this pass (...)` | Two hosts on your network picked the same pass. `/join <pass> <ip>` picks one; a longer pass avoids it |
+| `note: this is a new world on this pass` | After a rejoin: the host restarted its world, or another party uses the same pass |
 
 Two players with the same name are told apart: the second becomes `Name (2)`.
 
@@ -96,7 +104,7 @@ For a strict school or office network, or a fully private setup:
 
 | Command | What it does |
 |---|---|
-| `/host <pass>` | Opens your world to anyone with the pass |
+| `/host [pass]` | Opens your world to anyone with the pass; alone, it makes a strong pass and shows it |
 | `/join <pass> [ip[:port]]` | Joins the world with that pass |
 | `/leave` | Leaves the world (the host leaving ends it) |
 | `/players` | Who is in (you first), the link to each (`direct` or `relay`, round trip); also on screen for 10 s |
@@ -166,7 +174,9 @@ name=YourName
 relay=default        # n0's public relays: default (on), off, or custom (only your relays)
 relays=              # your own iroh relays, comma separated (RELAY.md)
 dns=on               # look the host up through n0's DNS service
+dns_server=          # your own pkarr server instead of n0's DNS, https://.../pkarr (RELAY.md)
 dht=on               # look the host up on the BitTorrent DHT
+relay_only=0         # 1: never connect directly, so other players never see your IP (slower)
 mdns=on              # mDNS on the local network
 lan=on               # the LAN / VPN discovery before the internet
 port=27015           # the host's UDP port
@@ -181,7 +191,9 @@ skin.<world id>=...  # your skin per world (set by /skin)
 
 | Problem | What to do |
 |---|---|
-| "no host found with that pass" | Check the pass (it is case-sensitive, spaces count). Is the host still in the world? On a strict network, try the VPN recipe |
+| "no host found with that pass" | Check the pass (it is case-sensitive, spaces count). Is the host still in the world, on the same Altify MP version? On a strict network, try the VPN recipe |
+| "that pass is too common" | Pick a longer, unusual pass, or type `/host` alone for a made one |
+| "no relay answers" | n0's relays or yours (`relays=`) can't be reached: friends who can't connect directly can't reach you. Check the internet connection and the `relays=` line |
 | `/players` shows `relay` with a high round trip | Your routers don't allow a direct link. It still works, a little slower. The host can allow the game through the firewall, or use a VPN |
 | "the party is full (8 players)" | The world has 8 players. Someone has to leave |
 | Joined, but you can't see anyone | Stand near the host: people and traffic are streamed within 150 m. Check `/players` |
@@ -206,20 +218,49 @@ skin.<world id>=...  # your skin per world (set by /skin)
 - The host streams at most 64 people and 32 cars within 150 m of any player.
 - At most 3 Jason or Lucia puppets at once (`story_puppets`); more use a neutral person.
 
-## Security
+## Security and privacy
 
-- **No code or files are ever sent.** Every message is a fixed binary record: positions,
-  headings, speeds, model ids, size codes, clothing kit ids, action names, chat text, clock and
-  weather. The parser (`src/proto.rs`) checks every length, count, number and character, and
-  drops anything else. It has a size cap and a rate limit per player.
-- **End-to-end encryption with the pass.** Connections are QUIC with TLS (a fresh key per
-  joiner). Inside, every message is also sealed with a key derived from the pass (Argon2id,
-  XChaCha20-Poly1305), so relays and lookup services can't read or change anything.
-- **Trust.** Anyone with the pass is a member and could pretend to be the host. Share the pass
-  only with people you trust. NETWORKING.md has the full threat model.
-- **What others learn.** While you host, your node id and IP addresses are published to n0's DNS
-  service and the DHT. Anyone in the world sees your IP when the link is direct, as with any
-  peer-to-peer game.
+**The pass is the key to your world, and also its address.** Your host's address on the internet
+is worked out from the pass. So:
+
+- Anyone with the pass can join, and can also pretend to be your host: if they host with the same
+  pass, new joiners and players who rejoin may land in their world instead of yours. Share the
+  pass only with people you trust, and pick a new one if it gets out.
+- Two parties that pick the same pass find each other's host. That is why common passes are
+  refused. On a local network both hosts are listed and you pick one; over the internet you may
+  simply land in the other world (a rejoin then says "new world on this pass"). `/host` alone
+  makes a pass nobody else will have.
+- Your host's address is public while you host, and anyone who sees it can try passes against it
+  offline. Each try is made slow on purpose (Argon2id, 64 MiB), which makes long passes safe and
+  short ones merely slow to guess. Four or more random words are plenty.
+- Someone who knows the address but not the pass can't get in, can't take a place in your party
+  and can't read or change anything.
+
+**Nothing but game state crosses the network.** No code, no files, no commands. Every message is
+a fixed record (positions, model ids, clothing codes, action names, chat text, clock, weather),
+checked field by field, size by size, and rate limited per player. A player can only move and
+dress their own puppet: chat from others is shown, never run as a command, and nobody can spawn
+things in your world beyond their own puppet and car, a few times a second at most. A joiner can
+ask the host for a car (`/mpcar`) next to itself only. Everything is encrypted with the pass on top of
+QUIC's own encryption, so relays and lookup services can't read or change it.
+
+**Who sees your IP address:**
+
+| Who | Sees your IP? | When |
+|---|---|---|
+| The other players in your world | Yes | When your link to them is direct (`/players` says `direct`). Joiners connect only to the host, so a joiner's IP is seen by the host, not by the other joiners |
+| The relay (n0's public relays, or yours) | Yes | Always while you are in a world: it is how a link starts. It never sees game data |
+| n0's DNS service and the BitTorrent DHT | No IP is published there | The host publishes only which relay it uses, under its address. DHT and DNS servers do see the IP your lookups come from, like any lookup |
+| Your router, by UPnP / NAT-PMP | It is asked to open a port | While you host or join, unless `relay_only=1` |
+| Your local network | Yes | mDNS and the LAN discovery announce the host there |
+
+**`relay_only=1`** in the settings never makes a direct link: the other players never learn your
+IP, only the relay does. Every packet then goes through the relay, so movement is a little more
+delayed (`/players` shows the round trip). It also turns off LAN discovery, mDNS and typed
+addresses. If both sides want direct links, leave it at 0.
+
+NETWORKING.md has the full threat model, and RELAY.md how to run your own relay so that the relay
+is someone you trust.
 
 ## Why antivirus may flag this, and how to verify the build
 
@@ -231,7 +272,8 @@ encryption, all of which a peer-to-peer mod does. What the networking code does:
   - n0's lookup and relay servers;
   - the BitTorrent DHT (to publish or find the host's address);
   - your local network (discovery).
-- While hosting, it may ask your router to open a port (UPnP / NAT-PMP), as many games do.
+- While hosting, it may ask your router to open a port (UPnP / NAT-PMP), as many games do (not
+  with `relay_only=1`).
 - It stops completely on `/leave` and when the plugin unloads. Nothing runs at startup until you
   host or join.
 - It never sends, receives, downloads or runs files or code. Only game state and chat cross the

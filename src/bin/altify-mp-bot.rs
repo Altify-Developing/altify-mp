@@ -116,6 +116,12 @@ fn args() -> (String, Opts, usize) {
 fn main() {
     let (mode, o, n) = args();
     let t0 = Instant::now();
+    // what a soak is compared by: round 24 walked 25 to 45 m legs where round 19 walked 6 to 14
+    if o.script == "person" || o.script == "all" {
+        let (lo, hi) = route();
+        let speed = std::env::var("BOT_SPEED").unwrap_or_else(|_| "1.5 or 4.5".into());
+        log(&o.name, t0, &format!("walkers: legs {lo} to {hi} m, at most {hi} m from the centre, {speed} m/s"));
+    }
     match mode.as_str() {
         "join" => joiner(o, 0, t0),
         "swarm" => {
@@ -162,6 +168,12 @@ fn connect(o: &Opts, t0: Instant) -> Option<Client> {
 /// A heading in degrees for a velocity (0 = north, counter-clockwise, as the game's).
 fn heading_of(v: [f32; 3]) -> f32 {
     (-v[0]).atan2(v[1]).to_degrees().rem_euclid(360.0)
+}
+
+/// How far (m) a walker's legs go, and how far from its centre it may get: BOT_ROUTE=min,max
+/// (tests that keep the walker in a camera's view, or on an open lot), else 25 to 45 m.
+fn route() -> (f32, f32) {
+    std::env::var("BOT_ROUTE").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?)))).unwrap_or((25.0, 45.0))
 }
 
 /// A walker that behaves like a person: walks (sometimes runs) 25 to 45 m to a point, stops a
@@ -212,8 +224,7 @@ impl Person {
         }
         // the next point: 25 to 45 m away, kept within 45 m of the centre
         let a = self.rand() * std::f32::consts::TAU;
-        // BOT_ROUTE=min,max (m) for tests that keep the walker in a camera's view
-        let (lo, hi) = std::env::var("BOT_ROUTE").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?)))).unwrap_or((25.0, 45.0));
+        let (lo, hi) = route();
         let r = lo + self.rand() * (hi - lo);
         let mut t = [self.pos[0] + r * a.cos(), self.pos[1] + r * a.sin(), centre[2]];
         let (cx, cy) = (t[0] - centre[0], t[1] - centre[1]);

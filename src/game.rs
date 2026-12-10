@@ -2520,11 +2520,7 @@ mod tests {
     impl Body {
         fn step(&mut self, dt: f32, ground: Ground) {
             let want = match self.goal {
-                Some((to, blend)) if blend > 0.0 && (to[0] - self.pos[0]).hypot(to[1] - self.pos[1]) > 0.3 => match blend {
-                    b if b <= 1.0 => 1.4 * b,
-                    b if b <= 2.0 => 1.4 + (b - 1.0) * 2.6,
-                    b => 4.0 + (b - 2.0) * 2.5,
-                },
+                Some((to, blend)) if blend > 0.0 && (to[0] - self.pos[0]).hypot(to[1] - self.pos[1]) > 0.3 => body_speed(blend),
                 _ => 0.0,
             };
             // a body slower than its pace says (a slope, a kerb, another ped), and one that stands
@@ -2558,7 +2554,26 @@ mod tests {
         }
     }
 
+    /// A pose as a protocol 6 state carries it (quantised), its move state from its speed as the
+    /// plugin and the bot set it.
+    fn on_wire(p: Pose, air: bool) -> Pose {
+        let mv = Move::from_speed(p.vel[0].hypot(p.vel[1]));
+        let w = crate::proto::wire_state(crate::proto::PlayerState { pos: p.pos, heading: p.heading, vel: p.vel, mv, air, health: 200, ..Default::default() });
+        Pose { pos: w.pos, heading: w.heading, vel: w.vel }
+    }
+
+    /// The speed (m/s) the simulated body goes at for a blend (what `Body` does).
+    fn body_speed(blend: f32) -> f32 {
+        match blend {
+            b if b <= 1.0 => 1.4 * b,
+            b if b <= 2.0 => 1.4 + (b - 1.0) * 2.6,
+            b => 4.0 + (b - 2.0) * 2.5,
+        }
+    }
+
     thread_local! {
+        /// The walk simulations feed states as protocol 5 sent them (unquantised).
+        static V5: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BODY: std::cell::Cell<(f32, f32, f32)> = const { std::cell::Cell::new((1.0, 0.0, 0.0)) };
         static CLOCK: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     }
@@ -2579,6 +2594,9 @@ mod tests {
         /// Where the puppet ended, and the last pose shown for its player.
         end: [f32; 3],
         target: [f32; 3],
+        /// Pace kept (its own distance over its player's) while the player walks and runs, as
+        /// `/players` shows it.
+        kept: [f32; 2],
     }
 
     /// A player walking for `secs`: `player(t)` is where it is, how it moves and whether it is in
@@ -2591,9 +2609,8 @@ mod tests {
         while t < secs {
             if rng.f() >= loss {
                 let (p, air) = player(t);
-                // as the state reaches the other side: quantised (protocol 6)
-                let w = crate::proto::wire_state(crate::proto::PlayerState { pos: p.pos, heading: p.heading, vel: p.vel, air, ..Default::default() });
-                let p = Pose { pos: w.pos, heading: w.heading, vel: w.vel };
+                // as the state reaches the other side: quantised (protocol 6), or as it was (5)
+                let p = if V5.with(|v| v.get()) { p } else { on_wire(p, air) };
                 arrivals.push((t + lag + rng.f() * jitter, (t * 1000.0) as u32 + 9_000_000, p, air));
             }
             t += 0.05;
@@ -2647,6 +2664,7 @@ mod tests {
         seen.snaps = w.snaps;
         seen.lifts = w.lifts;
         seen.end = body.pos;
+        seen.kept = w.paced_by.map(ratio);
         seen
     }
 
@@ -2690,6 +2708,110 @@ mod tests {
     const SECS: f64 = 120.0;
     // the link of the task: 100 ms one way, 40 ms of jitter, 4 % lost
     const LINK: (f64, f64, f64) = (0.100, 0.040, 0.04);
+
+    /// Player states as round 19 (protocol 5) and round 24 (protocol 6) carried them: places from
+    /// the logs, the bot's walk (1.5 m/s) and run (4.5), and a 3 m/s jog and a 5.7 sprint (the
+    /// fastest a puppet was seen going in round 24), in the directions the bots went.
+    fn logged_states() -> Vec<Pose> {
+        let at = [[-568.4644, 1480.9609, 3.0480578], [-603.33203, 1476.8341, 3.0422683], [-576.1328, 1449.9219, 2.9921875], [-7333.21, 1791.48, 61.37], [-582.44, 1471.0724, 2.99]];
+        let mut out = Vec::new();
+        for (i, pos) in at.into_iter().enumerate() {
+            for (j, speed) in [0.0f32, 0.5, 1.2, 1.5, 2.0, 3.0, 4.5, 5.2, 5.7, 7.0].into_iter().enumerate() {
+                let a = (i * 10 + j) as f32 * 0.7339;
+                let vel = [speed * a.cos(), speed * a.sin(), 0.0];
+                out.push(Pose { pos, heading: (-vel[0]).atan2(vel[1]).to_degrees().rem_euclid(360.0), vel });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn protocol_6_states_steer_a_puppet_as_protocol_5_did() {
+        // round 24 (protocol 6) snapped 3.67 times per puppet a minute against 0.76 in round 19;
+        // a state's speed, move state and heading come through as before, and a puppet given the
+        // same state is given the same task, puppet 0.5, 3 and 6 m behind its player
+        let t0 = Instant::now();
+        let flat = |_x: f32, _y: f32, _from: f32| Some(0.0);
+        for p5 in logged_states() {
+            let speed = p5.vel[0].hypot(p5.vel[1]);
+            let st = crate::proto::PlayerState { pos: p5.pos, heading: p5.heading, vel: p5.vel, mv: Move::from_speed(speed), health: 200, ..Default::default() };
+            let w = crate::proto::wire_state(st);
+            assert_eq!(w.mv, st.mv, "{p5:?}");
+            let p6 = Pose { pos: w.pos, heading: w.heading, vel: w.vel };
+            assert!((p6.vel[0].hypot(p6.vel[1]) - speed).abs() < 0.02, "{p5:?} {p6:?}");
+            assert_eq!(pace_of(p6.vel[0].hypot(p6.vel[1])).0, pace_of(speed).0, "{p5:?}");
+            for back in [0.5f32, 3.0, 6.0] {
+                let dir = if speed > 0.0 { [p5.vel[0] / speed, p5.vel[1] / speed] } else { [1.0, 0.0] };
+                let cur = [p5.pos[0] - dir[0] * back, p5.pos[1] - dir[1] * back, p5.pos[2]];
+                let (a, b) = (plan(&mut Walk::default(), t0, cur, p5, false, false, 1, &flat), plan(&mut Walk::default(), t0, cur, p6, false, false, 1, &flat));
+                let (Some(ga), Some(gb)) = (a.go, b.go) else { panic!("{p5:?} {a:?} {b:?}") };
+                assert!((ga.1 - gb.1).abs() < 0.01, "same pace: {p5:?} {ga:?} {gb:?}");
+                assert!((0..3).all(|i| (ga.0[i] - gb.0[i]).abs() < 0.05), "same spot: {ga:?} {gb:?}");
+                assert_eq!((a.snapped, b.snapped), (false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_runner_gets_a_run_or_sprint_at_its_speed() {
+        // the bot's runner at 3, 4.5 and 5.7 m/s, as protocol 6 carries it: a run (pace 2) or a
+        // sprint (3), at a blend the game walks at the runner's speed
+        let t0 = Instant::now();
+        let flat = |_x: f32, _y: f32, _from: f32| Some(0.0);
+        for (speed, pace) in [(3.0f32, 2u8), (4.5, 2), (5.7, 3)] {
+            for p in logged_states().into_iter().step_by(10) {
+                let a = p.heading.to_radians();
+                let vel = [-a.sin() * speed, a.cos() * speed, 0.0];
+                let p = on_wire(Pose { vel, ..p }, false);
+                let mut w = Walk::default();
+                let out = plan(&mut w, t0, p.pos, p, false, false, 1, &flat);
+                let (_, blend, _) = out.go.expect("a task");
+                assert_eq!(w.pace, pace, "{speed} m/s");
+                assert!((body_speed(blend) - speed).abs() < 0.1, "{speed} m/s: blend {blend} walks {}", body_speed(blend));
+            }
+            // and over the bad link a straight run keeps its pace and never snaps
+            let player = move |t: f64| (Pose { pos: [speed * t as f32, 0.0, PED_ORIGIN], heading: 270.0, vel: [speed, 0.0, 0.0] }, false);
+            for seed in 1..=4u64 {
+                let s = walk(60.0, &player, &flat, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed * 7919);
+                assert_eq!(s.snaps, 0, "{speed} m/s seed {seed}: {s:?}");
+                assert!(s.behind < 4.0, "{speed} m/s seed {seed}: {s:?}");
+                if (3.5..5.5).contains(&speed) {
+                    assert!((0.95..=1.25).contains(&s.kept[1]), "{speed} m/s seed {seed}: pace kept {:?}", s.kept);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walkers_keep_pace_over_protocol_6_as_over_protocol_5() {
+        // round 24 read pace kept walk 0.36 to 1.14 (round 19: 1.03 to 1.20); simulated, both
+        // protocols keep it between 0.95 and 1.25 on flat ground and on the slope
+        let way = strolled(SECS);
+        let flat_player = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            (Pose { pos: [xy[0], xy[1], PED_ORIGIN], heading: h, vel: [v[0], v[1], 0.0] }, false)
+        };
+        let slope_player = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            let ahead = hill(xy[0] + v[0] * 0.01, xy[1] + v[1] * 0.01);
+            let z = hill(xy[0], xy[1]);
+            (Pose { pos: [xy[0], xy[1], z + PED_ORIGIN], heading: h, vel: [v[0], v[1], (ahead - z) / 0.01] }, false)
+        };
+        let flat = |_x: f32, _y: f32, _from: f32| Some(0.0);
+        let slope = |x: f32, y: f32, _from: f32| Some(hill(x, y));
+        for v5 in [false, true] {
+            V5.with(|v| v.set(v5));
+            for seed in 1..=4u64 {
+                let a = walk(SECS, &flat_player, &flat, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed * 7919);
+                let b = walk(SECS, &slope_player, &slope, [0.0, 0.0, hill(0.0, 0.0) + PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed * 7919);
+                for s in [a, b] {
+                    assert_eq!(s.snaps, 0, "protocol {} seed {seed}: {s:?}", if v5 { 5 } else { 6 });
+                    assert!((0.95..=1.25).contains(&s.kept[0]), "protocol {} seed {seed}: pace kept {:?}", if v5 { 5 } else { 6 }, s.kept);
+                }
+            }
+        }
+        V5.with(|v| v.set(false));
+    }
 
     #[test]
     fn the_stroll_table_is_the_stroll() {

@@ -212,6 +212,68 @@ impl MirrorConfig {
     }
 }
 
+// ---- what a joiner sees come and go (live checks of interest) ----
+
+/// A mirrored entity that came back within this long of being removed is churn.
+pub const CHURN_WINDOW: Duration = Duration::from_secs(10);
+
+/// One entity appearing on or leaving a joiner: (car or person, id), where it was, and for one
+/// that appeared how long ago it was removed (churn when within CHURN_WINDOW).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Added { key: Key, pos: [f32; 3], gone_for: Option<Duration> },
+    Removed { key: Key, pos: [f32; 3] },
+}
+
+/// What a joiner has of the mirrored world, followed from the frames it gets: counts what
+/// appeared, what was removed, and what was removed and came back within CHURN_WINDOW.
+#[derive(Debug, Default)]
+pub struct Presence {
+    there: HashMap<Key, [f32; 3]>,
+    gone: HashMap<Key, Instant>,
+    pub added: u32,
+    pub removed: u32,
+    pub churn: u32,
+}
+
+impl Presence {
+    /// An entity in a frame at `pos`: a change when it was not there.
+    pub fn seen(&mut self, key: Key, pos: [f32; 3], now: Instant) -> Option<Change> {
+        if self.there.insert(key, pos).is_some() {
+            return None;
+        }
+        self.added += 1;
+        let gone_for = self.gone.remove(&key).map(|at| now.duration_since(at));
+        if gone_for.is_some_and(|d| d <= CHURN_WINDOW) {
+            self.churn += 1;
+        }
+        Some(Change::Added { key, pos, gone_for })
+    }
+
+    /// A frame's interest mask: what is not in it was removed.
+    pub fn mask(&mut self, mask: Mask, now: Instant) -> Vec<Change> {
+        let out: Vec<(Key, [f32; 3])> = self.there.iter().filter(|(k, _)| !mask.has(**k)).map(|(k, p)| (*k, *p)).collect();
+        self.gone.retain(|_, at| now.duration_since(*at) <= CHURN_WINDOW);
+        out.into_iter()
+            .map(|(key, pos)| {
+                self.there.remove(&key);
+                self.gone.insert(key, now);
+                self.removed += 1;
+                Change::Removed { key, pos }
+            })
+            .collect()
+    }
+
+    /// How many are there now.
+    pub fn len(&self) -> usize {
+        self.there.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.there.is_empty()
+    }
+}
+
 // ---- quantising ----
 
 /// An entity's state as the joiner gets it: position in 1/POS_UNIT m (absolute), heading in
@@ -571,6 +633,26 @@ mod tests {
         assert_eq!(c.seen(link(false, 400, 9.0)), link(false, 400, 9.0), "a worse measurement stands");
         assert!(c.seen(link(false, 3, 0.0)).poor());
         assert_eq!(MirrorConfig::default().seen(link(false, 3, 0.5)), link(false, 3, 0.5));
+    }
+
+    #[test]
+    fn presence_counts_what_comes_goes_and_comes_back() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut p = Presence::default();
+        let (ped, car) = (Key { veh: false, id: 3 }, Key { veh: true, id: 5 });
+        assert_eq!(p.seen(ped, [1.0, 0.0, 0.0], at(0)), Some(Change::Added { key: ped, pos: [1.0, 0.0, 0.0], gone_for: None }));
+        assert_eq!(p.seen(ped, [2.0, 0.0, 0.0], at(1)), None, "already there");
+        assert!(p.seen(car, [9.0, 0.0, 0.0], at(1)).is_some());
+        let mut only_car = Mask::default();
+        only_car.set(car);
+        assert_eq!(p.mask(only_car, at(2)), vec![Change::Removed { key: ped, pos: [2.0, 0.0, 0.0] }]);
+        assert!(p.mask(only_car, at(3)).is_empty(), "removed once");
+        // back after 5 s: churn; the car goes and comes back after 12 s: not churn
+        assert_eq!(p.seen(ped, [0.0; 3], at(7)), Some(Change::Added { key: ped, pos: [0.0; 3], gone_for: Some(Duration::from_secs(5)) }));
+        assert_eq!(p.mask(Mask::default(), at(8)).len(), 2);
+        assert!(p.seen(car, [0.0; 3], at(20)).is_some());
+        assert_eq!((p.added, p.removed, p.churn, p.len()), (4, 3, 1, 1));
     }
 
     #[test]

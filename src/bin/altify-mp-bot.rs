@@ -264,6 +264,20 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let mut paints = std::collections::HashMap::new();
     let mut car_asked = false;
     let mut last_ents = Instant::now();
+    // BOT_MIRROR_LOG=1: each mirrored person or car appearing and being removed, with its
+    // distance; the counts (and churn: removed and back within 10 s) go in the 30 s lines anyway
+    let mirror_log = std::env::var("BOT_MIRROR_LOG").is_ok_and(|v| !v.is_empty() && v != "0");
+    let mut presence = altify_mp::mirror::Presence::default();
+    let show = |ch: altify_mp::mirror::Change, me: Option<[f32; 3]>| {
+        use altify_mp::mirror::Change;
+        let (verb, key, pos, back) = match ch {
+            Change::Added { key, pos, gone_for } => ("appears", key, pos, gone_for.filter(|d| *d <= altify_mp::mirror::CHURN_WINDOW)),
+            Change::Removed { key, pos } => ("removed", key, pos, None),
+        };
+        let dist = me.map_or("?".to_string(), |m| format!("{:.1}", (pos[0] - m[0]).hypot(pos[1] - m[1])));
+        let churn = back.map_or(String::new(), |d| format!(", churn: back after {:.1} s", d.as_secs_f32()));
+        format!("mirror {verb}: {} {} at {dist} m{churn}", if key.veh { "car" } else { "person" }, key.id)
+    };
     while Instant::now() < end {
         let now = Instant::now();
         for e in c.poll(now) {
@@ -302,9 +316,35 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     }
                     stats.1 += 1;
                 }
-                Event::Peds(_, v) => peds.extend(v.iter().map(|p| p.id)),
+                Event::Peds(_, v) => {
+                    peds.extend(v.iter().map(|p| p.id));
+                    let me = c.session().own().map(|s| s.pos);
+                    for p in &v {
+                        if let Some(ch) = presence.seen(altify_mp::mirror::Key { veh: false, id: p.id }, p.pos, now)
+                            && mirror_log
+                        {
+                            log(&o.name, t0, &show(ch, me));
+                        }
+                    }
+                }
+                Event::Interest { peds: mp, vehs: mv } => {
+                    let me = c.session().own().map(|s| s.pos);
+                    for ch in presence.mask(altify_mp::mirror::Mask { peds: mp, vehs: mv }, now) {
+                        if mirror_log {
+                            log(&o.name, t0, &show(ch, me));
+                        }
+                    }
+                }
                 Event::Vehs(_, v) => {
                     vehs.extend(v.iter().map(|p| p.id));
+                    let me = c.session().own().map(|s| s.pos);
+                    for p in &v {
+                        if let Some(ch) = presence.seen(altify_mp::mirror::Key { veh: true, id: p.id }, p.pos, now)
+                            && mirror_log
+                        {
+                            log(&o.name, t0, &show(ch, me));
+                        }
+                    }
                     // BOT_RIDE_MODEL=<model key>: ride the first streamed car of that model (seat 0)
                     if let Some(m) = std::env::var("BOT_RIDE_MODEL").ok().and_then(|x| u64::from_str_radix(&x, 16).ok())
                         && let Some(car) = v.iter().find(|p| p.model == m)
@@ -344,6 +384,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
             for (slot, r) in c.session().bandwidth() {
                 log(&o.name, t0, &format!("bandwidth {}", r.line(*slot, c.paths().get(slot).copied().unwrap_or("connecting"))));
             }
+            log(&o.name, t0, &format!("mirrored now {}, appeared {}, removed {}, churn {} (back within 10 s)", presence.len(), presence.added, presence.removed, presence.churn));
             log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen ({} with a driver, {} with a paint {:x?}), sample vehicle {veh_model:016x}", peds.len(), vehs.len(), drivers.len(), paints.len(), paints.values().take(3).collect::<Vec<_>>()));
         }
         let Some(at) = joined_at else {
@@ -478,7 +519,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    log(&o.name, t0, &format!("done: {} states seen, leaving", stats.0));
+    log(&o.name, t0, &format!("done: {} states seen; mirrored appeared {}, removed {}, churn {} (back within 10 s); leaving", stats.0, presence.added, presence.removed, presence.churn));
     c.leave();
 }
 

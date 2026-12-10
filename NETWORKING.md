@@ -202,6 +202,11 @@ perfect one. To try the lower rate in a test, the host's settings `sim_link_loss
 the link; `/players` then shows both, as `direct 2 ms, 0.0 % lost (simulated 300 ms, 4.0 % lost),
 world 5/s`. They are for tests only.
 
+The bot with `BOT_MIRROR_LOG=1` logs each mirrored person or car appearing and being removed
+(id, kind, distance from the bot), and every 30 s and at the end how many appeared, were removed,
+and came back within 10 s of being removed (churn): a live round checks interest management by
+it.
+
 `/mpdebug` and the bot's log have a line per link: bytes a second out and in over the last second,
 split into player states, the world (mirror frames and acknowledgements) and the rest, as sealed
 frames and with an estimate of 48 bytes per frame for QUIC, UDP and IP.

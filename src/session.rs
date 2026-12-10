@@ -6,6 +6,7 @@
 //! counter that must rise, so a relay replaying old frames gets nowhere.
 
 use crate::crypto::{Keys, random_u32};
+use crate::mirror::{self, Key, View};
 use crate::proto::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -121,6 +122,8 @@ pub enum Event {
     /// The host's clock (ms) of the snapshot, and a part of it.
     Peds(u32, Vec<EntPed>),
     Vehs(u32, Vec<EntVeh>),
+    /// The mirrored entities in our interest now: any other mirror goes.
+    Interest { peds: u64, vehs: u32 },
     Request { slot: u8, req: Request },
     /// A player's look changed (sizes and clothes).
     Look { slot: u8, look: String },
@@ -207,12 +210,22 @@ pub struct Session {
     events: Vec<Event>,
     /// Host: slots dropped for silence whose connections the link should close.
     gone: Vec<u8>,
+    /// Host: each joiner's side of the mirrored world.
+    views: BTreeMap<u8, View>,
+    /// Mirror samples a second near a joiner, and a joiner's mirror budget (bytes a second).
+    pub mirror_rate: f32,
+    pub mirror_budget: u32,
 }
 
 /// Movement and the mirrored world are sent again all the time: a lost one is not worth waiting
 /// for, so they travel as datagrams when the link has them.
+/// What a mirrored person or car costs in a frame, and a frame on top (sealed, with its header).
+const PED_BYTES: usize = 2 + 8 + 12 + 4 + 12 + 1;
+const VEH_BYTES: usize = 2 + 8 + 12 + 4 + 12 + 2 + 8;
+const FRAME_BYTES: usize = 1 + crate::crypto::OVERHEAD + 2 + 1 + 4 + 8 + 1 + 4 + 1;
+
 fn reliable(msg: &Msg) -> bool {
-    !matches!(msg, Msg::State(_) | Msg::States(_) | Msg::Peds(..) | Msg::Vehs(..))
+    !matches!(msg, Msg::State(_) | Msg::States(_) | Msg::Peds(..) | Msg::Vehs(..) | Msg::Interest { .. })
 }
 
 /// Cleans a name for the roster: printable, trimmed, at most MAX_NAME bytes.
@@ -260,6 +273,9 @@ impl Session {
             out: Vec::new(),
             events: Vec::new(),
             gone: Vec::new(),
+            views: BTreeMap::new(),
+            mirror_rate: mirror::RATE_DIRECT,
+            mirror_budget: mirror::BUDGET,
         }
     }
 
@@ -446,16 +462,30 @@ impl Session {
         }
     }
 
-    /// Host: the mirrored ambient world as it was at `t` (our clock, ms), split into frames.
+    /// Host: the mirrored ambient world as it was at `t` (our clock, ms). Each joiner gets what is
+    /// in its interest (mirror.rs), in frames that each fit a datagram, and the mask of it.
     pub fn send_entities(&mut self, t: u32, peds: &[EntPed], vehs: &[EntVeh]) {
-        if self.role != Role::Host || !self.ready || self.joined().next().is_none() {
+        if self.role != Role::Host || !self.ready {
             return;
         }
-        for c in peds.chunks(PEDS_PER_FRAME).take(MAX_PEDS.div_ceil(PEDS_PER_FRAME)) {
-            self.send(BROADCAST, Msg::Peds(t, c.to_vec()));
-        }
-        for c in vehs.chunks(VEHS_PER_FRAME).take(MAX_VEHS.div_ceil(VEHS_PER_FRAME)) {
-            self.send(BROADCAST, Msg::Vehs(t, c.to_vec()));
+        let peds = &peds[..peds.len().min(MAX_PEDS)];
+        let vehs = &vehs[..vehs.len().min(MAX_VEHS)];
+        let joiners: Vec<(u8, [f32; 3])> = self.peers.iter().filter(|p| p.1.info.is_some()).filter_map(|(s, p)| Some((*s, p.state?.pos))).collect();
+        self.views.retain(|s, _| joiners.iter().any(|j| j.0 == *s));
+        for (slot, at) in joiners {
+            let (rate, budget) = (self.mirror_rate, self.mirror_budget);
+            let plan = self.views.entry(slot).or_default().plan(t, at, peds, vehs, rate, budget, |k: Key, _| if k.veh { VEH_BYTES } else { PED_BYTES }, FRAME_BYTES);
+            let p: Vec<EntPed> = plan.peds.iter().map(|&i| peds[i]).collect();
+            let v: Vec<EntVeh> = plan.vehs.iter().map(|&i| vehs[i]).collect();
+            for c in p.chunks(PEDS_PER_FRAME) {
+                self.send(slot, Msg::Peds(t, c.to_vec()));
+            }
+            for c in v.chunks(VEHS_PER_FRAME) {
+                self.send(slot, Msg::Vehs(t, c.to_vec()));
+            }
+            if plan.keep {
+                self.send(slot, Msg::Interest { peds: plan.mask.peds, vehs: plan.mask.vehs });
+            }
         }
     }
 
@@ -607,6 +637,7 @@ impl Session {
 
     /// Host: a joiner is gone; tell the others.
     fn drop_peer(&mut self, slot: u8, tell: bool) {
+        self.views.remove(&slot);
         let Some(p) = self.peers.get_mut(&slot) else { return };
         p.seen = None;
         p.state = None;
@@ -942,6 +973,7 @@ impl Session {
             Msg::LookOf { slot, look } if Some(slot) != self.me => self.events.push(Event::Look { slot, look }),
             Msg::Peds(t, v) => self.events.push(Event::Peds(t, v)),
             Msg::Vehs(t, v) => self.events.push(Event::Vehs(t, v)),
+            Msg::Interest { peds, vehs } => self.events.push(Event::Interest { peds, vehs }),
             Msg::Bye => self.close("the host closed the world"),
             _ => {}
         }
@@ -1470,6 +1502,149 @@ mod tests {
         assert!(bps < 400_000, "{bps} bytes a second out");
         assert!(events as u64 / SECS < 1000, "{events} events");
         assert!(spent < Duration::from_secs(20), "21,000 frames took {spent:?}");
+    }
+
+    /// The party of the bandwidth numbers: the host and three joiners in one part of town, four
+    /// joiners a kilometre away, 64 people (a quarter of them standing) and 32 cars (a fifth parked)
+    /// spread over both places. Where everything is at `secs`.
+    fn town(secs: f64) -> (Vec<[f32; 3]>, Vec<EntPed>, Vec<EntVeh>) {
+        let players = vec![[0.0, 0.0, 30.0], [5.0, 0.0, 30.0], [60.0, 20.0, 30.0], [-90.0, 40.0, 30.0], [1000.0, 0.0, 30.0], [1010.0, 5.0, 30.0], [960.0, -30.0, 30.0], [1080.0, 60.0, 30.0]];
+        let around = |r: f32, a: f32, cx: f32| [cx + r * a.cos(), r * a.sin(), 30.0];
+        let peds = (0..MAX_PEDS)
+            .map(|i| {
+                let cx = if i < 40 { 0.0 } else { 1000.0 };
+                let base = around(10.0 + (i * 37 % 130) as f32, i as f32 * 2.4, cx);
+                let (pos, vel, heading) = if i % 4 == 0 {
+                    (base, [0.0; 3], (i * 40 % 360) as f32)
+                } else {
+                    let w = 1.4 / 5.0;
+                    let a = (secs as f32) * w + i as f32;
+                    ([base[0] + 5.0 * a.cos(), base[1] + 5.0 * a.sin(), 30.0], [-1.4 * a.sin(), 1.4 * a.cos(), 0.0], (a.to_degrees() + 180.0).rem_euclid(360.0))
+                };
+                EntPed { id: i as u16, model: 0x1000 + i as u64, pos, heading, vel, mv: Move::from_speed(vel[0].hypot(vel[1])) }
+            })
+            .collect();
+        let vehs = (0..MAX_VEHS)
+            .map(|j| {
+                let cx = if j < 20 { 0.0 } else { 1000.0 };
+                let r = 30.0 + (j * 23 % 100) as f32;
+                let (pos, vel, heading) = if j % 5 == 0 {
+                    (around(r, j as f32, cx), [0.0; 3], 90.0)
+                } else {
+                    let a = (secs as f32) * 12.0 / r + j as f32;
+                    (around(r, a, cx), [-12.0 * a.sin(), 12.0 * a.cos(), 0.0], a.to_degrees().rem_euclid(360.0))
+                };
+                EntVeh { id: j as u16, model: 0x2000 + j as u64, pos, heading, vel, driver: if j < 8 { j as u16 } else { NO_DRIVER }, colour: [0xff00 + j as u32, 0] }
+            })
+            .collect();
+        (players, peds, vehs)
+    }
+
+    /// What the host sends each joiner and hears back over `secs` of play in `town`, in bytes a
+    /// second of sealed frames: per joiner (player states to it, mirrored world to it, everything
+    /// from it). Mirror frames from the host are lost at `loss` (0..1).
+    fn party_traffic(secs: u64, loss: f64) -> (Vec<[f64; 3]>, Room) {
+        let t = Instant::now();
+        let mut s = vec![Session::new(keys(), Role::Host, "H", "jason", t)];
+        s.extend((1..PARTY_CAP).map(|i| Session::new(keys(), Role::Joiner, &format!("J{i}"), "jason", t)));
+        let mut room = Room::new(s, t);
+        room.pump(t);
+        let k = keys();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut per = vec![[0f64; 3]; PARTY_CAP];
+        let steps = secs * 20;
+        for step in 0..steps {
+            let now = t + Duration::from_millis(50 * step);
+            let (players, peds, vehs) = town(step as f64 * 0.05);
+            for (i, p) in players.iter().enumerate() {
+                room.s[i].set_state(PlayerState { pos: *p, t: (step * 50) as u32, health: 200, outfit: 7, ..PlayerState::default() });
+            }
+            if step % 2 == 0 {
+                room.s[0].send_entities((step * 50) as u32, &peds, &vehs);
+            }
+            for _ in 0..4 {
+                let mut moved = false;
+                for i in 0..room.s.len() {
+                    room.s[i].tick(now);
+                    for (_, f) in room.s[i].take_out() {
+                        moved = true;
+                        let kind = k.open(&f[1..]).and_then(|p| decode(&p).ok()).map(|e| e.msg);
+                        let mirror = matches!(kind, Some(Msg::Peds(..) | Msg::Vehs(..))) || kind.as_ref().is_some_and(|m| format!("{m:?}").starts_with("Mirror") || format!("{m:?}").starts_with("Interest"));
+                        let player = matches!(kind, Some(Msg::States(_)));
+                        for j in 0..room.s.len() {
+                            if j == i || !(f[0] == BROADCAST || f[0] as usize == j) {
+                                continue;
+                            }
+                            if i == 0 {
+                                per[j][if mirror { 1 } else { 0 }] += (f.len() - 1) as f64 * f64::from(u8::from(mirror || player));
+                            } else {
+                                per[i][2] += (f.len() - 1) as f64;
+                            }
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            if mirror && (rng % 10_000) as f64 / 10_000.0 < loss {
+                                continue;
+                            }
+                            let mut g = vec![i as u8];
+                            g.extend_from_slice(&f[1..]);
+                            room.s[j].on_frame(&g, now);
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        for p in per.iter_mut() {
+            p.iter_mut().for_each(|b| *b /= secs as f64);
+        }
+        (per, room)
+    }
+
+    /// `cargo test --release --lib session::tests::bandwidth_report -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bandwidth_report() {
+        let (per, _) = party_traffic(20, 0.0);
+        for (j, p) in per.iter().enumerate().skip(1) {
+            println!("joiner {j}: host to it {:.0} B/s (player {:.0}, mirror {:.0}), from it {:.0} B/s", p[0] + p[1], p[0], p[1], p[2]);
+        }
+    }
+
+    #[test]
+    fn each_joiner_gets_only_its_interest_and_hears_what_left_it() {
+        let (per, mut room) = party_traffic(4, 0.0);
+        let (players, peds, vehs) = town(3.95);
+        let mut last = Vec::new();
+        for j in 1..PARTY_CAP {
+            let ev = room.s[j].take_events();
+            let near = |pos: [f32; 3], far: f32| dist(players[j], pos) < far;
+            for e in &ev {
+                match e {
+                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0).1[usize::from(p.id)].pos) < mirror::PED_FAR + 15.0), "joiner {j}: {v:?}"),
+                    Event::Vehs(_, v) => assert!(v.iter().all(|p| dist(players[j], p.pos) < mirror::VEH_FAR)),
+                    _ => {}
+                }
+            }
+            let Some(Event::Interest { peds: mp, vehs: mv }) = ev.iter().rev().find(|e| matches!(e, Event::Interest { .. })).cloned() else { panic!("joiner {j}: no interest") };
+            let want_p = peds.iter().filter(|p| near(p.pos, mirror::PED_FAR)).fold(0u64, |m, p| m | 1 << p.id);
+            let want_v = vehs.iter().filter(|v| near(v.pos, mirror::VEH_FAR)).fold(0u32, |m, v| m | 1 << v.id);
+            assert_eq!((mp, mv), (want_p, want_v), "joiner {j}");
+            last.push(mp);
+        }
+        assert!(last[0] & !((1 << 40) - 1) == 0 && last[3] & ((1 << 40) - 1) == 0, "a kilometre apart, nothing in common: {last:x?}");
+        assert!(per.iter().skip(1).all(|p| p[1] < 16_000.0), "{per:?}");
+        // a person near joiner 1 walks off a kilometre: joiner 1 is told it left, at the next snapshot
+        let mut peds = peds.clone();
+        let gone = peds.iter().position(|p| dist(players[1], p.pos) < 30.0).unwrap();
+        peds[gone].pos = [5000.0, 0.0, 30.0];
+        room.s[0].send_entities(4100, &peds, &vehs);
+        room.pump(Instant::now());
+        let ev = room.s[1].take_events();
+        let Some(Event::Interest { peds: mp, .. }) = ev.iter().rev().find(|e| matches!(e, Event::Interest { .. })) else { panic!("{ev:?}") };
+        assert_eq!(mp >> peds[gone].id & 1, 0);
     }
 
     /// Thousands of messages of every kind with odd values, sealed with the pass, from a joiner to

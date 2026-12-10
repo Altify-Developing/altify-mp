@@ -2002,6 +2002,18 @@ impl Worker {
                     m.driver = p.driver;
                 }
             }
+            Event::Interest { peds, vehs } => {
+                // what is still in our interest is still there, even if it did not move; the rest
+                // left it and goes now
+                let mask = crate::mirror::Mask { peds, vehs };
+                let out: Vec<(bool, u16)> = s.mirrors.keys().filter(|k| !mask.has(crate::mirror::Key { veh: k.0, id: k.1 })).copied().collect();
+                for k in out {
+                    if let Some(Mirror { puppet: Puppet::Live(e), .. }) = s.mirrors.remove(&k) {
+                        s.to_delete.push(e);
+                    }
+                }
+                s.mirrors.values_mut().for_each(|m| m.seen = now);
+            }
             Event::Request { slot, req: crate::proto::Request::SpawnCar { model, pos, heading } } => {
                 lines.push(format!("{} asked for a car", s.players.get(&slot).map_or("someone", |r| r.name.as_str())));
                 // a few waiting at most (each is a spawn on the worker)

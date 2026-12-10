@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod game;
 pub mod interp;
 pub mod lan;
+pub mod mirror;
 pub mod net;
 pub mod overlay;
 pub mod proto;

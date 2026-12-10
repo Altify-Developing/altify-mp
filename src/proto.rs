@@ -12,7 +12,9 @@ pub const MAGIC: [u8; 2] = *b"AM";
 /// 5: the pass keys come from a stronger Argon2id (crypto::KDF_MIB, salt v2), so a protocol 4
 /// player derives another host id from the same pass and the two never meet; the joiner's hello
 /// proves the pass before it takes a place; the host's hello carries its instance number.
-pub const VERSION: u8 = 5;
+/// 6: the mirrored world goes to each joiner as its own interest (what is near it), with a mask
+/// of what is in that interest, so what left it is removed at once.
+pub const VERSION: u8 = 6;
 /// The bit of a state's move byte that says "in the air".
 const AIR: u8 = 0x80;
 /// Counters of frames sent unreliably (states, the mirrored world) have this bit set: they are
@@ -181,6 +183,9 @@ pub enum Msg {
     Look { look: String },
     /// Host to all: the look of `slot`.
     LookOf { slot: u8, look: String },
+    /// Host to a joiner: the mirrored entities in its interest (a bit per stream id). Any other
+    /// mirror it has goes.
+    Interest { peds: u64, vehs: u32 },
 }
 
 /// Longest look text (sizes and up to 96 kits).
@@ -403,6 +408,11 @@ pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
             w.u8(*slot);
             w.str16(look, MAX_LOOK);
         }
+        Msg::Interest { peds, vehs } => {
+            w.u8(24);
+            w.u64(*peds);
+            w.u32(*vehs);
+        }
         Msg::HitYou { by, amount, weapon } => {
             w.u8(21);
             w.u8(*by);
@@ -608,6 +618,7 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
         19 => Msg::Bye,
         22 => Msg::Look { look: r.look()? },
         23 => Msg::LookOf { slot: r.slot()?, look: r.look()? },
+        24 => Msg::Interest { peds: r.u64()?, vehs: r.u32()? },
         20 | 21 => {
             let (slot, amount, weapon) = (r.slot()?, r.u16()?, r.u32()?);
             if amount == 0 || amount > MAX_HIT {
@@ -657,6 +668,7 @@ mod tests {
             Msg::HitYou { by: 3, amount: 1000, weapon: 0 },
             Msg::Look { look: format!("S=7444/5555;K={}", vec!["1a:2"; 96].join(",")) },
             Msg::LookOf { slot: 2, look: "K=".into() },
+            Msg::Interest { peds: 1 << 63 | 5, vehs: 1 << 31 },
         ]
     }
 
@@ -744,7 +756,7 @@ mod tests {
             if i % 2 == 0 && n >= 16 {
                 b[..2].copy_from_slice(&MAGIC);
                 b[2] = VERSION;
-                b[15] = (r.next() % 26) as u8;
+                b[15] = (r.next() % 27) as u8;
             }
             if let Ok(e) = decode(&b) {
                 // whatever parses must be exactly what its own encoding says

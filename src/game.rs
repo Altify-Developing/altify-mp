@@ -712,6 +712,10 @@ pub fn tick(h: &Host) {
             let at = crate::ws_api::v3(to_v3(&r));
             n(ADD_EXPLOSION, &[at[0], at[1], 7, f(2.0), 1, 0, f(1.0)]).is_some()
         });
+        // a moving car outruns its explosion (seen live): it is wrecked by hand as well
+        if let Some(c) = car {
+            n(SET_ENTITY_HEALTH, &[c[0], c[1], 0, 0, 0, 0, 0]);
+        }
         h.log(&format!("mpboom #{slot}: car {car:?}, exploded {res:?}"));
     }
     if let Some((slot, amount)) = s.test_hurt.take()
@@ -745,8 +749,10 @@ pub fn tick(h: &Host) {
             lost.push(e);
             r.puppet = Puppet::Failed(now);
         }
+        // a car destroyed in our world (shot, blown up) is a wreck its player is not driving: it
+        // goes, and a fresh copy is made like for a car the game took away
         if let Puppet::Live(c) = r.car
-            && !exists(c)
+            && (!exists(c) || h.native(GET_ENTITY_HEALTH, &c).is_ok_and(|x| x[0] as u32 == 0))
         {
             lost.push(c);
             r.car = Puppet::Failed(now);

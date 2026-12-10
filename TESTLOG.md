@@ -607,3 +607,77 @@ Round end (16:56): game closed unsaved (nosave blocked 6 saves in the last core 
 their `.user-backup` copies, the test settings file of the plugin removed, no bots, guards or samplers left. Installed:
 core = worldsmith `f7085b0`, `altify_mp.dll` from `48ee856` (hosting checked with 2 bots after the install). Backups:
 mods-custom\worldsmith_core.dll.bak-823963a and F:\gta6-work\altify_mp.dll.bak-8490370.
+
+## 2026-12-09, offline work after round 14 (no game run)
+
+Branches `mp2` (plugin) and `corefix2` (worldsmith core), not merged, not installed. Tests: plugin 53 unit and 6
+loopback (127.0.0.1 only); core 411.
+
+### Where puppet shots were lost (read from the code)
+
+1. **A shot the trainer did not take was counted off anyway.** `ped_shoot` answers 0 when 4 shots already wait for
+   that ped; the plugin had lowered `shots_due` before asking. Fixed: the shot stays owed and is asked for again
+   (`refused` in `/mpdebug`). Confidence that this lost shots: high (code), how many: needs the counters live.
+2. **The aiming task was given again right under the shots.** A standing puppet's aim was sent again when the firing
+   flag changed (so at the start and the end of every burst), when the point moved 1 m (at 40 m that is 1.4 degrees),
+   and every 700 ms. In the trainer every aim order and every move order of an aiming ped gives
+   TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD anew, and the shot command of the same batch ran in the same script frame
+   right after it. Round 12 and 13 found that a new aiming order pauses the task and that only an aiming ped fires.
+   Fixed on both sides: the plugin leaves the aim alone while shots are owed (again only past 6 m or 3 s, never for
+   the flag alone) and waits 250 ms after every aim order, not only the first; the trainer (core `c065b3b`) holds a
+   ped's shots until its aiming task has run 250 ms, one per batch, and drops a shot after 1.5 s without an aiming
+   task. Confidence that this is the main loss: medium to high; it fits "a third to a half" on a standing shooter.
+3. **Shots at a run were never ordered** (rule 0 lowers the weapon above 2.6 m/s and forgets the shots). By design
+   then; `armed_rule=1` below changes it.
+4. Not a loss: the counter in the state survives lost datagrams (the difference is taken, it wraps), tested.
+5. **Not explained by the code:** the neutral person at 0 shooting ticks, and round 14's 176 to 226 ticks for about
+   2,600 orders. Guesses to check live: the game's own rate of fire (two orders inside one weapon cycle make one
+   shot; `shot_gap_ms` tests it), the 3000 ms window of the shot command swallowing the orders that follow, and the
+   neutral model not really aiming (IS_PED_AIMING on the puppet was never sampled).
+
+### Armed puppets on the move: `armed_rule=1` (off by default, untested live)
+
+The weapon no longer decides how a puppet travels. Standing: up whenever the player aims. Moving: up only for a
+burst (the player fires or shots are owed), at any speed; down as the burst ends. A puppet 3.5 m behind lowers the
+weapon until within 0.8 m. After aiming it has 8 m of room for 4 s before it is put on the spot, and it closes a gap
+at its player's speed plus gap / 1.2 s (`chase`), instead of the step to a sprint at 3 m. Owed shots wait 0.8 s for
+the weapon. A standing puppet sent the last bit to its spot is turned once it is there.
+
+### Scenario emotes on puppets: static look at the start command (partial)
+
+TASK_START_SCENARIO_IN_PLACE_HASH (handler rva 0x44C85F0) only unpacks its cells and calls rva 0x5E528C0. That
+function, as far as it was read:
+- looks the scenario hash up (rva 0x4A56A0); an unknown hash returns without a word (confidence high);
+- returns silently too when the type's index falls in a second range of the type table (count at +0xC, a second
+  count at +0x9C of the table at rva 0xAB83D78): a class of scenario types this command refuses (confidence medium;
+  which class was not read, vehicle or group scenarios by the usual layout);
+- builds the scenario task, then resolves the ped handle. No test of "is the player", ped type or population type
+  was seen in this function (confidence medium: the callees were not read);
+- with the ped found it reads a thread or script id at ped + 0x9C and asks rva 0x4E238F0 about it; on yes the task
+  goes through an object at +0x650 of what that id resolves to, otherwise it is given to the ped directly
+  (rva 0x1A5F680, priority 0xB6). This is the same owner rule seen with tasks and weapons: who owns the ped decides
+  the path. Confidence medium.
+Reading: the likeliest causes on puppets are the type refusal (the twerk variants may be of the refused class, or
+need their type streamed in first) and the conditions inside the scenario task itself (model or sex clip sets),
+not a player only check. Not read: the task constructor (rva 0xA737D0) and the scenario type's condition data.
+
+### The crash with 7 story puppets: not analysed
+
+No time was left for the per-model data of the story characters. One finding from the trainer's code that touches
+it: body size slots for plugin peds were 6 while a full party has 7 puppets (now 8, core `b583d08`), and a ped going
+back to 1x undid the other peds' recorded pose writes from its own skeleton update (core `2588660`). Neither is
+proven to be the crash. The cap of 3 stays.
+
+### Live test plan (devcmd lines; settings in altify_mp.settings.txt before hosting)
+
+1. Shots, standing: bot `--script stand` with `BOT_AIM=10,0,0 BOT_FIRE=1`, 60 s, then `chat /mpdebug` and
+   `plugaim`. Expect `shots` near the bot's 135, `refused` small, `forgot` 0, and in `plugaim` "told to the game"
+   equal to "taken" minus "dropped". Compare `shooting` with round 14.
+2. The same with `shot_gap_ms=150` and `shot_gap_ms=300`: if `shooting` per order rises, the weapon's own rate
+   merges orders.
+3. `pnat 4A3021953243129D` (IS_PED_AIMING) while a Jason puppet and a neutral puppet stand aiming: does the neutral
+   one aim at all.
+4. `armed_rule=1`, `snap_log=1`, the soak load on the flat lot, 10 minutes: snaps per puppet against about 2 a
+   minute, and `forgot` against rule 0.
+5. Scenario: `pnat 1E5C6769E414BD3C h<scenario name> ...` then `pnat EDD6EAB0ADB4ABC9 h<scenario name> i0 i1 i0 f-1 i0`
+   on a female puppet, once with a scenario the player can start by `/e` and once with a twerk variant.

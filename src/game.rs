@@ -456,6 +456,16 @@ fn clock_ms(now: Instant) -> u32 {
 
 /// `snap_log=1` in the settings: every snap of a puppet on foot is logged with its numbers (testing).
 static SNAP_LOG: AtomicBool = AtomicBool::new(false);
+/// The in the air flag we last sent (logged when it changes, with `snap_log=1`).
+static OWN_AIR: AtomicBool = AtomicBool::new(false);
+
+/// Whether our player counts as off the ground: the game's own answer, or its origin more than
+/// AIR_OVER m over the ground of our world (a standing ped's origin is about 1 m up). No ground
+/// found: the game's answer alone.
+const AIR_OVER: f32 = 2.5;
+fn off_ground(native: bool, over: Option<f32>) -> bool {
+    native || over.is_some_and(|o| o > AIR_OVER)
+}
 /// `shot_gap_ms` in the settings (testing): how far apart a puppet fires its waiting shots.
 static SHOT_GAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PUPPET_SHOT_EVERY.as_millis() as u32);
 
@@ -661,7 +671,14 @@ pub fn tick(h: &Host) {
         let aim_at = if aim_at.iter().all(|c| c.is_finite() && c.abs() < 1.0e5) { aim_at } else { [0.0; 3] };
         // off the ground on foot (a jump, a fall, a climb, flying): the others carry our puppet at
         // our height then; otherwise it stands on the ground of their world
-        let air = veh.is_none() && n(IS_ENTITY_IN_AIR, &me).is_some_and(|r| r[0] & 0xff != 0);
+        // the game says "not in the air" for a player the trainer holds up (flight: seen live 24 m
+        // up), so the ground of our own world under the feet counts too
+        let native_air = n(IS_ENTITY_IN_AIR, &me).is_some_and(|r| r[0] & 0xff != 0);
+        let over = h.ground_z(pos[0], pos[1], pos[2]).map(|g| pos[2] - g);
+        let air = veh.is_none() && off_ground(native_air, over);
+        if SNAP_LOG.load(Ordering::Relaxed) && OWN_AIR.swap(air, Ordering::Relaxed) != air {
+            h.log(&format!("own state: in the air {air} (the game says {native_air}, {over:.1?} m over the ground)"));
+        }
         s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, air, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at, shots: s.shots, t: clock_ms(now) });
     }
     // /skin by name: the probe ped's model key
@@ -2667,6 +2684,14 @@ mod tests {
 
     fn armed(speed: f32, aim: u8) -> PlayerState {
         PlayerState { pos: [0.0; 3], heading: 0.0, vel: [speed, 0.0, 0.0], mv: Move::from_speed(speed), air: false, anim: 0, health: 200, weapon: 0x1234, vehicle: 0, outfit: 0, ride: 0, seat: -1, aim, aim_at: [10.0, 0.0, 0.0], shots: 0, t: 0 }
+    }
+
+    #[test]
+    fn a_player_held_up_counts_as_in_the_air() {
+        assert!(off_ground(true, None) && off_ground(true, Some(1.0)), "the game's answer stands");
+        assert!(!off_ground(false, Some(1.0)) && !off_ground(false, Some(2.0)), "standing and on stairs");
+        assert!(off_ground(false, Some(24.4)), "trainer flight: the game says no");
+        assert!(!off_ground(false, None), "no ground found: the game's answer alone");
     }
 
     #[test]

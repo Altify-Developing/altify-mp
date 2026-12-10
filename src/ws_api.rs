@@ -420,6 +420,17 @@ impl Host {
         collect(|s, c| unsafe { (self.a().font)(self.h(), s, c) })
     }
     pub fn ground_z(&self, x: f32, y: f32, from_z: f32) -> Option<f32> {
+        if self.on_script_thread() {
+            // the trainer's probe waits for the script thread and refuses to be called on it
+            // (round 17: every answer on the plugin's tick was "none"); there the game's own
+            // ground command is asked directly, as the trainer does
+            const GET_GROUND_Z_FOR_3D_COORD: u64 = 0x9CE6_1954_D5D6_3565;
+            let at = v3([x, y, from_z]);
+            let (mut z, mut normal) = (0u64, [0u64; 4]);
+            let hit = self.native(GET_GROUND_Z_FOR_3D_COORD, &[at[0], at[1], &raw mut z as u64, normal.as_mut_ptr() as u64]).ok()?[0] & 0xff != 0;
+            let z = f32::from_bits(z as u32);
+            return (hit && z.is_finite()).then_some(z);
+        }
         let mut z = 0.0;
         (unsafe { (self.a().ground_z)(self.h(), x, y, from_z, &mut z) } == OK).then_some(z)
     }

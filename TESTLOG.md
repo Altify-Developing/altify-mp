@@ -934,3 +934,44 @@ Round end (23:43): game closed unsaved (nosave on), settings.ini and options.ini
 copies, `plugins\altify_mp.settings.txt` removed, no bots, guards or watchers left. Installed: core `083395b`,
 `altify_mp.dll` = main (protocol 4 with the new neutral model). Backup of the protocol 3 plugin:
 F:\gta6-work\altify_mp.dll.bak-9beedd1; the protocol 3 bot: F:\gta6-work\round17\altify-mp-bot-v3.exe.
+
+## 2026-12-09, round 18: the ground fix of `mp5` live (23:49 to 00:05)
+
+Core: worldsmith `083395b`, unchanged. Plugin: `mp5` `601a6c8`, installed before the plugins loaded. One launch, window
+minimized, so no pictures: everything is from the counters and the log. Bots from `F:\gta6-work\altify-mp-bot.exe`
+(protocol 4, the build of round 17: `mp5` changes only `game.rs` and `ws_api.rs`), `--local`. Logs and scripts:
+F:\gta6-work\round18 (soak.sh, fly.sh, mp-slope.txt, slope-snaps.txt, fly.log, bot-*.log).
+
+### Slope soak (23:52 to 23:58, 360 s, `snap_log=1`)
+
+The same load as round 17 (7 person bots, 60 ms each way, 30 ms jitter, 3 % loss, rifle, aim, fire, dying) at
+-7333, 1791.
+
+- No crash, no bot lost, `last err 0`, `lost 0`, 7 of 7 puppets live at every sample.
+- Snaps per puppet at 360 s: 9, 8, 14, 13, 20, 11, 12 (87; 90 snap lines). At 240 s: 6, 6, 11, 8, 15, 8, 8 (62);
+  round 17 had 36, 9, 26, 18, 7, 7, 9 (112) at 240 s. About half.
+- **No `dz -30` snap, no snap for height alone** (round 17: 26 of 212). All 90 are distance snaps (4.0 or 6.8 m
+  behind). The largest height difference in a snap line is 8.0 m; 41 at the same height (within 1.5 m), 14 with the
+  puppet below its spot, 35 above. No puppet fell out of the world.
+- **The ground is asked now.** The `put at` heights run from 2.08 to 14.95 and none of the 90 is the bots' 7.02
+  (round 17: all 212). So `ground_z` answers on the script thread and a snapped puppet is stood on our hillside.
+- `height blends 0` on all seven: nobody was in the air.
+
+### One flying bot (`BOT_FLY=6,20`, circle, 66 s)
+
+3 flights, 3 height blends, 0 snaps, `walk pace 1` at all three samples, worst error 0.94, 1.20, 1.47 m. At the
+samples the puppet stood at 13.10, 13.05 and 12.98 with the bot at 11.95, 11.91 and 11.86 and the ground there at
+about 7: it is held in the air and does not fall through. Blend lines as in round 17
+(`height blend: 0.7 m behind, dz -1.5, in the air true`).
+
+### Not done
+
+A host in noclip seen from a bot (the `own state: in the air` line never came up: the host stood on the ground the
+whole round), a puppet on a bridge or a second floor, stairs, swimming, the jump.
+
+### Result
+
+Better than `da4dc44` on both counts, so `mp5` is main now (fast forward). Round end (00:00): game closed unsaved
+(nosave on, 3 saves blocked), settings.ini and options.ini equal to their `.user-backup` copies,
+`plugins\altify_mp.settings.txt` removed, no bots, guards or watchers left. Installed: core `083395b`,
+`altify_mp.dll` = main `601a6c8` plus this log. Backup of the round 17 plugin: F:\gta6-work\altify_mp.dll.bak-da4dc44.

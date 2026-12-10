@@ -3,6 +3,11 @@
 The checklist for one release. Replace `0.1.0` with the version you release. The remote `origin`
 is `Altify-Developing/altify-mp`.
 
+Commands below use `$env:RELEASE_WORK`: the maintainer's release folder, which holds
+`tools\licences-report.py` (the script that writes THIRD-PARTY.md from `cargo metadata` and
+`cargo tree`) and the worktrees of the four repositories. Set it first, for example
+`$env:RELEASE_WORK = "D:\release"`.
+
 ## 1. Live checks that must pass first
 
 Use the DLL CI or `cargo build --release --locked` made from the commit you will tag, and the
@@ -38,7 +43,7 @@ git switch release-prep            # or the branch you release from
 cargo test --release --locked      # the network tests bind 127.0.0.1 only
 cargo build --release --locked
 cargo clippy --release --locked
-python F:\gta6-work\tools\licences-report.py . THIRD-PARTY.md "Altify MP"
+python $env:RELEASE_WORK\tools\licences-report.py . THIRD-PARTY.md "Altify MP"
 git status                         # THIRD-PARTY.md must be unchanged, or commit the new list
 ```
 
@@ -78,8 +83,8 @@ release with `altify_mp.dll` and `SHA-256SUMS.txt`.
 gh run list -R Altify-Developing/altify-mp --workflow build.yml --limit 3
 gh run watch -R Altify-Developing/altify-mp <run id>
 gh release view v0.1.0 -R Altify-Developing/altify-mp
-gh release download v0.1.0 -R Altify-Developing/altify-mp -D F:\gta6-work\rel-check-mp
-certutil -hashfile F:\gta6-work\rel-check-mp\altify_mp.dll SHA256
+gh release download v0.1.0 -R Altify-Developing/altify-mp -D $env:RELEASE_WORK\rel-check-mp
+certutil -hashfile $env:RELEASE_WORK\rel-check-mp\altify_mp.dll SHA256
 gh release edit v0.1.0 -R Altify-Developing/altify-mp --draft=false --latest
 ```
 

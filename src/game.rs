@@ -115,7 +115,7 @@ const CHASE_IN: f32 = 1.2;
 const CHASE_MAX: f32 = 6.5;
 const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
 const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
-const EXPLODE_VEHICLE: u64 = 0xBA71_116A_DF5B_514C;
+const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
 /// How long a puppet is left to get out of a car before it is steered again.
 const LEAVE_FOR: Duration = Duration::from_millis(2500);
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
@@ -275,6 +275,8 @@ pub struct Shared {
     pub found_by: &'static str,
     pub own: Option<PlayerState>,
     pub own_ped: [u64; 2],
+    /// What our in the air flag was made of, last tick: (sent, the game's answer, m over our ground).
+    own_air: (bool, bool, Option<f32>),
     /// The model key we started with (the default character), for "jason".
     pub own_model_key: u64,
     pub in_vehicle: bool,
@@ -692,6 +694,7 @@ pub fn tick(h: &Host) {
         let native_air = n(IS_ENTITY_IN_AIR, &me).is_some_and(|r| r[0] & 0xff != 0);
         let over = h.ground_z(pos[0], pos[1], pos[2]).map(|g| pos[2] - g);
         let air = veh.is_none() && off_ground(native_air, over);
+        s.own_air = (air, native_air, over);
         if SNAP_LOG.load(Ordering::Relaxed) && OWN_AIR.swap(air, Ordering::Relaxed) != air {
             h.log(&format!("own state: in the air {air} (the game says {native_air}, {over:.1?} m over the ground)"));
         }
@@ -704,7 +707,11 @@ pub fn tick(h: &Host) {
     cam_tick(h, s);
     if let Some(slot) = s.test_boom.take() {
         let car = if slot == 0 { Some(s.own_vehicle).filter(|v| v[0] != 0) } else if let Some(Puppet::Live(c)) = s.players.get(&slot).map(|r| r.car) { Some(c) } else { None };
-        let res = car.map(|c| n(EXPLODE_VEHICLE, &[c[0], c[1], 1, 0]).is_some());
+        // EXPLODE_VEHICLE is not a native of this game (round 19): an explosion at the car
+        let res = car.and_then(|c| n(GET_ENTITY_COORDS, &[c[0], c[1], 0])).map(|r| {
+            let at = crate::ws_api::v3(to_v3(&r));
+            n(ADD_EXPLOSION, &[at[0], at[1], 7, f(2.0), 1, 0, f(1.0)]).is_some()
+        });
         h.log(&format!("mpboom #{slot}: car {car:?}, exploded {res:?}"));
     }
     if let Some((slot, amount)) = s.test_hurt.take()
@@ -2358,7 +2365,7 @@ fn ratio(m: (f32, f32)) -> f32 {
 
 pub fn debug_text() -> String {
     with(|s| {
-        let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
+        let mut out = format!("own {:?} air {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own_air, s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
             out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} pace kept walk {:.2} run {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, ratio(r.walk.paced_by[0]), ratio(r.walk.paced_by[1]), r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));

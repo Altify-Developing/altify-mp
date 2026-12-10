@@ -100,6 +100,19 @@ const AIM_RETASK: Duration = Duration::from_millis(1500);
 const AIM_CLOSE: f32 = 0.8;
 /// A puppet that just raised its weapon shoots this long after (the aim task has to be running).
 const AIM_SETTLE: Duration = Duration::from_millis(250);
+/// `armed_rule=1` (settings): how an armed puppet moves. See `aim_wanted`.
+/// With it a puppet that aims or fires on the move may fall this far (m) behind before it lowers
+/// its weapon to catch up, gets this much room (m) before it is put on the spot, for this long
+/// after it last aimed, and shots wait this long for the weapon to come up again.
+const AIM_BEHIND_RUN: f32 = 3.5;
+const AIM_ROOM: f32 = 8.0;
+const AIM_ROOM_FOR: Duration = Duration::from_secs(4);
+const SHOT_WAIT: Duration = Duration::from_millis(800);
+/// Speed matched catch up (`armed_rule=1`): a puppet more than CHASE_FROM m behind moves at its
+/// player's speed plus what closes the rest of the gap in CHASE_IN s, at most CHASE_MAX m/s.
+const CHASE_FROM: f32 = 0.5;
+const CHASE_IN: f32 = 1.2;
+const CHASE_MAX: f32 = 6.5;
 const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
 /// How long a puppet is left to get out of a car before it is steered again.
 const LEAVE_FOR: Duration = Duration::from_millis(2500);
@@ -150,6 +163,8 @@ pub struct Remote {
     /// Shots the trainer did not take yet (asked again), and shots given up (the weapon was down).
     pub shots_refused: u32,
     pub shots_forgot: u32,
+    /// When the player's shot count last went up (`armed_rule=1`: shots wait SHOT_WAIT for the weapon).
+    shots_noted: Option<Instant>,
     pub seen_shooting: u32,
     pub seen_bullets: u32,
     /// The vehicle puppet's last placed spot and time, and since the last /mpdebug the worst
@@ -219,6 +234,10 @@ pub struct Walk {
     /// keeps the run's room for a few seconds after its player stopped.
     peak: f32,
     peak_at: Option<Instant>,
+    /// `armed_rule=1`: when it last had its weapon up (it keeps AIM_ROOM for a while after), and
+    /// whether a standing puppet was sent the last bit to its spot (it is turned once there).
+    aimed: Option<Instant>,
+    closing: bool,
 }
 
 #[derive(Default)]
@@ -424,6 +443,17 @@ fn clock_ms(now: Instant) -> u32 {
 static SNAP_LOG: AtomicBool = AtomicBool::new(false);
 /// `shot_gap_ms` in the settings (testing): how far apart a puppet fires its waiting shots.
 static SHOT_GAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PUPPET_SHOT_EVERY.as_millis() as u32);
+
+/// `armed_rule` in the settings: 0 the round 13 rule, 1 run and raise (see `aim_wanted`).
+static ARMED_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn armed_rule() -> u8 {
+    ARMED_RULE.load(Ordering::Relaxed)
+}
+
+fn armed_rule_setting(v: Option<&str>) -> u8 {
+    u8::from(v.is_some_and(|v| v.trim() == "1"))
+}
 
 fn shot_gap() -> Duration {
     Duration::from_millis(u64::from(SHOT_GAP_MS.load(Ordering::Relaxed)))
@@ -717,7 +747,7 @@ pub fn tick(h: &Host) {
             } else {
                 r.leaving = None;
                 // the shots first: the aim below is not given again under a shot that waits
-                count_shots(r);
+                count_shots(r, now);
                 aim_puppet(h, e, r, now);
                 shoot_puppet(h, e, r, now);
                 if r.aim_applied.is_some() {
@@ -726,7 +756,7 @@ pub fn tick(h: &Host) {
                     r.seen_bullets += u32::from(n(IS_BULLET_IN_AREA, &[at[0], at[1], f(12.0), 0]).is_some_and(|x| x[0] & 0xff != 0));
                 }
                 let first = !r.walk.settled;
-                match steer(h, e, &r.track, t, &mut r.walk, now, r.aim_applied.is_some()) {
+                match steer(h, e, &r.track, t, &mut r.walk, now, r.aim_applied.is_some(), armed_rule()) {
                     OK => s.placed.0 += 1,
                     err => s.placed.1 = err,
                 }
@@ -765,7 +795,7 @@ pub fn tick(h: &Host) {
                         h.place_entity(e, sp.pos, sp.heading, Some(sp.vel));
                     }
                 } else if !m.seated {
-                    steer(h, e, &m.track, t, &mut m.walk, now, false);
+                    steer(h, e, &m.track, t, &mut m.walk, now, false, 0);
                 }
             }
             if let Some((hh, mm, ss, w)) = s.world
@@ -804,12 +834,11 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     // aiming walk is slow, and it would fall behind until it had to be put on the spot)
     // (behind: the weapon stays down until the gap is closed, not just under the limit again,
     // or the puppet would switch between the two walks all the time and get nowhere)
-    r.catching_up = r.walk.error > if r.catching_up { AIM_CLOSE } else { AIM_MAX_BEHIND };
-    let running = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_MAX_SPEED) || r.catching_up;
+    let rule = armed_rule();
+    r.catching_up = fell_behind(rule, r.catching_up, r.walk.error);
     // on the move the weapon comes up only to fire: the game's aiming walk is far slower than a
     // player's (it pauses at every new order), so a puppet that kept it up would trail its player
-    let moving = r.last.is_some_and(|l| l.vel[0].hypot(l.vel[1]) > AIM_STAND_SPEED);
-    let want = r.last.filter(|l| l.aim != 0 && l.weapon != 0 && !running && (!moving || l.aim == 2)).map(|l| (l.aim_at, l.aim == 2));
+    let want = r.last.filter(|l| aim_wanted(rule, l, r.catching_up, r.shots_due)).map(|l| (l.aim_at, l.aim == 2));
     let firing = r.shots_due > 0 || r.shot_last.is_some_and(|at| now.duration_since(at) < FIRE_POSE);
     let again = match (want, r.aim_applied) {
         (None, None) => false,
@@ -839,6 +868,34 @@ fn aim_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     }
 }
 
+/// Whether a puppet that fell behind while aiming keeps its weapon down: from `AIM_MAX_BEHIND` m
+/// behind (`armed_rule=1`: AIM_BEHIND_RUN, it has more room and catches up faster) until it is
+/// within AIM_CLOSE again, not just under the limit, or it would switch between the two walks
+/// all the time and get nowhere.
+fn fell_behind(rule: u8, was: bool, error: f32) -> bool {
+    error > if was { AIM_CLOSE } else if rule == 0 { AIM_MAX_BEHIND } else { AIM_BEHIND_RUN }
+}
+
+/// Whether a puppet has its weapon up, from its player's last state.
+///
+/// Rule 0 (round 13): never at a run (over AIM_MAX_SPEED) or while catching up; on the move only
+/// to fire. A player who fired at a run had a puppet that never fired, and a walking one that
+/// fired trailed (the aiming walk is slow) until it was put on the spot.
+///
+/// Rule 1, run and raise: the weapon never decides how a puppet travels. Standing, it is up
+/// whenever the player aims. On the move it comes up only for a burst (the player fires, or shots
+/// are still owed), at any speed, and goes down again as the burst ends; the puppet then closes
+/// the gap at a matched speed (`chase`) with AIM_ROOM to do it in. Only a puppet that has fallen
+/// AIM_BEHIND_RUN behind lowers its weapon in the middle of a burst.
+fn aim_wanted(rule: u8, l: &PlayerState, catching_up: bool, shots_due: u8) -> bool {
+    let speed = l.vel[0].hypot(l.vel[1]);
+    let moving = speed > AIM_STAND_SPEED;
+    if l.aim == 0 || l.weapon == 0 || catching_up {
+        return false;
+    }
+    if rule == 0 { speed <= AIM_MAX_SPEED && (!moving || l.aim == 2) } else { !moving || l.aim == 2 || shots_due > 0 }
+}
+
 /// Whether a standing puppet's aim is given again: its point moved `moved` m since the aim was
 /// last given, `since` ago. The firing flag alone is no reason (the aiming task ignores it, and
 /// it flips at the start and the end of every burst), and while shots wait the aim is left alone
@@ -859,9 +916,13 @@ fn shots_owed(due: u8, seen: Option<u8>, now_count: u8) -> u8 {
 }
 
 /// Script thread: counts the shots the player fired since the last state we looked at.
-fn count_shots(r: &mut Remote) {
+fn count_shots(r: &mut Remote, now: Instant) {
     let Some(l) = r.last else { return };
-    r.shots_due = shots_owed(r.shots_due, r.shots_seen, l.shots);
+    let due = shots_owed(r.shots_due, r.shots_seen, l.shots);
+    if due > r.shots_due {
+        r.shots_noted = Some(now);
+    }
+    r.shots_due = due;
     r.shots_seen = Some(l.shots);
 }
 
@@ -879,11 +940,13 @@ enum ShotStep {
 /// player is armed; `raised`, `given`: since the weapon first came up and since the aim was last
 /// given. The aiming task has to be running before it can fire, after every aiming order and not
 /// only the first.
-fn shot_step(due: u8, since_shot: Option<Duration>, gap: Duration, aiming: bool, raised: Option<Duration>, given: Option<Duration>) -> ShotStep {
+/// `keep`: how long owed shots wait for a weapon that is down (`armed_rule=1`: it comes up for
+/// the burst a moment after the shots arrive; rule 0: no wait).
+fn shot_step(due: u8, since_shot: Option<Duration>, gap: Duration, aiming: bool, raised: Option<Duration>, given: Option<Duration>, noted: Option<Duration>, keep: Duration) -> ShotStep {
     if due == 0 || since_shot.is_some_and(|d| d < gap) {
         ShotStep::Wait
     } else if !aiming {
-        ShotStep::Forget
+        if noted.is_some_and(|d| d < keep) { ShotStep::Wait } else { ShotStep::Forget }
     } else if raised.is_none_or(|d| d < AIM_SETTLE) || given.is_none_or(|d| d < AIM_SETTLE) {
         ShotStep::Wait
     } else {
@@ -899,7 +962,8 @@ fn shoot_puppet(h: &Host, e: [u64; 2], r: &mut Remote, now: Instant) {
     let Some(l) = r.last else { return };
     let ago = |at: Option<Instant>| at.map(|at| now.duration_since(at));
     let aim = r.aim_applied.filter(|_| l.weapon != 0);
-    match shot_step(r.shots_due, ago(r.shot_last), shot_gap(), aim.is_some(), ago(r.aim_since), ago(r.aim_at)) {
+    let keep = if armed_rule() == 0 { Duration::ZERO } else { SHOT_WAIT };
+    match shot_step(r.shots_due, ago(r.shot_last), shot_gap(), aim.is_some(), ago(r.aim_since), ago(r.aim_at), ago(r.shots_noted), keep) {
         ShotStep::Wait => {}
         ShotStep::Forget => {
             r.shots_forgot += u32::from(r.shots_due);
@@ -950,6 +1014,34 @@ pub fn pace_of(speed: f32) -> (u8, f32) {
     }
 }
 
+/// The move blend ratio for a ground speed (m/s), continuous: 1 walks about 1.4 m/s, 2 runs about
+/// 4 m/s, 3 sprints about 6.5 m/s (the figures `pace_of` goes by).
+pub fn blend_for(v: f32) -> f32 {
+    match v {
+        v if v <= 1.4 => (v / 1.4).max(0.6),
+        v if v <= 4.0 => 1.0 + (v - 1.4) / 2.6,
+        v => (2.0 + (v - 4.0) / 2.5).min(3.0),
+    }
+}
+
+/// Speed matched catch up (`armed_rule=1`): the pace and blend for a puppet `err` m behind a
+/// player moving at `speed` m/s. It travels at the player's speed plus what closes the gap in
+/// CHASE_IN s, so a small gap is a slightly brisker walk and a large one a run, without the step
+/// from "a little faster" to "sprint" at 3 m that `catch_up` has.
+pub fn chase(speed: f32, err: f32) -> (u8, f32) {
+    let v = (speed + (err - CHASE_FROM).max(0.0) / CHASE_IN).min(CHASE_MAX.max(speed));
+    (pace_of(v).0.max(1), blend_for(v))
+}
+
+/// How far behind (m) a puppet on foot may be before it is put on the spot. `armed_rule=1`: a
+/// puppet that had its weapon up lately gets at least AIM_ROOM (lowering the weapon and getting
+/// back up to speed takes a moment; being a few metres behind for that moment is not seen, a
+/// puppet jumping onto its spot is).
+pub fn snap_room(rule: u8, peak: f32, aimed_lately: bool) -> f32 {
+    let room = snap_at(peak);
+    if rule != 0 && aimed_lately { room.max(AIM_ROOM) } else { room }
+}
+
 /// The blend with the catch-up for being `err` m behind (soft correction).
 pub fn catch_up(blend: f32, err: f32) -> f32 {
     // far behind: a sprint, whatever the player's own pace
@@ -966,7 +1058,7 @@ pub fn catch_up(blend: f32, err: f32) -> f32 {
 /// collision, its own walk and idle animations); we give it a go-to task toward where the remote
 /// is heading, at the remote's pace, and turn it to the remote's heading when idle. Only when it
 /// is more than SNAP_AT behind (a teleport, a lag spike) is it put on the spot.
-fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant, aiming: bool) -> i32 {
+fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant, aiming: bool, rule: u8) -> i32 {
     let n = |id: u64, a: &[u64]| h.native(id, a).ok();
     let Some(p) = track.at(t) else { return OK };
     let Some(cur) = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)) else { return ERR_NO_NATIVE };
@@ -989,26 +1081,33 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
         w.peak = speed;
         w.peak_at = Some(now);
     }
-    if err > snap_at(w.peak) || (cur[2] - p.pos[2]).abs() > 4.0 {
+    if aiming {
+        w.aimed = Some(now);
+    }
+    let room = snap_room(rule, w.peak, w.aimed.is_some_and(|at| now.duration_since(at) < AIM_ROOM_FOR));
+    if err > room || (cur[2] - p.pos[2]).abs() > 4.0 {
         w.snaps += 1;
         if SNAP_LOG.load(Ordering::Relaxed) {
-            h.log(&format!("snap: {err:.1} m behind (limit {:.1}), dz {:.1}, target speed {speed:.1}, pace {}, tasked {:?} ms ago, delay {:.0} ms", snap_at(w.peak), cur[2] - p.pos[2], w.pace, w.tasked.map(|t| now.duration_since(t).as_millis()), track.delay() * 1000.0));
+            h.log(&format!("snap: {err:.1} m behind (limit {room:.1}), dz {:.1}, target speed {speed:.1}, pace {}, tasked {:?} ms ago, delay {:.0} ms, aiming {aiming}, rule {rule}", cur[2] - p.pos[2], w.pace, w.tasked.map(|t| now.duration_since(t).as_millis()), track.delay() * 1000.0));
         }
         w.tasked = None;
         // the remote's own z (it reports where it stands); gravity settles the rest
         return h.place_entity(e, p.pos, p.heading, Some(p.vel));
     }
     let (pace, blend) = pace_of(speed);
-    let blend = catch_up(blend, err);
+    let (pace, blend) = if rule != 0 && pace != 0 { chase(speed, err) } else { (pace, catch_up(blend, err)) };
     if pace == 0 {
         // standing: let it idle, facing the remote's way
         let turned = |hd: f32| ((p.heading - hd + 540.0).rem_euclid(360.0) - 180.0).abs() > 10.0;
-        if w.pace != 0 || w.idle_heading.is_none_or(turned) {
+        // (rule 1) sent the last bit to its spot and there now: stood and turned once more
+        let arrived = rule != 0 && w.closing && err <= 0.6;
+        if w.pace != 0 || w.idle_heading.is_none_or(turned) || arrived {
             w.pace = 0;
             w.idle_heading = Some(p.heading);
+            w.closing = err > 0.6;
             if err > 0.6 {
-                // a little short of the spot: a short walk there first
-                h.ped_move(e, p.pos, 1.0, p.heading);
+                // short of the spot: there first (rule 1: at the speed that closes the gap)
+                h.ped_move(e, p.pos, if rule != 0 { chase(0.0, err).1 } else { 1.0 }, p.heading);
             } else {
                 h.ped_move(e, p.pos, 0.0, p.heading);
             }
@@ -1016,6 +1115,7 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
         }
         return OK;
     }
+    w.closing = false;
     if w.pace == pace && w.tasked.is_some_and(|at| now.duration_since(at) < if aiming { AIM_RETASK } else { RETASK }) {
         return OK;
     }
@@ -1415,6 +1515,7 @@ impl Worker {
         JOINED.store(role == Role::Joiner, Ordering::Relaxed);
         SNAP_LOG.store(h.setting("snap_log").is_some_and(|v| v.trim() == "1"), Ordering::Relaxed);
         SHOT_GAP_MS.store(shot_gap_setting(h.setting("shot_gap_ms").as_deref()), Ordering::Relaxed);
+        ARMED_RULE.store(armed_rule_setting(h.setting("armed_rule").as_deref()), Ordering::Relaxed);
         with(|s| {
             s.role = Some(role);
             s.my_name = name;
@@ -1506,7 +1607,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, shots_noted: None, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));
@@ -2021,15 +2122,90 @@ mod tests {
         let ms = Duration::from_millis;
         let gap = PUPPET_SHOT_EVERY;
         let ready = Some(ms(1000));
+        let z = Duration::ZERO;
         // nothing owed, or the last shot was a moment ago
-        assert_eq!(shot_step(0, None, gap, true, ready, ready), ShotStep::Wait);
-        assert_eq!(shot_step(3, Some(ms(20)), gap, true, ready, ready), ShotStep::Wait);
+        assert_eq!(shot_step(0, None, gap, true, ready, ready, None, z), ShotStep::Wait);
+        assert_eq!(shot_step(3, Some(ms(20)), gap, true, ready, ready, None, z), ShotStep::Wait);
         // the weapon just came up, or the aim was just given again: the shot waits, it is not lost
-        assert_eq!(shot_step(3, None, gap, true, Some(ms(100)), Some(ms(100))), ShotStep::Wait);
-        assert_eq!(shot_step(3, None, gap, true, ready, Some(ms(100))), ShotStep::Wait, "an aim given again starts the task over");
-        assert_eq!(shot_step(3, Some(gap), gap, true, ready, Some(AIM_SETTLE)), ShotStep::Fire);
+        assert_eq!(shot_step(3, None, gap, true, Some(ms(100)), Some(ms(100)), None, z), ShotStep::Wait);
+        assert_eq!(shot_step(3, None, gap, true, ready, Some(ms(100)), None, z), ShotStep::Wait, "an aim given again starts the task over");
+        assert_eq!(shot_step(3, Some(gap), gap, true, ready, Some(AIM_SETTLE), None, z), ShotStep::Fire);
         // not aiming: given up
-        assert_eq!(shot_step(3, None, gap, false, None, None), ShotStep::Forget);
+        assert_eq!(shot_step(3, None, gap, false, None, None, Some(ms(10)), z), ShotStep::Forget);
+        // run and raise: the weapon comes up for the burst, the shots wait for it a moment
+        assert_eq!(shot_step(3, None, gap, false, None, None, Some(ms(10)), SHOT_WAIT), ShotStep::Wait);
+        assert_eq!(shot_step(3, None, gap, false, None, None, Some(SHOT_WAIT), SHOT_WAIT), ShotStep::Forget);
+    }
+
+    fn armed(speed: f32, aim: u8) -> PlayerState {
+        PlayerState { pos: [0.0; 3], heading: 0.0, vel: [speed, 0.0, 0.0], mv: Move::from_speed(speed), anim: 0, health: 200, weapon: 0x1234, vehicle: 0, outfit: 0, ride: 0, seat: -1, aim, aim_at: [10.0, 0.0, 0.0], shots: 0, t: 0 }
+    }
+
+    #[test]
+    fn the_round_13_rule_is_unchanged() {
+        // standing: up whenever the player aims; walking: only to fire; running: never
+        assert!(aim_wanted(0, &armed(0.0, 1), false, 0));
+        assert!(!aim_wanted(0, &armed(1.4, 1), false, 0));
+        assert!(aim_wanted(0, &armed(1.4, 2), false, 0));
+        assert!(!aim_wanted(0, &armed(4.5, 2), false, 3), "a run: the shots were given up");
+        assert!(!aim_wanted(0, &armed(0.0, 1), true, 0), "catching up");
+        assert!(!aim_wanted(0, &armed(0.0, 0), false, 0) && !aim_wanted(0, &PlayerState { weapon: 0, ..armed(0.0, 2) }, false, 0));
+        assert!(!fell_behind(0, false, 2.4) && fell_behind(0, false, 2.6));
+        assert!(fell_behind(0, true, 1.0) && !fell_behind(0, true, 0.7), "down until the gap is closed");
+        assert_eq!(snap_room(0, 1.4, true), SNAP_AT, "no extra room");
+        assert_eq!(armed_rule_setting(None), 0);
+        assert_eq!(armed_rule_setting(Some("on")), 0);
+    }
+
+    #[test]
+    fn run_and_raise_fires_at_any_speed_and_travels_like_an_unarmed_puppet() {
+        assert_eq!(armed_rule_setting(Some(" 1 ")), 1);
+        // standing: as before
+        assert!(aim_wanted(1, &armed(0.0, 1), false, 0));
+        // on the move the weapon stays down while the player only aims
+        assert!(!aim_wanted(1, &armed(1.4, 1), false, 0));
+        assert!(!aim_wanted(1, &armed(4.5, 1), false, 0));
+        // and comes up for a burst, at a walk and at a run, while shots are owed too
+        assert!(aim_wanted(1, &armed(1.4, 2), false, 0));
+        assert!(aim_wanted(1, &armed(4.5, 2), false, 0), "a run no longer loses the shots");
+        assert!(aim_wanted(1, &armed(4.5, 1), false, 2), "the last shots of a burst");
+        // never unarmed, never without an aim point, not while catching up
+        assert!(!aim_wanted(1, &PlayerState { weapon: 0, ..armed(0.0, 2) }, false, 3));
+        assert!(!aim_wanted(1, &armed(4.5, 0), false, 3));
+        assert!(!aim_wanted(1, &armed(1.4, 2), true, 3));
+        // it may trail further before the weapon goes down, and has the room to close the gap
+        assert!(!fell_behind(1, false, 3.0) && fell_behind(1, false, AIM_BEHIND_RUN + 0.1));
+        assert!(fell_behind(1, true, 1.0) && !fell_behind(1, true, 0.7));
+        assert_eq!(snap_room(1, 1.4, true), AIM_ROOM);
+        assert_eq!(snap_room(1, 1.4, false), SNAP_AT, "only after aiming");
+        assert_eq!(snap_room(1, 8.0, true), 12.0, "a sprint's own room is more");
+        assert!(AIM_BEHIND_RUN + 2.0 < AIM_ROOM, "room left to lower the weapon and start running");
+    }
+
+    #[test]
+    fn catch_up_matches_the_players_speed() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        // the blend follows the speed without steps
+        assert!(near(blend_for(1.4), 1.0) && near(blend_for(4.0), 2.0) && near(blend_for(6.5), 3.0));
+        assert!(near(blend_for(0.2), 0.6) && near(blend_for(20.0), 3.0));
+        let mut last = blend_for(0.0);
+        for k in 0..=70 {
+            let b = blend_for(k as f32 * 0.1);
+            assert!(b >= last - 1e-4 && b - last < 0.08, "{k}: {last} -> {b}");
+            last = b;
+        }
+        // on the spot: the player's own pace
+        assert_eq!(chase(1.4, 0.0), (1, blend_for(1.4)));
+        assert_eq!(chase(4.5, 0.3), (2, blend_for(4.5)));
+        // behind: faster by what closes the gap in CHASE_IN s
+        let (pace, blend) = chase(1.4, 3.5);
+        assert!(pace == 2 && near(blend, blend_for(1.4 + 3.0 / CHASE_IN)), "a walker 3.5 m behind runs: {pace} {blend}");
+        assert!(chase(1.4, 1.0).1 > blend_for(1.4) && chase(1.4, 1.0).1 < 1.3, "a small gap is a slightly brisker walk");
+        assert!(near(chase(4.5, 6.0).1, 3.0), "never more than a sprint");
+        assert!(chase(1.4, 2.0).1 > catch_up(pace_of(1.4).1, 2.0), "quicker than the old soft band for a walker");
+        // a standing player's puppet short of its spot walks or runs the rest
+        assert_eq!(chase(0.0, 1.0).0, 1);
+        assert_eq!(chase(0.0, 5.0).0, 2);
     }
 
     #[test]

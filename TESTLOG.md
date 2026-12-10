@@ -565,3 +565,45 @@ Round end (12:36): game closed unsaved (nosave on), settings.ini and options.ini
 bots, guards or samplers left. Installed: core = worldsmith `823963a` (API 1.9), `altify_mp.dll`
 from `8490370`. Backups: mods-custom\worldsmith_core.dll.bak-94fc7aa and
 F:\gta6-work\altify_mp.dll.bak-fb6230c.
+
+## 2026-12-09, round 14: soak of the final build and the cases not seen live
+
+Core: worldsmith `a972625` (merge of the fixes, API 1.9), later `f7085b0`. Plugin `8490370` for the soak. One launch
+(15:12 to 16:56). Bots from `F:\gta6-work\altify-mp-bot.exe`, `--local`. Shots in F:\gta6-work\shots.
+
+### Soak 7 (16:09 to 16:39, 30 minutes, plugin `8490370`)
+
+The game hosting 7 person bots on a bad link (60 ms each way, 30 ms jitter, 3 % loss) that walk, run, hold a rifle, aim,
+fire 1.5 s of every 4 s and die 5 s of every 30 s. Log: F:\gta6-work\round14-soak.log, bots round14-swarm.log.
+
+- No crash, no bot dropped, 7 of 7 puppets live in all 16 samples, `lost 0`, `to delete 0`, `last err 0`.
+- Handles 2,129 at the start, 2,125 at the end (2,123 to 2,129). Threads 180 to 183. Private memory 25.1 GB at the start,
+  25.1 to 25.5 GB through the run, 25.3 GB at the end, no trend.
+- About 2,600 shots ordered per puppet. Shooting ticks: 176 to 226 on the three Jason puppets, 0 on the four neutral
+  people (as in round 13, still open).
+- Snaps: 295 to 573 per puppet. Not comparable with round 13: the spot (-7333, 1791, beside the railway) is a slope, and
+  most snap lines carry a height difference of 1.5 to 4.5 m (`dz -4.0`): the bots walk a flat plane at the host's height
+  and the puppets stand on the ground. The flat lot of round 13 was not found again. The rest are the known ones of armed
+  puppets firing on the move (`4.x m behind, dz 0.1`).
+
+### Seen live now
+
+- **A full party:** 8 bots dial, 7 get in (`Full4 joined (8 in the world)`), the 8th is told `closed: the party is full
+  (8 players)` 0.07 s after dialing.
+- **Kick:** `kick Full2`: the host's chat says `Full2 was removed from the party`, `Full2 left`, `/players` goes from 8 to
+  7; the bot gets `closed: the host refused: kicked by the host`.
+- **Version mismatch** (a bot built with protocol 4, kept aside as round14\altify-mp-bot-v4.exe): the joiner is told at
+  once (0.2 s): `closed: version mismatch: the host runs protocol 3, you run 4 (the host needs to update Altify MP)`.
+  **Found:** the host was told nothing. The joiner gave up on the host's first frame before it had sent anything of its
+  own, so the host never saw the other version. Fixed (`48ee856`): the joiner sends its hello once before it closes. With
+  that the host's chat says `a player with another Altify MP version tried to join (protocol 4, yours is 3): update your
+  Altify MP to play with them`, once per try of the joiner (the bot tries 4 times).
+- **Puppets firing:** a standing bot that aims and fires, camera behind it (r14-62-shoot-17.png): the puppet stands in the
+  aiming stance with the rifle up, and there is a small orange spark at the rifle. A walking soak bot raises the rifle to
+  aim and lowers it to walk (r14-61-burst-sheet.png, first and last row). No clear muzzle flash was caught in these
+  frames; the counters are the evidence for shots (`shooting` above).
+
+Round end (16:56): game closed unsaved (nosave blocked 6 saves in the last core session alone), settings.ini and options.ini equal to
+their `.user-backup` copies, the test settings file of the plugin removed, no bots, guards or samplers left. Installed:
+core = worldsmith `f7085b0`, `altify_mp.dll` from `48ee856` (hosting checked with 2 bots after the install). Backups:
+mods-custom\worldsmith_core.dll.bak-823963a and F:\gta6-work\altify_mp.dll.bak-8490370.

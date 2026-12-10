@@ -1828,15 +1828,19 @@ mod tests {
             let near = |pos: [f32; 3], far: f32| dist(players[j], pos) < far;
             for e in &ev {
                 match e {
-                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0, false).1[usize::from(p.id)].pos) < crate::mirror::PED_FAR + 15.0), "joiner {j}: {v:?}"),
-                    Event::Vehs(_, v) => assert!(v.iter().all(|p| dist(players[j], p.pos) < crate::mirror::VEH_FAR)),
+                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0, false).1[usize::from(p.id)].pos) < crate::mirror::PED_FAR + 25.0), "joiner {j}: {v:?}"),
+                    Event::Vehs(_, v) => assert!(v.iter().all(|p| dist(players[j], p.pos) < crate::mirror::VEH_FAR + crate::mirror::HOLD)),
                     _ => {}
                 }
             }
             let Some(Event::Interest { peds: mp, vehs: mv }) = ev.iter().rev().find(|e| matches!(e, Event::Interest { .. })).cloned() else { panic!("joiner {j}: no interest") };
-            let want_p = peds.iter().filter(|p| near(p.pos, crate::mirror::PED_FAR)).fold(0u64, |m, p| m | 1 << p.id);
-            let want_v = vehs.iter().filter(|v| near(v.pos, crate::mirror::VEH_FAR)).fold(0u32, |m, v| m | 1 << v.id);
-            assert_eq!((mp, mv), (want_p, want_v), "joiner {j}");
+            // everything within the far edge, nothing past it and the hold
+            let hold = crate::mirror::HOLD;
+            let must_p = peds.iter().filter(|p| near(p.pos, crate::mirror::PED_FAR)).fold(0u64, |m, p| m | 1 << p.id);
+            let may_p = peds.iter().filter(|p| near(p.pos, crate::mirror::PED_FAR + hold)).fold(0u64, |m, p| m | 1 << p.id);
+            let must_v = vehs.iter().filter(|v| near(v.pos, crate::mirror::VEH_FAR)).fold(0u32, |m, v| m | 1 << v.id);
+            let may_v = vehs.iter().filter(|v| near(v.pos, crate::mirror::VEH_FAR + hold)).fold(0u32, |m, v| m | 1 << v.id);
+            assert!(mp & must_p == must_p && mp & !may_p == 0 && mv & must_v == must_v && mv & !may_v == 0, "joiner {j}: {mp:x} {mv:x}");
             last.push(mp);
         }
         assert!(last[0] & !((1 << 40) - 1) == 0 && last[3] & ((1 << 40) - 1) == 0, "a kilometre apart, nothing in common: {last:x?}");

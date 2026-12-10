@@ -23,6 +23,9 @@ pub const PED_FAR: f32 = 120.0;
 /// Cars are seen from further away and move faster.
 pub const VEH_NEAR: f32 = 70.0;
 pub const VEH_FAR: f32 = 150.0;
+/// An entity already in a joiner's interest keeps its ring until it is this much (m) past the
+/// edge: one walking along an edge is not removed and made again and again on the joiner.
+pub const HOLD: f32 = 10.0;
 /// The middle ring is sent this many times less often than the near one.
 pub const MID_EVERY: u32 = 3;
 /// Mirror samples a second on a direct link, and a joiner's mirror budget (bytes a second), unless
@@ -254,7 +257,7 @@ impl View {
         let all = peds.iter().map(|p| (Key { veh: false, id: p.id }, p.pos, p.heading, p.vel, ped_statics(p))).chain(vehs.iter().map(|v| (Key { veh: true, id: v.id }, v.pos, v.heading, v.vel, veh_statics(v))));
         for (k, pos, heading, vel, st) in all {
             let d = dist(me, pos);
-            let r = ring(k.veh, d);
+            let r = ring(k.veh, if self.ents.contains_key(&k) { (d - HOLD).max(0.0) } else { d });
             let q = quantise(k.veh, pos, heading, vel);
             let off = [0, 1, 2].map(|i| i16::try_from(q.pos[i] - base[i]).ok());
             if r == Ring::Far || mask.has(k) || usize::from(k.id) >= if k.veh { MAX_VEHS } else { MAX_PEDS } || off.iter().any(Option::is_none) {
@@ -538,6 +541,24 @@ mod tests {
         assert!(v.ents.is_empty());
         let f = plan_acked(&mut v, 150, &[ped(3, 10.0)], &[], 10.0, 100_000);
         assert!(matches!(f[0].ents[..], [MEnt { id: 3, fixed: Fixed::Full(_), .. }]), "back at once and in full: {f:?}");
+    }
+
+    #[test]
+    fn an_entity_on_the_edge_is_not_dropped_and_made_again() {
+        let mut v = View::default();
+        let mut masks = Vec::new();
+        for i in 0..40u32 {
+            // to and fro across the far edge of people, 5 m either side
+            let x = PED_FAR + if i % 2 == 0 { -5.0 } else { 5.0 };
+            masks.push(plan_acked(&mut v, i * 100, &[moving(ped(1, x), i * 100)], &[], 10.0, 100_000).last().map(|f| f.peds));
+        }
+        assert!(masks.iter().all(|m| m.is_none_or(|m| m == 0b10)), "{masks:?}");
+        // well past the edge it goes
+        let f = plan_acked(&mut v, 5000, &[ped(1, PED_FAR + HOLD + 1.0)], &[], 10.0, 100_000);
+        assert_eq!(f[0].peds, 0);
+        // and from outside, it comes in only at the edge itself
+        let f = plan_acked(&mut v, 5100, &[ped(1, PED_FAR + 5.0)], &[], 10.0, 100_000);
+        assert!(f.iter().all(|f| f.peds == 0));
     }
 
     #[test]

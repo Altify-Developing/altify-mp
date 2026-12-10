@@ -183,6 +183,9 @@ gets only those near it (`src/mirror.rs`):
 | middle | 40 to 120 m | 70 to 150 m | a third of it |
 | far | beyond | beyond | none: out of the interest, removed on the joiner |
 
+An entity already in the interest keeps its ring until it is 10 m past the edge, so one walking
+along an edge is not removed and made again on the joiner over and over.
+
 What is due goes most relevant first (longest overdue, then nearest, cars before people at the
 same distance) until the joiner's byte budget is spent (`mirror_budget_kb`, 16 KB/s by default);
 what did not fit is more overdue next time, so nothing starves. The mirror rate is

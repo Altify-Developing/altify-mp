@@ -38,7 +38,11 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, ch
 pub const ALPN: &[u8] = b"altify-mp/1";
 pub const DEFAULT_PORT: u16 = 27015;
 const MAX_FRAME: usize = 8192;
-const MAX_JOINERS: u8 = crate::proto::PARTY_CAP as u8 - 1;
+/// Connections the host holds at once: more than a party has places. Who is in the party is
+/// the session's business (it refuses a join when the party is full). With exactly as many
+/// connections as places, a player dialing while another was on the way out (its connection
+/// not closed yet) was told "the party is full".
+const MAX_JOINERS: u8 = crate::proto::MAX_PLAYERS as u8 - 1;
 /// The joiner's first frame: a QUIC stream reaches the other side only once data is written.
 const HELLO: &[u8] = b"altify-mp hello";
 /// Reliable frames waiting for one joiner: more than this and it is not reading (dropped).

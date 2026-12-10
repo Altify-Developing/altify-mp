@@ -287,7 +287,7 @@ fn a_full_party_refuses_and_then_admits() {
     let mut late = Client::join(pass, "Late", "jason", &cfg, lan_port, Some(addr)).expect("starts");
     let mut ll = vec![Vec::new(), Vec::new()];
     assert!(run(&mut [&mut late, &mut host], &mut ll, 20, |l| has(&l[0], |e| matches!(e, Event::Closed(_)))));
-    assert!(matches!(ll[0].last(), Some(Event::Closed(w)) if w.contains("the party is full (8 players)")), "{:?}", ll[0]);
+    assert!(matches!(ll[0].last(), Some(Event::Closed(w)) if w == "the party is full (8 players)"), "{:?}", ll[0]);
     // one leaves: there is room
     js.pop().unwrap().leave();
     assert!(run(&mut [&mut host], &mut ll[1..], 10, |l| has(&l[0], |e| matches!(e, Event::Left { .. }))));
@@ -373,5 +373,46 @@ fn another_version_is_told_on_both_sides_and_takes_no_place() {
         c.leave();
     }
     ann.leave();
+    host.leave();
+}
+
+/// Players leave and others dial in the same moment, round after round: the places change hands,
+/// every newcomer gets in, and everyone ends up seeing everyone (a place reported gone after its
+/// next holder was reported present would leave that newcomer unanswered and unseen).
+#[test]
+fn places_change_hands_without_losing_a_newcomer() {
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "changing places 6";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    const N: usize = 5;
+    let dial = |round: usize| (0..N).map(|i| Client::join(pass, &format!("R{round}J{i}"), "jason", &cfg, lan_port, Some(addr)).expect("join")).collect::<Vec<Client>>();
+    let mut js = dial(0);
+    for round in 1..=4 {
+        let mut logs: Vec<Vec<Event>> = vec![Vec::new(); N + 1];
+        {
+            let mut all: Vec<&mut Client> = std::iter::once(&mut host).chain(js.iter_mut()).collect();
+            let ok = run(&mut all, &mut logs, 30, |l| l[1..].iter().all(|x| joined(x)));
+            assert!(ok, "round {round}: everyone of the last round got in: {:?}", logs[1..].iter().filter(|l| !joined(l)).collect::<Vec<_>>());
+            // and sees the whole party
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(10) && !all.iter().all(|c| c.roster().len() == N + 1) {
+                run(&mut all, &mut logs, 1, |_| false);
+            }
+            assert!(all.iter().all(|c| c.roster().len() == N + 1), "round {round}: rosters {:?}", all.iter().map(|c| c.roster().len()).collect::<Vec<_>>());
+        }
+        // they all leave at once while the next ones dial
+        let leaving = std::mem::take(&mut js);
+        std::thread::scope(|s| {
+            for mut c in leaving {
+                s.spawn(move || c.leave());
+            }
+            js = dial(round);
+        });
+    }
+    for mut c in js {
+        c.leave();
+    }
     host.leave();
 }

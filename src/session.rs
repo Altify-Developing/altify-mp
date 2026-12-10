@@ -804,6 +804,8 @@ impl Session {
                     }
                 }
             }
+            // said plainly, as the link says it when it has no connection left to give
+            Msg::Refused { why } if why.starts_with("the party is full") => self.close(&why),
             Msg::Refused { why } => self.close(&format!("the host refused: {why}")),
             Msg::PeerJoin(r) if Some(r.slot) != self.me => {
                 if let Some(p) = self.peers.get_mut(&r.slot) {

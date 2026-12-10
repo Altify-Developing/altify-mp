@@ -260,6 +260,8 @@ pub struct Walk {
     /// The distance behind last tick, and how fast it changes (m/s, smoothed; below 0 it closes).
     err_prev: Option<f32>,
     rate: f32,
+    /// Since when it has been past its room (it is snapped only after OVER_FOR of that).
+    over: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -1101,7 +1103,10 @@ pub fn snap_room(rule: u8, peak: f32, aimed_lately: bool) -> f32 {
 /// baseline were puppets already on their way back (a run that ended, a slope, a kerb).
 const CLOSING: f32 = 0.4;
 /// How quickly the closing rate follows (s).
-const RATE_TAU: f32 = 0.4;
+const RATE_TAU: f32 = 0.2;
+/// A puppet past its room is put on the spot only when it stays past it this long without
+/// closing: one that runs on past a stop or cuts a corner is back within its room by then.
+const OVER_FOR: Duration = Duration::from_millis(1200);
 /// After its player came back from the dead a puppet gets up first: this long it has HARD_MIN.
 const REVIVE_GRACE: Duration = Duration::from_secs(4);
 const HARD_MIN: f32 = 10.0;
@@ -1239,7 +1244,7 @@ pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aimin
         w.snaps += 1;
         w.tasked = None;
         w.idle_heading = None;
-        (w.err_prev, w.rate) = (None, 0.0);
+        (w.err_prev, w.rate, w.over) = (None, 0.0, None);
         (w.carried, w.lifting, w.off_level, w.held) = (false, false, None, None);
         out.snapped = true;
         out.place = Some((spot(&p, air, ground), Some(p.heading), p.vel));
@@ -1247,7 +1252,11 @@ pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aimin
     };
     // far behind on the ground plane (a teleport, a lag spike): on the spot; past its room only
     // when it is not on its way back
-    if err > hard_room(room) || (err > room && w.rate > -CLOSING) {
+    if err <= room {
+        w.over = None;
+    }
+    let long_over = err > room && now.duration_since(*w.over.get_or_insert(now)) >= OVER_FOR;
+    if err > hard_room(room) || (long_over && w.rate > -CLOSING) {
         return snap(w, out);
     }
     let dz = p.pos[2] - cur[2];

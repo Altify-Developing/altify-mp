@@ -20,6 +20,37 @@ pub const C_FULL: u8 = 3;
 pub const C_OLD: u8 = 4;
 /// A joiner says something to the host at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(1);
+/// A player's aim point is at most this far (m) from where it stands (the game aims 40 m out from
+/// the camera); further, the aim is dropped, so a puppet never shoots across the map.
+pub const AIM_RANGE: f32 = 80.0;
+/// A hit is passed on only between players this close (m) by their last states.
+pub const HIT_RANGE: f32 = 1000.0;
+/// A car is asked for at most this far (m) from the player asking.
+pub const CAR_REACH: f32 = 30.0;
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// A state as it may reach the game. The vehicle, outfit and weapon each cost the receiving game a
+/// spawn or a slow change of its puppet, so a player switching them on every state (20 a second)
+/// would have every other game spawn and delete all the time: changes beyond `changes` keep the
+/// last values. An aim point far from the player is dropped.
+pub fn tame(prev: Option<&PlayerState>, mut s: PlayerState, changes: &mut Bucket, now: Instant) -> PlayerState {
+    if s.aim != 0 && dist(s.aim_at, s.pos) > AIM_RANGE {
+        s.aim = 0;
+        s.aim_at = [0.0; 3];
+    }
+    if let Some(p) = prev
+        && (p.vehicle != s.vehicle || p.outfit != s.outfit || p.weapon != s.weapon)
+        && !changes.take(now)
+    {
+        s.vehicle = p.vehicle;
+        s.outfit = p.outfit;
+        s.weapon = p.weapon;
+    }
+    s
+}
 
 /// A token bucket (rate limits per peer).
 #[derive(Debug)]
@@ -122,13 +153,20 @@ struct Peer {
     misc: Bucket,
     states: Bucket,
     hits: Bucket,
+    /// Changes of vehicle, outfit or weapon (each costs the others a spawn or a slow change).
+    changes: Bucket,
+    /// Skin changes (each respawns the puppet in every other game).
+    skins: Bucket,
+    /// Lines for the log about this peer (refused frames): a flood of bad frames is not a flood
+    /// of log lines.
+    notes: Bucket,
     /// Host: the player's last look, for newcomers.
     look: Option<String>,
 }
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now) }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now), changes: Bucket::new(1.0, 4.0, now), skins: Bucket::new(0.2, 3.0, now), notes: Bucket::new(0.2, 5.0, now) }
     }
 }
 
@@ -177,7 +215,11 @@ fn reliable(msg: &Msg) -> bool {
 /// Cleans a name for the roster: printable, trimmed, at most MAX_NAME bytes.
 pub fn clean_name(s: &str) -> String {
     let s: String = s.chars().filter(|c| !c.is_control()).collect();
-    let s = s.trim();
+    // never like a command, or like the plugin's own lines
+    let mut s = s.trim().trim_start_matches(['/', '!', '.']).trim();
+    while s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("[mp]")) {
+        s = s[4..].trim_start();
+    }
     let mut end = s.len().min(MAX_NAME);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -612,7 +654,11 @@ impl Session {
                 self.refused += 1;
                 match version_of(&plain) {
                     Some(v) if v != self.version => self.other_version(from, v),
-                    _ => self.events.push(Event::Note(format!("refused a frame from #{from}: {why}"))),
+                    _ => {
+                        if self.peers.get_mut(&from).is_some_and(|p| p.notes.take(now)) {
+                            self.events.push(Event::Note(format!("refused a frame from #{from}: {why}")));
+                        }
+                    }
                 }
                 return;
             }
@@ -632,7 +678,7 @@ impl Session {
         p.heard = now;
         match self.role {
             Role::Host => self.host_msg(from, env.msg, now),
-            Role::Joiner => self.joiner_msg(from, env.msg),
+            Role::Joiner => self.joiner_msg(from, env.msg, now),
         }
     }
 
@@ -737,6 +783,7 @@ impl Session {
             }
             Msg::State(s) => {
                 if p.states.take(now) {
+                    let s = tame(p.state.as_ref(), s, &mut p.changes, now);
                     p.state = Some(s);
                     self.events.push(Event::State { slot: from, state: s });
                 }
@@ -748,7 +795,7 @@ impl Session {
                 }
             }
             Msg::Skin { model } => {
-                if p.misc.take(now) {
+                if p.skins.take(now) {
                     if let Some(i) = p.info.as_mut() {
                         i.model = model.clone();
                     }
@@ -763,9 +810,14 @@ impl Session {
                 }
             }
             Msg::Request(req) => {
-                // a car at most every few seconds per player (each one costs the host a spawn)
-                if p.cars.take(now) {
+                // a car at most every few seconds per player (each one costs the host a spawn), and
+                // only next to the player asking: nobody drops cars on others across the map
+                let Request::SpawnCar { pos, .. } = req;
+                let near = p.state.is_some_and(|s| dist(s.pos, pos) <= CAR_REACH);
+                if near && p.cars.take(now) {
                     self.events.push(Event::Request { slot: from, req });
+                } else if !near && p.notes.take(now) {
+                    self.events.push(Event::Note(format!("#{from} asked for a car away from itself: refused")));
                 }
             }
             Msg::Look { look } => {
@@ -779,6 +831,12 @@ impl Session {
                 if !p.hits.take(now) || target == from {
                     return;
                 }
+                // only between players near each other: no hits from across the map
+                let at = p.state.map(|s| s.pos);
+                let target_at = if Some(target) == self.me { self.own.map(|s| s.pos) } else { self.peers.get(&target).and_then(|t| t.state.map(|s| s.pos)) };
+                if !at.zip(target_at).is_some_and(|(a, b)| dist(a, b) <= HIT_RANGE) {
+                    return;
+                }
                 if Some(target) == self.me {
                     self.events.push(Event::Hurt { by: from, amount, weapon });
                 } else if self.peers.get(&target).is_some_and(|t| t.info.is_some()) {
@@ -786,13 +844,17 @@ impl Session {
                 }
             }
             Msg::Bye => self.drop_peer(from, true),
-            Msg::HostHello { .. } => self.events.push(Event::Note(format!("#{from} also claims to host this room: ignored"))),
+            Msg::HostHello { .. } => {
+                if p.notes.take(now) {
+                    self.events.push(Event::Note(format!("#{from} also claims to host this room: ignored")));
+                }
+            }
             // host-only messages from a joiner
             _ => self.refused += 1,
         }
     }
 
-    fn joiner_msg(&mut self, from: u8, msg: Msg) {
+    fn joiner_msg(&mut self, from: u8, msg: Msg, now: Instant) {
         if let Msg::HostHello { instance, .. } = msg {
             if self.host.is_none() {
                 self.host = Some(from);
@@ -840,7 +902,11 @@ impl Session {
                 self.events.push(Event::Chat { slot, name, text });
             }
             Msg::SkinOf { slot, model } if Some(slot) != self.me => {
-                if let Some(i) = self.peers.get_mut(&slot).and_then(|p| p.info.as_mut()) {
+                let Some(p) = self.peers.get_mut(&slot) else { return };
+                if !p.skins.take(now) {
+                    return;
+                }
+                if let Some(i) = p.info.as_mut() {
                     i.model = model.clone();
                 }
                 self.events.push(Event::Skin { slot, model });
@@ -848,13 +914,21 @@ impl Session {
             Msg::AnimOf { slot, name } if Some(slot) != self.me => self.events.push(Event::Anim { slot, name }),
             Msg::States(v) => {
                 for (slot, state) in v.into_iter().filter(|s| Some(s.0) != self.me) {
-                    if self.peers.get(&slot).is_some_and(|p| p.info.is_some()) {
+                    if let Some(p) = self.peers.get_mut(&slot).filter(|p| p.info.is_some()) {
+                        let state = tame(p.state.as_ref(), state, &mut p.changes, now);
+                        p.state = Some(state);
                         self.events.push(Event::State { slot, state });
                     }
                 }
             }
             Msg::World { hour, minute, second, weather } => self.events.push(Event::World { hour, minute, second, weather }),
-            Msg::HitYou { by, amount, weapon } if by != self.me.unwrap_or(u8::MAX) => self.events.push(Event::Hurt { by, amount, weapon }),
+            Msg::HitYou { by, amount, weapon } if by != self.me.unwrap_or(u8::MAX) => {
+                // a hit from someone far from us by what we last saw of them is not taken
+                let by_at = self.peers.get(&by).and_then(|p| p.state.map(|s| s.pos));
+                if by_at.zip(self.own.map(|s| s.pos)).is_none_or(|(a, b)| dist(a, b) <= HIT_RANGE) {
+                    self.events.push(Event::Hurt { by, amount, weapon });
+                }
+            }
             Msg::LookOf { slot, look } if Some(slot) != self.me => self.events.push(Event::Look { slot, look }),
             Msg::Peds(t, v) => self.events.push(Event::Peds(t, v)),
             Msg::Vehs(t, v) => self.events.push(Event::Vehs(t, v)),
@@ -1010,6 +1084,11 @@ mod tests {
         let t = Instant::now();
         let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
         room.pump(t);
+        // everyone near everyone (hits are passed on only between players near each other)
+        for s in room.s.iter_mut() {
+            s.set_state(PlayerState::default());
+        }
+        room.pump(t + Duration::from_millis(60));
         room.s.iter_mut().for_each(|s| {
             s.take_events();
         });
@@ -1240,5 +1319,184 @@ mod tests {
         assert_eq!(clean_name("  Bob\u{7}  "), "Bob");
         assert_eq!(clean_name(""), "Player");
         assert_eq!(clean_name(&"é".repeat(30)).len(), 24);
+        assert_eq!(clean_name("/host evil"), "host evil", "never like a command");
+        assert_eq!(clean_name("[MP] [mp] Bob"), "Bob", "never like the plugin's own lines");
+        assert_eq!(clean_name("///"), "Player");
+    }
+
+    /// A frame as joiner `i` of the room would send it: a counter that rises, sealed with the pass.
+    fn forge(room: &mut Room, i: usize, msg: Msg) -> Vec<u8> {
+        let s = &mut room.s[i];
+        let unrel = !reliable(&msg);
+        let counter = if unrel {
+            s.ucounter += 1;
+            s.ucounter | UNRELIABLE
+        } else {
+            s.counter += 1;
+            s.counter
+        };
+        let mut g = vec![i as u8];
+        g.extend_from_slice(&s.keys.seal(&encode(&Envelope { session: s.sid, counter, msg })));
+        g
+    }
+
+    fn at(x: f32) -> PlayerState {
+        PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() }
+    }
+
+    #[test]
+    fn a_hostile_joiner_reaches_only_its_own_puppet_and_only_so_often() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "Eve", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
+        room.pump(t);
+        room.s[0].set_state(at(0.0));
+        room.s[2].set_state(at(5000.0));
+        room.pump(ms(60));
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+        });
+        // Eve switches cars and clothes on every state: the others' games see a change a second
+        let mut seen = Vec::new();
+        for i in 0..100u64 {
+            let s = PlayerState { vehicle: 1 + i % 2, outfit: i as u32, aim: 2, aim_at: [3000.0, 0.0, 0.0], ..at(10.0) };
+            let f = forge(&mut room, 1, Msg::State(s));
+            room.s[0].on_frame(&f, ms(100 + i * 50));
+            seen.extend(room.s[0].take_events().into_iter().filter_map(|e| if let Event::State { slot: 1, state } = e { Some(state) } else { None }));
+        }
+        let changes = seen.windows(2).filter(|w| w[0].vehicle != w[1].vehicle || w[0].outfit != w[1].outfit).count();
+        assert!(seen.len() >= 90 && changes <= 4 + 5 + 1, "{} states, {changes} changes in 5 s", seen.len());
+        assert!(seen.iter().all(|s| s.aim == 0 && s.aim_at == [0.0; 3]), "an aim across the map is dropped");
+        // what the host passes on is the tamed state
+        room.pump(ms(5200));
+        assert!(room.s[2].take_events().iter().all(|e| !matches!(e, Event::State { slot: 1, state } if state.aim != 0)));
+        // a car dropped on someone else, far from Eve: refused; next to Eve: asked for
+        let far = forge(&mut room, 1, Msg::Request(Request::SpawnCar { model: 1, pos: [5000.0, 0.0, 0.0], heading: 0.0 }));
+        let near = forge(&mut room, 1, Msg::Request(Request::SpawnCar { model: 1, pos: [12.0, 0.0, 0.0], heading: 0.0 }));
+        room.s[0].on_frame(&far, ms(5300));
+        room.s[0].on_frame(&near, ms(5300));
+        let reqs: Vec<Request> = room.s[0].take_events().into_iter().filter_map(|e| if let Event::Request { slot: 1, req } = e { Some(req) } else { None }).collect();
+        assert_eq!(reqs, [Request::SpawnCar { model: 1, pos: [12.0, 0.0, 0.0], heading: 0.0 }]);
+        // hits: K is 5 km away, the host 10 m
+        let f = forge(&mut room, 1, Msg::Hit { target: 2, amount: 1000, weapon: 0 });
+        room.s[0].on_frame(&f, ms(5400));
+        let f = forge(&mut room, 1, Msg::Hit { target: 0, amount: 50, weapon: 0 });
+        room.s[0].on_frame(&f, ms(5400));
+        let hurt: Vec<Event> = room.s[0].take_events().into_iter().filter(|e| matches!(e, Event::Hurt { .. })).collect();
+        assert_eq!(hurt, [Event::Hurt { by: 1, amount: 50, weapon: 0 }]);
+        assert!(!room.s[0].take_out().iter().any(|f| f.0 && f.1[0] == 2), "nothing to K");
+        // skins: each respawns a puppet everywhere, a few at most
+        let mut skins = 0;
+        for i in 0..50u64 {
+            let f = forge(&mut room, 1, Msg::Skin { model: format!("m{i}") });
+            room.s[0].on_frame(&f, ms(6000 + i * 20));
+            skins += room.s[0].take_events().iter().filter(|e| matches!(e, Event::Skin { .. })).count();
+        }
+        assert!(skins <= 3, "{skins}");
+        // garbage sealed with the pass: refused and counted, and the log hears of it a few times only
+        let mut notes = 0;
+        for i in 0..500u64 {
+            let mut g = vec![1u8];
+            g.extend_from_slice(&keys().seal(b"AM\x05 not a message"));
+            room.s[0].on_frame(&g, ms(7000 + i));
+            notes += room.s[0].take_events().iter().filter(|e| matches!(e, Event::Note(_))).count();
+        }
+        assert!(notes <= 6, "{notes}");
+    }
+
+    /// Thousands of messages of every kind with odd values, sealed with the pass, from a joiner to
+    /// the host and from a host to a joiner: no panic, and nothing that comes out is about anyone
+    /// but the sender (host side), or more than the budgets (joiner side).
+    #[test]
+    fn random_messages_from_a_hostile_peer_stay_in_their_lane() {
+        struct G(u64);
+        impl G {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn fl(&mut self) -> f32 {
+                const FLOATS: [f32; 10] = [0.0, -0.0, 1e-40, 49_999.0, -49_999.0, 499.0, f32::NAN, f32::INFINITY, 1e30, 3.5];
+                FLOATS[(self.next() % 10) as usize]
+            }
+            fn v3(&mut self) -> [f32; 3] {
+                [self.fl(), self.fl(), self.fl()]
+            }
+        }
+        let mut g = G(0x5851_f42d_4c95_7f2d);
+        let texts = ["", " ", "hi", "/host evil pass", "/join x 1.2.3.4", "[MP] fake line", "a\nb", "bidi \u{202e}x", "é", "x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x x"];
+        let t = Instant::now();
+        for round in 0..2 {
+            let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
+            room.pump(t);
+            room.s.iter_mut().for_each(|s| {
+                s.take_events();
+            });
+            // round 0: J attacks the host; round 1: the host attacks J
+            let (from, to) = if round == 0 { (1, 0) } else { (0, 1) };
+            for i in 0..4000u64 {
+                let mut r = g.next();
+                let s = (r % 20) as u8;
+                r /= 20;
+                let txt = texts[(r % texts.len() as u64) as usize].to_string();
+                let st = PlayerState { pos: g.v3(), heading: g.fl(), vel: g.v3(), vehicle: g.next() % 3, outfit: g.next() as u32 % 3, weapon: g.next() as u32 % 3, aim: (g.next() % 3) as u8, aim_at: g.v3(), ride: g.next() as u16, seat: (g.next() % 12) as i8 - 2, ..PlayerState::default() };
+                let ent = EntPed { id: g.next() as u16 % 80, model: g.next(), pos: g.v3(), heading: g.fl(), vel: g.v3(), mv: Move::Run };
+                let veh = EntVeh { id: g.next() as u16 % 40, model: g.next(), pos: g.v3(), heading: g.fl(), vel: g.v3(), driver: g.next() as u16 % 70, colour: [g.next() as u32, 0] };
+                let msg = match g.next() % 24 {
+                    0 => Msg::HostHello { name: txt, model: "jason".into(), instance: g.next() },
+                    1 => Msg::Join { name: txt, model: "jason".into() },
+                    2 => Msg::Welcome { roster: vec![Roster { slot: s, name: txt, model: "x".into() }] },
+                    3 => Msg::Refused { why: txt },
+                    4 => Msg::PeerJoin(Roster { slot: s, name: txt, model: "x".into() }),
+                    5 => Msg::PeerLeave { slot: s },
+                    6 => Msg::Chat { text: txt },
+                    7 => Msg::ChatFrom { slot: s, text: txt },
+                    8 => Msg::Skin { model: format!("m{}", g.next() % 5) },
+                    9 => Msg::SkinOf { slot: s, model: "m".into() },
+                    10 => Msg::Anim { name: txt },
+                    11 => Msg::AnimOf { slot: s, name: "twerk".into() },
+                    12 | 13 => Msg::State(st),
+                    14 => Msg::States(vec![(s, st), (g.next() as u8 % 4, st)]),
+                    15 => Msg::World { hour: (g.next() % 30) as u8, minute: 1, second: 2, weather: g.next() as u32 },
+                    16 => Msg::Peds(1, vec![ent; 1 + (g.next() % 3) as usize]),
+                    17 => Msg::Vehs(1, vec![veh; 1 + (g.next() % 3) as usize]),
+                    18 => Msg::Request(Request::SpawnCar { model: g.next(), pos: g.v3(), heading: g.fl() }),
+                    19 => Msg::Hit { target: s, amount: (g.next() % 1200) as u16, weapon: 0 },
+                    20 => Msg::HitYou { by: s, amount: (g.next() % 1200) as u16, weapon: 0 },
+                    21 => Msg::Look { look: "K=1:2".into() },
+                    22 => Msg::LookOf { slot: s, look: txt },
+                    _ => Msg::Bye,
+                };
+                let frame = forge(&mut room, from, msg);
+                let now = t + Duration::from_millis(i * 7);
+                room.s[to].on_frame(&frame, now);
+                let out = room.s[to].take_out();
+                let ev = room.s[to].take_events();
+                assert!(ev.len() <= 3 && out.len() <= 3, "one message, a few results: {ev:?}");
+                for e in &ev {
+                    match (round, e) {
+                        (0, Event::State { slot, state }) => {
+                            assert_eq!(*slot, 1);
+                            assert!(state.aim == 0 || dist(state.aim_at, state.pos) <= AIM_RANGE);
+                        }
+                        (0, Event::Chat { slot, .. } | Event::Skin { slot, .. } | Event::Anim { slot, .. } | Event::Look { slot, .. } | Event::Request { slot, .. } | Event::Left { slot, .. }) => assert_eq!(*slot, 1, "{e:?}"),
+                        (0, Event::Hurt { by, .. }) => assert_eq!(*by, 1),
+                        (0, Event::Joined(r)) => assert_eq!(r.slot, 1),
+                        (0, Event::World { .. } | Event::Peds(..) | Event::Vehs(..) | Event::Ready { .. }) => panic!("a joiner can't send the world: {e:?}"),
+                        (1, Event::Peds(_, v)) => assert!(v.iter().all(|p| usize::from(p.id) < MAX_PEDS)),
+                        (1, Event::Vehs(_, v)) => assert!(v.iter().all(|p| usize::from(p.id) < MAX_VEHS && (p.driver == NO_DRIVER || usize::from(p.driver) < MAX_PEDS))),
+                        (_, Event::Chat { text, name, .. }) => assert!(text_ok(text) && text_ok(name) && !name.starts_with('/')),
+                        (_, Event::Closed(_)) => {}
+                        _ => {}
+                    }
+                }
+                if room.s[to].is_closed() {
+                    break;
+                }
+                assert!(room.s[to].roster().len() <= PARTY_CAP);
+            }
+        }
     }
 }

@@ -479,6 +479,16 @@ impl<'a> R<'a> {
     fn heading(&mut self) -> Result<f32, Bad> {
         self.f32(720.0)
     }
+    /// A mirrored entity's id: the host numbers them 0..budget, so a joiner never keeps more
+    /// mirrors than the budgets, whatever a host sends.
+    fn id(&mut self, budget: usize) -> Result<u16, Bad> {
+        let v = self.u16()?;
+        if usize::from(v) < budget { Ok(v) } else { Err(Bad("id")) }
+    }
+    fn driver(&mut self) -> Result<u16, Bad> {
+        let v = self.u16()?;
+        if v == NO_DRIVER || usize::from(v) < MAX_PEDS { Ok(v) } else { Err(Bad("id")) }
+    }
     fn mv(&mut self) -> Result<Move, Bad> {
         Move::from_u8(self.u8()?).ok_or(Bad("move"))
     }
@@ -584,12 +594,12 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
         16 => {
             let t = r.u32()?;
             let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Peds(t, (0..n).map(|_| Ok(EntPed { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, mv: r.mv()? })).collect::<Result<_, _>>()?)
+            Msg::Peds(t, (0..n).map(|_| Ok(EntPed { id: r.id(MAX_PEDS)?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, mv: r.mv()? })).collect::<Result<_, _>>()?)
         }
         17 => {
             let t = r.u32()?;
             let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Vehs(t, (0..n).map(|_| Ok(EntVeh { id: r.u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.u16()?, colour: [r.u32()?, r.u32()?] })).collect::<Result<_, _>>()?)
+            Msg::Vehs(t, (0..n).map(|_| Ok(EntVeh { id: r.id(MAX_VEHS)?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.driver()?, colour: [r.u32()?, r.u32()?] })).collect::<Result<_, _>>()?)
         }
         18 => match r.u8()? {
             1 => Msg::Request(Request::SpawnCar { model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
@@ -696,6 +706,11 @@ mod tests {
         assert_eq!(with(Msg::World { hour: 1, minute: 2, second: 3, weather: 0 }, |b| b[H + 1] = 24), Err(Bad("clock")));
         assert_eq!(with(Msg::States(vec![]), |b| b[H + 1] = 17), Err(Bad("count")));
         assert_eq!(with(Msg::Peds(0, vec![]), |b| b[H + 5] = 33), Err(Bad("count")));
+        let ped = EntPed { id: 1, ..EntPed::default() };
+        assert_eq!(with(Msg::Peds(0, vec![ped]), |b| b[H + 6..H + 8].copy_from_slice(&(MAX_PEDS as u16).to_le_bytes())), Err(Bad("id")), "ids stay in the budget");
+        let veh = EntVeh { id: 1, driver: NO_DRIVER, ..EntVeh::default() };
+        assert_eq!(with(Msg::Vehs(0, vec![veh]), |b| b[H + 6..H + 8].copy_from_slice(&(MAX_VEHS as u16).to_le_bytes())), Err(Bad("id")));
+        assert_eq!(with(Msg::Vehs(0, vec![veh]), |b| b[H + 6 + 2 + 8 + 28..H + 6 + 2 + 8 + 30].copy_from_slice(&(MAX_PEDS as u16).to_le_bytes())), Err(Bad("id")), "a driver out of the budget");
         assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0x07), Err(Bad("characters")), "control char");
         assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0xff), Err(Bad("utf8")));
         assert_eq!(with(Msg::Chat { text: " ".into() }, |_| {}), Err(Bad("characters")), "blank chat");

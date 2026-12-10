@@ -524,12 +524,11 @@ fn pose(s: &PlayerState) -> Pose {
 pub fn net_config(h: &Host) -> NetConfig {
     let mut c = NetConfig::default();
     let on = |k: &str, d: bool| h.setting(k).map_or(d, |v| !matches!(v.trim(), "0" | "off" | "false" | "no"));
-    // relay=default|off (n0's public relays), relays=https://a,https://b (self-hosted, added)
-    c.n0_relays = on("relay", true) && h.setting("relay").is_none_or(|v| v.trim() != "custom");
-    c.relays = h.setting("relays").map(|v| v.split([',', ' ']).map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect()).unwrap_or_default();
+    // relay=default|off|custom, relays=https://a,https://b (self-hosted), dns_server=https://...
+    // (our own pkarr server instead of n0's): the release defaults are in net.rs (RELAY.md)
+    (c.n0_relays, c.relays) = crate::net::relay_settings(h.setting("relay").as_deref(), h.setting("relays").as_deref());
     c.n0_dns = on("dns", true);
-    // dns_server=https://dns.example.com/pkarr: our own pkarr server instead of n0's (RELAY.md)
-    c.dns_server = h.setting("dns_server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    c.dns_server = h.setting("dns_server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).or(crate::net::DEFAULT_DNS_SERVER.map(String::from));
     c.lan = on("lan", true);
     c.dht = on("dht", true);
     c.mdns = on("mdns", true);

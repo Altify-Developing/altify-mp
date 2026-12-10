@@ -36,6 +36,27 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 
 pub const ALPN: &[u8] = b"altify-mp/1";
+/// The relays every player uses unless their settings say otherwise. Empty: n0's public relays.
+/// A release that ships relays of its own lists them here (RELAY.md, "Switching the default");
+/// n0's are then used only by players who set `relay=default`.
+pub const DEFAULT_RELAYS: &[&str] = &[];
+/// The pkarr server hosts publish to and joiners look up in, unless set: None is n0's.
+pub const DEFAULT_DNS_SERVER: Option<&str> = None;
+
+/// The settings `relay` and `relays` (either may be missing): n0's relays or not, and ours.
+pub fn relay_settings(relay: Option<&str>, relays: Option<&str>) -> (bool, Vec<String>) {
+    let ours: Vec<String> = match relays {
+        Some(v) => v.split([',', ' ']).map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect(),
+        None => DEFAULT_RELAYS.iter().map(|u| u.to_string()).collect(),
+    };
+    let n0 = match relay.map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "custom") => false,
+        Some(_) => true,
+        // unset: n0's only when the release names no relays of its own
+        None => DEFAULT_RELAYS.is_empty() || relays.is_some(),
+    };
+    (n0, ours)
+}
 pub const DEFAULT_PORT: u16 = 27015;
 const MAX_FRAME: usize = 8192;
 /// Connections the host holds at once: more than a party has places. Who is in the party is
@@ -1013,7 +1034,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relay_settings() {
+    fn relay_modes() {
         let mut c = NetConfig::default();
         assert!(matches!(relay_mode(&c), Ok(RelayMode::Default)));
         c.relays = vec!["https://relay.example.com".into()];
@@ -1107,6 +1128,16 @@ mod tests {
             rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), ep.close()).await }).ok();
         }
         rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn relay_settings_read_as_documented() {
+        assert_eq!(relay_settings(None, None), (DEFAULT_RELAYS.is_empty(), DEFAULT_RELAYS.iter().map(|u| u.to_string()).collect()));
+        assert_eq!(relay_settings(Some("off"), None).0, false);
+        assert_eq!(relay_settings(Some("custom"), Some("https://a.example, https://b.example")), (false, vec!["https://a.example".into(), "https://b.example".into()]));
+        assert_eq!(relay_settings(Some("default"), Some("https://a.example")), (true, vec!["https://a.example".into()]));
+        assert_eq!(relay_settings(None, Some("https://a.example")).0, true, "relays= alone adds to n0's, as before");
+        assert_eq!(relay_settings(None, Some("")), (true, vec![]));
     }
 
     #[test]

@@ -341,7 +341,17 @@ mod tests {
         let mut t = 0.0;
         while t < 60.0 {
             if rng.f() >= loss {
-                arrivals.push((t + lag + rng.f() * jitter, (t * 1000.0) as u32 + 4_000_000, car(t)));
+                // as it reaches the other side: quantised (protocol 6), as a player state at 20 a
+                // second or as a mirrored car at 10
+                let c = car(t);
+                let p = if rate > 15.0 {
+                    let w = crate::proto::wire_state(crate::proto::PlayerState { pos: c.pos, heading: c.heading, vel: c.vel, ..Default::default() });
+                    Pose { pos: w.pos, heading: w.heading, vel: w.vel }
+                } else {
+                    let (pos, heading, vel) = crate::mirror::unquantise(true, crate::mirror::quantise(true, c.pos, c.heading, c.vel));
+                    Pose { pos, heading, vel }
+                };
+                arrivals.push((t + lag + rng.f() * jitter, (t * 1000.0) as u32 + 4_000_000, p));
             }
             t += 1.0 / rate;
         }
@@ -388,7 +398,7 @@ mod tests {
     #[test]
     fn a_car_does_not_rubber_band_under_lag_jitter_and_loss() {
         // one-way 50 to 150 ms (100 to 300 ms round trip), jitter up to 60 ms, 2 to 5 % loss
-        for (i, (lag, jitter, loss)) in [(0.05, 0.02, 0.02), (0.10, 0.04, 0.03), (0.15, 0.06, 0.05), (0.15, 0.03, 0.05)].into_iter().enumerate() {
+        for (i, (lag, jitter, loss)) in [(0.05, 0.02, 0.02), (0.10, 0.04, 0.03), (0.10, 0.04, 0.04), (0.15, 0.06, 0.05), (0.15, 0.03, 0.05)].into_iter().enumerate() {
             for seed in 1..=5u64 {
                 let (jump, off, snaps) = watch(20.0, lag, jitter, loss, seed * 7919 + i as u64, true);
                 // 25 m/s is 25 cm a frame: a correction never adds more than about a third of that

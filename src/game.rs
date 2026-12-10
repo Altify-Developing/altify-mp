@@ -2584,6 +2584,9 @@ mod tests {
         while t < secs {
             if rng.f() >= loss {
                 let (p, air) = player(t);
+                // as the state reaches the other side: quantised (protocol 6)
+                let w = crate::proto::wire_state(crate::proto::PlayerState { pos: p.pos, heading: p.heading, vel: p.vel, air, ..Default::default() });
+                let p = Pose { pos: w.pos, heading: w.heading, vel: w.vel };
                 arrivals.push((t + lag + rng.f() * jitter, (t * 1000.0) as u32 + 9_000_000, p, air));
             }
             t += 0.05;

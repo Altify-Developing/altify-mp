@@ -16,10 +16,23 @@ pub const MAGIC: [u8; 2] = *b"AM";
 /// of what is in that interest, so what left it is removed at once; mirror frames are quantised
 /// (positions from an anchor in each frame, small integers for heading and speed), an entity's
 /// model, driver and paint go until the joiner has acknowledged them, and unchanged entities are
-/// left out (`Mirror`, `MirrorAck` replace `Peds`, `Vehs`).
+/// left out (`Mirror`, `MirrorAck` replace `Peds`, `Vehs`). Player states are quantised too
+/// (`W::state`): position in 1/128 m, heading in 65536ths of a turn, velocity in 1/64 m/s, the
+/// aim point from the position, and fields that are zero left out behind a flags byte.
 pub const VERSION: u8 = 6;
 /// The bit of a state's move byte that says "in the air".
 const AIR: u8 = 0x80;
+/// A state's position steps a metre (in 24 bits each: up to 65 km), velocity and aim point steps.
+const STATE_POS: f32 = 128.0;
+const STATE_VEL: f32 = 64.0;
+const STATE_AIM: f32 = 64.0;
+/// Which of a state's fields follow (the others are zero).
+const S_ANIM: u8 = 1;
+const S_WEAPON: u8 = 2;
+const S_VEHICLE: u8 = 4;
+const S_OUTFIT: u8 = 8;
+const S_RIDE: u8 = 16;
+const S_AIM: u8 = 32;
 /// Counters of frames sent unreliably (states, the mirrored world) have this bit set: they are
 /// checked against their own last counter, so a late or lost datagram never blocks the reliable
 /// messages, and the other way round.
@@ -298,20 +311,42 @@ impl W {
         self.u16(s.len() as u16);
         self.0.extend_from_slice(s);
     }
+    /// A player state, quantised (see VERSION 6): about 30 bytes for a player walking, 72 before.
     fn state(&mut self, s: &PlayerState) {
-        self.v3(s.pos);
-        self.f32(s.heading);
-        self.v3(s.vel);
+        let pos = s.pos.map(|c| (c * STATE_POS).round().clamp(-8_388_607.0, 8_388_607.0) as i32);
+        let at = pos.map(|c| c as f32 / STATE_POS);
+        let aim = [0, 1, 2].map(|i| ((s.aim_at[i] - at[i]) * STATE_AIM).round()).map(|o| (o.abs() <= 32_767.0).then_some(o as i16));
+        let aim = if s.aim != 0 && aim.iter().all(Option::is_some) { Some((s.aim.min(2), aim.map(|o| o.unwrap_or(0)))) } else { None };
+        let ride = s.ride != 0 || s.seat != 0;
+        let flags = [(s.anim != 0, S_ANIM), (s.weapon != 0, S_WEAPON), (s.vehicle != 0, S_VEHICLE), (s.outfit != 0, S_OUTFIT), (ride, S_RIDE), (aim.is_some(), S_AIM)].iter().filter(|f| f.0).fold(0, |a, f| a | f.1);
+        for c in pos {
+            self.0.extend_from_slice(&c.to_le_bytes()[..3]);
+        }
+        self.u16((s.heading.rem_euclid(360.0) * 8192.0 / 45.0).round() as u32 as u16);
+        s.vel.iter().for_each(|&v| self.u16((v * STATE_VEL).round().clamp(-32_767.0, 32_767.0) as i16 as u16));
         self.u8(s.mv as u8 | if s.air { AIR } else { 0 });
-        self.u32(s.anim);
+        self.u8(flags);
         self.u16(s.health);
-        self.u32(s.weapon);
-        self.u64(s.vehicle);
-        self.u32(s.outfit);
-        self.u16(s.ride);
-        self.u8(s.seat as u8);
-        self.u8(s.aim);
-        self.v3(s.aim_at);
+        if s.anim != 0 {
+            self.u32(s.anim);
+        }
+        if s.weapon != 0 {
+            self.u32(s.weapon);
+        }
+        if s.vehicle != 0 {
+            self.u64(s.vehicle);
+        }
+        if s.outfit != 0 {
+            self.u32(s.outfit);
+        }
+        if ride {
+            self.u16(s.ride);
+            self.u8(s.seat as u8);
+        }
+        if let Some((a, off)) = aim {
+            self.u8(a);
+            off.iter().for_each(|&o| self.u16(o as u16));
+        }
         self.u8(s.shots);
         self.u32(s.t);
     }
@@ -624,15 +659,65 @@ impl<'a> R<'a> {
     fn model(&mut self) -> Result<String, Bad> {
         self.str(MAX_MODEL, Text::Ident, false)
     }
+    /// A field that is there only when its flag is, and then never zero (one way to say a thing).
+    fn nonzero<T: Default + PartialEq>(&mut self, on: bool, read: impl FnOnce(&mut Self) -> Result<T, Bad>) -> Result<T, Bad> {
+        if !on {
+            return Ok(T::default());
+        }
+        let v = read(self)?;
+        if v == T::default() { Err(Bad("zero")) } else { Ok(v) }
+    }
     fn state(&mut self) -> Result<PlayerState, Bad> {
-        let (pos, heading, vel, m) = (self.v3(WORLD)?, self.heading()?, self.v3(MAX_SPEED)?, self.u8()?);
-        Ok(PlayerState { pos, heading, vel, mv: Move::from_u8(m & !AIR).ok_or(Bad("move"))?, air: m & AIR != 0, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()?, outfit: self.u32()?, ride: self.u16()?, seat: {
-            let s = self.u8()? as i8;
-            if (-1..=8).contains(&s) { s } else { return Err(Bad("seat")) }
-        }, aim: {
+        let mut pos = [0f32; 3];
+        for c in pos.iter_mut() {
+            let b = self.take(3)?;
+            let v = (i32::from_le_bytes([b[0], b[1], b[2], 0]) << 8 >> 8) as f32 / STATE_POS;
+            if v.abs() > WORLD {
+                return Err(Bad("float"));
+            }
+            *c = v;
+        }
+        let heading = f32::from(self.u16()?) * 45.0 / 8192.0;
+        let mut vel = [0f32; 3];
+        for v in vel.iter_mut() {
+            *v = f32::from(self.i16()?) / STATE_VEL;
+            if v.abs() > MAX_SPEED {
+                return Err(Bad("float"));
+            }
+        }
+        let m = self.u8()?;
+        let mv = Move::from_u8(m & !AIR).ok_or(Bad("move"))?;
+        let flags = self.u8()?;
+        if flags & !(S_ANIM | S_WEAPON | S_VEHICLE | S_OUTFIT | S_RIDE | S_AIM) != 0 {
+            return Err(Bad("flags"));
+        }
+        let health = self.u16()?;
+        let anim = self.nonzero(flags & S_ANIM != 0, |r| r.u32())?;
+        let weapon = self.nonzero(flags & S_WEAPON != 0, |r| r.u32())?;
+        let vehicle = self.nonzero(flags & S_VEHICLE != 0, |r| r.u64())?;
+        let outfit = self.nonzero(flags & S_OUTFIT != 0, |r| r.u32())?;
+        let (ride, seat) = self.nonzero(flags & S_RIDE != 0, |r| {
+            let ride = r.u16()?;
+            let s = r.u8()? as i8;
+            if (-1..=8).contains(&s) { Ok((ride, s)) } else { Err(Bad("seat")) }
+        })?;
+        let (aim, aim_at) = if flags & S_AIM != 0 {
             let a = self.u8()?;
-            if a <= 2 { a } else { return Err(Bad("aim")) }
-        }, aim_at: self.v3(WORLD)?, shots: self.u8()?, t: self.u32()? })
+            if !(1..=2).contains(&a) {
+                return Err(Bad("aim"));
+            }
+            let mut at = [0f32; 3];
+            for i in 0..3 {
+                at[i] = pos[i] + f32::from(self.i16()?) / STATE_AIM;
+                if at[i].abs() > WORLD {
+                    return Err(Bad("float"));
+                }
+            }
+            (a, at)
+        } else {
+            (0, [0.0; 3])
+        };
+        Ok(PlayerState { pos, heading, vel, mv, air: m & AIR != 0, anim, health, weapon, vehicle, outfit, ride, seat, aim, aim_at, shots: self.u8()?, t: self.u32()? })
     }
     fn anim(&mut self) -> Result<String, Bad> {
         let s = self.str(MAX_ANIM, Text::Free, true)?;
@@ -640,6 +725,14 @@ impl<'a> R<'a> {
     }
     fn roster(&mut self) -> Result<Roster, Bad> {
         Ok(Roster { slot: self.slot()?, name: self.name()?, model: self.model()? })
+    }
+}
+
+/// A state as it comes out at the other end (quantised): what the smoothing simulations feed on.
+pub fn wire_state(s: PlayerState) -> PlayerState {
+    match decode(&encode(&Envelope { session: 0, counter: 1, msg: Msg::State(s) })).map(|e| e.msg) {
+        Ok(Msg::State(s)) => s,
+        _ => s,
     }
 }
 
@@ -792,14 +885,19 @@ mod tests {
         assert_eq!(with(Msg::Bye, |b| b[2] = 9), Err(Bad("version")));
         assert_eq!(with(Msg::Bye, |b| b[H] = 200), Err(Bad("type")));
         assert_eq!(with(Msg::PeerLeave { slot: 1 }, |b| b[H + 1] = 16), Err(Bad("slot")));
-        // NaN x in a state
-        assert_eq!(with(Msg::State(st()), |b| b[H + 1..H + 5].copy_from_slice(&f32::NAN.to_le_bytes())), Err(Bad("float")));
-        assert_eq!(with(Msg::State(st()), |b| b[H + 1..H + 5].copy_from_slice(&1e9f32.to_le_bytes())), Err(Bad("float")));
-        // move state byte is after pos, heading, vel
-        assert_eq!(with(Msg::State(st()), |b| b[H + 1 + 28] = 6), Err(Bad("move")));
-        assert_eq!(with(Msg::State(st()), |b| b[H + 1 + 28] = 0x86), Err(Bad("move")), "in the air, and no such move");
+        // x of a state beyond the world (65 km in 24 bits)
+        assert_eq!(with(Msg::State(st()), |b| b[H + 1..H + 4].copy_from_slice(&[0xff, 0xff, 0x7f])), Err(Bad("float")));
+        // a velocity beyond the limit
+        assert_eq!(with(Msg::State(st()), |b| b[H + 12..H + 14].copy_from_slice(&32_767i16.to_le_bytes())), Err(Bad("float")));
+        // move state byte is after pos (9), heading (2), vel (6); then the flags and the health
+        const MV: usize = H + 1 + 17;
+        assert_eq!(with(Msg::State(st()), |b| b[MV] = 6), Err(Bad("move")));
+        assert_eq!(with(Msg::State(st()), |b| b[MV] = 0x86), Err(Bad("move")), "in the air, and no such move");
+        assert_eq!(with(Msg::State(st()), |b| b[MV + 1] |= 0x40), Err(Bad("flags")));
+        // the anim (first after the health) said to be there and zero: one way only to say "none"
+        assert_eq!(with(Msg::State(st()), |b| b[MV + 4..MV + 8].copy_from_slice(&[0; 4])), Err(Bad("zero")));
         // the same byte carries "in the air" in its top bit
-        let grounded = with(Msg::State(st()), |b| b[H + 1 + 28] &= 0x7f).unwrap();
+        let grounded = with(Msg::State(st()), |b| b[MV] &= 0x7f).unwrap();
         assert_eq!(grounded.msg, Msg::State(PlayerState { air: false, ..st() }));
         assert_eq!(with(Msg::World { hour: 1, minute: 2, second: 3, weather: 0 }, |b| b[H + 1] = 24), Err(Bad("clock")));
         assert_eq!(with(Msg::States(vec![]), |b| b[H + 1] = 17), Err(Bad("count")));
@@ -880,6 +978,22 @@ mod tests {
             let n = encode(&Envelope { session: 1, counter: 1, msg }).len() + crate::crypto::OVERHEAD + 1;
             assert!(n <= 1100, "{n} bytes");
         }
+    }
+
+    #[test]
+    fn states_are_quantised_finely_and_small() {
+        let walk = PlayerState { pos: [-4321.123, 1234.567, 31.25], heading: 123.456, vel: [1.234, -0.567, 0.01], mv: Move::Walk, health: 200, outfit: 9, shots: 3, t: 99, ..PlayerState::default() };
+        let b = encode(&Envelope { session: 1, counter: 1, msg: Msg::State(walk) });
+        assert_eq!(b.len() - 16, 30, "a walking player's state in bytes (72 before)");
+        let w = wire_state(walk);
+        assert!((0..3).all(|i| (w.pos[i] - walk.pos[i]).abs() <= 0.5 / 128.0 && (w.vel[i] - walk.vel[i]).abs() <= 0.5 / 64.0), "{w:?}");
+        assert!((w.heading - walk.heading).abs() < 0.003);
+        assert_eq!((w.mv, w.health, w.outfit, w.shots, w.t, w.aim, w.ride, w.seat), (walk.mv, 200, 9, 3, 99, 0, 0, 0));
+        // an aim point beyond what the offset holds is not sent (the host drops one past 80 m anyway)
+        let far = wire_state(PlayerState { aim: 1, aim_at: [700.0, 0.0, 0.0], ..PlayerState::default() });
+        assert_eq!((far.aim, far.aim_at), (0, [0.0; 3]));
+        let near = wire_state(PlayerState { pos: [10.0, 0.0, 0.0], aim: 2, aim_at: [50.5, -3.25, 1.0], seat: -1, ..PlayerState::default() });
+        assert_eq!((near.aim, near.aim_at, near.seat, near.ride), (2, [50.5, -3.25, 1.0], -1, 0));
     }
 
     #[test]

@@ -1133,3 +1133,27 @@ Round end (03:25): game closed unsaved (nosave blocked every save), settings.ini
 worldsmith `ebca35c` (mods-custom\worldsmith_core.dll; backup of `083395b` beside it as .bak-083395b), `altify_mp.dll` =
 main `c05d415` code (backup of the round 18 plugin: F:\gta6-work\altify_mp.dll.bak-359670a). Bot rebuilt from the same
 tree (protocol 4, unchanged wire format). Plugin tests: 67 unit, 8 loopback; core tests: 415.
+
+## Round 22 (protocol 5, mp6 build 0a5f961, live)
+
+Game minimized and silent, log evidence only (no pictures), bots on 127.0.0.1 from the ruled bot path, core worldsmith
+`0d808f2`.
+
+- `/host` alone: hosting about 250 ms after the command, the made pass is only in the chat box. The core used to log
+  every chat and devcmd line with its answer, so the pass reached worldsmith.log; core `3d3d7d8` and `0d808f2` keep
+  host and join lines and any answer holding a word of the pass out of the log. After that fix: not in the log.
+- `/host 12345678`: refused with the too common message.
+- Typed pass and 3 bots (swarm, person script, 200 s): all joined, three jason puppets live and walking for 3 minutes,
+  `/players` 4 players at each look, no error lines (only the guarded stale handle refusals). Hosting 724 ms after the
+  command, Argon2id at 64 MiB included.
+- Wrong pass straight at the host address, 7 tries: tries 1 to 5 fail the handshake, 6 and 7 are refused by the host
+  (shut out for a minute), never a slot. The host itself logs nothing for this; the evidence is the bot side.
+- Protocol 4 bot: by discovery "no host with that pass on this network"; by address the handshake fails before any
+  version check (the keys differ). Host unaffected.
+- `relay_only=1` in `plugins\altify_mp.settings.txt`, read at plugin load (a reload is needed): 2 bots joined,
+  `/players` shows `relay 125 ms` and `relay 129 ms`, UDP port 0. Settings file removed after.
+
+Round end: game closed unsaved (5 saves blocked), settings.ini and options.ini equal to `.user-backup`, no bots, guards
+or watchers left. Installed: `altify_mp.dll` from mp6 (backup of the protocol 4 plugin in F:\gta6-work\round22), bot
+at F:\gta6-work\altify-mp-bot.exe is the mp6 build (protocol 4 bot kept as round22\altify-mp-bot-v4.exe). Plugin tests:
+84 unit, 8 loopback.

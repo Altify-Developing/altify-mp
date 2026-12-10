@@ -1419,6 +1419,59 @@ mod tests {
         assert!(notes <= 6, "{notes}");
     }
 
+    /// Seven joiners each send as much as the link lets through (net::PEER_RATE, 300 frames a
+    /// second) for ten seconds, the worst of every kind: the host's work and what it sends on stay
+    /// bounded, whatever they send.
+    #[test]
+    fn a_full_party_at_the_rate_limit_costs_the_host_a_bounded_amount() {
+        let t = Instant::now();
+        let mut s = vec![Session::new(keys(), Role::Host, "H", "jason", t)];
+        s.extend((1..PARTY_CAP).map(|i| Session::new(keys(), Role::Joiner, &format!("J{i}"), "jason", t)));
+        let mut room = Room::new(s, t);
+        room.pump(t);
+        room.s[0].set_state(PlayerState::default());
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+            s.take_out();
+        });
+        let look = format!("S=7444/5555;K={}", vec!["1a:2"; 96].join(","));
+        let (mut out_frames, mut out_bytes, mut events) = (0usize, 0usize, 0usize);
+        let clock = Instant::now();
+        const SECS: u64 = 10;
+        for step in 0..SECS * 300 {
+            let now = t + Duration::from_micros(step * 1_000_000 / 300);
+            for j in 1..PARTY_CAP {
+                let msg = match step % 6 {
+                    0 => Msg::Chat { text: "x".repeat(MAX_CHAT) },
+                    1 => Msg::Look { look: look.clone() },
+                    2 => Msg::Skin { model: format!("m{step}") },
+                    3 => Msg::Hit { target: 0, amount: MAX_HIT, weapon: 0 },
+                    4 => Msg::Anim { name: "twerk".into() },
+                    _ => Msg::State(PlayerState { vehicle: step, ..PlayerState::default() }),
+                };
+                let f = forge(&mut room, j, msg);
+                room.s[0].on_frame(&f, now);
+            }
+            room.s[0].tick(now);
+            events += room.s[0].take_events().len();
+            for (_, f) in room.s[0].take_out() {
+                // a broadcast goes to every joiner
+                let n = if f[0] == BROADCAST { PARTY_CAP - 1 } else { 1 };
+                out_frames += n;
+                out_bytes += n * f.len();
+            }
+        }
+        let spent = clock.elapsed();
+        let (fps, bps) = (out_frames as u64 / SECS, out_bytes as u64 / SECS);
+        eprintln!("host under a full party at the limit: {fps} frames and {bps} bytes a second out, {} events a second, {spent:?} for {} frames in", events as u64 / SECS, SECS * 300 * (PARTY_CAP as u64 - 1));
+        // per second at most: states 20, hellos, and per joiner 1 chat, 2 looks or anims, 0.2
+        // skins, all to the 7 others; hits go to one player
+        assert!(fps < 600, "{fps} frames a second out");
+        assert!(bps < 400_000, "{bps} bytes a second out");
+        assert!(events as u64 / SECS < 1000, "{events} events");
+        assert!(spent < Duration::from_secs(20), "21,000 frames took {spent:?}");
+    }
+
     /// Thousands of messages of every kind with odd values, sealed with the pass, from a joiner to
     /// the host and from a host to a joiner: no panic, and nothing that comes out is about anyone
     /// but the sender (host side), or more than the budgets (joiner side).

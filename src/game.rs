@@ -1083,7 +1083,7 @@ pub fn catch_up(blend: f32, err: f32) -> f32 {
 // - a grounded player whose puppet stays more than Z_LEVEL off for Z_PATIENCE: it may stand on
 //   another floor. Only when this world has ground at the player's height under the puppet is it
 //   brought there, a part of the way per tick. With no such ground it is left where it stands.
-// A pure height error is put right in one jump only past Z_HARD.
+// A pure height error is put right in one jump only past Z_HARD (under the map, a teleport).
 /// A height difference up to this (m) is left alone even for a player in the air: a jump, a step.
 const Z_FREE: f32 = 1.5;
 const Z_LEVEL: f32 = 2.5;
@@ -1179,11 +1179,14 @@ pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aimin
         return snap(w, out);
     }
     let dz = p.pos[2] - cur[2];
+    // far off in height alone: under the map (a puppet waits 40 m under the car its player
+    // drives, and is back on foot when the player gets out), fallen through, or a teleport
+    // straight up or down
+    if dz.abs() > Z_HARD {
+        return snap(w, out);
+    }
     let k = 1.0 - (-dt / Z_BLEND).exp();
     if air && (w.carried || dz.abs() > Z_FREE) {
-        if dz.abs() > Z_HARD {
-            return snap(w, out);
-        }
         out.lift_began = !w.carried;
         w.lifts += u32::from(!w.carried);
         let from = w.held.filter(|_| w.carried).unwrap_or(cur);
@@ -2606,7 +2609,7 @@ mod tests {
         let none = |_x: f32, _y: f32, _from: f32| None;
         let t0 = Instant::now();
         let p = |z: f32| Pose { pos: [0.0, 0.0, z], heading: 0.0, vel: [0.0; 3] };
-        // grounded, 25 m off for a minute: never touched
+        // grounded, 25 m off for a minute, no ground of ours at its player's height: never touched
         let mut w = Walk::default();
         for i in 0..6000 {
             let out = plan(&mut w, t0 + Duration::from_millis(i * 10), [0.0; 3], p(25.0), false, false, 0, &none);
@@ -2616,10 +2619,17 @@ mod tests {
         let out = plan(&mut w, t0 + Duration::from_millis(60_010), [0.0; 3], p(25.0), true, false, 0, &none);
         let (pos, ..) = out.place.unwrap();
         assert!(!out.snapped && out.lift_began && pos[2] > 0.0 && pos[2] <= 0.4, "{out:?}");
-        // in the air 31 m up: a teleport
+        // 31 m off: a teleport, in the air or not (a puppet waits 40 m under the car its player
+        // drives; when the player gets out it is on the spot at once)
+        for air in [true, false] {
+            let mut w = Walk::default();
+            let out = plan(&mut w, t0, [0.0; 3], p(31.0), air, false, 0, &none);
+            assert!(out.snapped && w.snaps == 1);
+        }
+        let ground = |_x: f32, _y: f32, from: f32| (from >= 9.0).then_some(9.0);
         let mut w = Walk::default();
-        let out = plan(&mut w, t0, [0.0; 3], p(31.0), true, false, 0, &none);
-        assert!(out.snapped && w.snaps == 1);
+        let out = plan(&mut w, t0, [0.0, 0.0, -30.0], p(10.0), false, false, 0, &ground);
+        assert_eq!(out.place.map(|x| x.0), Some([0.0, 0.0, 10.0]), "from under the car onto the ground");
     }
 
     #[test]

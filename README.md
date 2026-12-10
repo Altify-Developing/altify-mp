@@ -5,8 +5,44 @@ pass. Every player runs their own game. The host's world sets the time, the weat
 people and traffic around the players. Everyone else appears as a real person in your world who
 walks, runs, drives, rides, emotes and falls when hit, wearing their own clothes and body sliders.
 
-There's nothing to set up: no port forwarding, no VPN, no server. `/host` and
-`/join <pass>` are all you need.
+No port forwarding, VPN or server is needed: `/host` and `/join <pass>` find each other through
+the local network, public lookup services and relays.
+
+Version 0.1.0, protocol 5 (Menu > Plugins shows both). Needs the
+[wstrainer-expanded](https://github.com/Altify-Developing/wstrainer-expanded) trainer with plugin
+API 1.9. Installing, updating, removing and reporting a bug: [INSTALL.md](INSTALL.md). What
+changed: [CHANGELOG.md](CHANGELOG.md).
+
+Paths below use `%LOCALAPPDATA%\worldsmith\`, the trainer's usual data folder. It is the folder
+that holds `worldsmith.log`; [INSTALL.md](INSTALL.md) says how to find it if yours is elsewhere.
+
+## Status
+
+Every live test so far ran on one PC: the game hosting and test bots joining over 127.0.0.1,
+read mostly from the logs ([TESTLOG.md](TESTLOG.md)).
+
+| Part | Status |
+|---|---|
+| Host, join, leave, `/players`, kick, a full party, version mismatch | seen live with bots |
+| Pass handling: made passes, common passes refused, wrong passes refused | seen live with bots |
+| Puppets walking, running, driving, riding, emotes, falling, dying | seen live with bots |
+| Looks (body sliders, clothes), `/skin` | seen live with bots; clothes across body models not handled |
+| Weapons, aiming, shots on puppets | seen live; some shots do not show, armed puppets fall behind now and then |
+| The host's time, weather, people and traffic | seen live with bots |
+| Shared cars (`/mpcar`) | seen live riding; driving together is not synced |
+| Internet lookup (n0 DNS, DHT) and the relay path | seen live bot to bot on one PC |
+| Two real players on two PCs, hole punching through two real routers | untested |
+| Your own relay or pkarr server (RELAY.md) | untested |
+| A crash with 7 story puppets | seen once, not explained; capped at 3 |
+
+## The four repositories
+
+| Repository | What it is |
+|---|---|
+| [wstrainer-expanded](https://github.com/Altify-Developing/wstrainer-expanded) | The trainer that loads this plugin (fork of worldsmith by worldsmithh). |
+| [altify-mp](https://github.com/Altify-Developing/altify-mp) (this one) | Multiplayer. |
+| [altify-map](https://github.com/Altify-Developing/altify-map) | The F2 map with a 3D mode. |
+| [altify-lua](https://github.com/Altify-Developing/altify-lua) | Lua scripts and the F4 Lua console. |
 
 ## Contents
 
@@ -22,17 +58,20 @@ There's nothing to set up: no port forwarding, no VPN, no server. `/host` and
 10. [Security and privacy](#security-and-privacy)
 11. [Why antivirus may flag this, and how to verify the build](#why-antivirus-may-flag-this-and-how-to-verify-the-build)
 12. [Build it yourself](#build-it-yourself)
+13. [Credits](#credits) and [Licence](#licence)
 
 ## Install
 
-1. You need worldsmith-expanded with plugin API **1.9** or newer. Menu > Plugins lists the
+The full steps, with updating, removing and bug reports, are in [INSTALL.md](INSTALL.md).
+
+1. You need wstrainer-expanded (worldsmith-expanded) with plugin API **1.9** or newer. Menu > Plugins lists the
    plugins it loaded, with their versions. Every player needs the same plugin version: a
    player with another one is told "version mismatch" and who has to update. Protocol 5 turns
    the pass into keys differently from protocol 4, so a protocol 4 player and a protocol 5 host
    don't find each other at all ("no host found"): everyone updates together.
 2. Get `altify_mp.dll` from the Releases page and check its SHA-256 (see
    [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build)), or build it yourself.
-3. Put it in `mods\worldsmith\plugins\`.
+3. Put it in `%LOCALAPPDATA%\worldsmith\plugins\`.
 4. Start the game. Menu > Plugins lists "Altify MP".
 
 To uninstall, delete the DLL. It doesn't change your game files or saves.
@@ -166,7 +205,7 @@ the menu is open.
 
 ## Settings
 
-`mods\worldsmith\plugins\altify_mp.settings.txt` (created when you set something; every line
+`%LOCALAPPDATA%\worldsmith\plugins\altify_mp.settings.txt` (created when you set something; every line
 is optional):
 
 ```
@@ -291,10 +330,11 @@ To verify:
 ## Build it yourself
 
 ```
-cargo test
-cargo build --release
+cargo test --release --locked
+cargo build --release --locked
 ```
 
+CI runs the same two commands on every push ([.github/workflows/build.yml](.github/workflows/build.yml)).
 Windows, Rust 1.91 or newer (`x86_64-pc-windows-msvc`). The output is
 `target\release\altify_mp.dll`, about 14 MB. All dependencies come from crates.io at pinned
 versions (NETWORKING.md lists them with their licences).
@@ -325,7 +365,8 @@ in the settings file put the same bad network on the game's own link.
 
 - Plugin API: "worldsmith by worldsmithh" (`src/ws_api.rs` is copied from its plugin ABI): see
   its NOTICE.md.
-- Networking: iroh by n0 (MIT OR Apache-2.0), and the RustCrypto AEAD and Argon2 crates.
+- Networking: iroh by n0 (MIT OR Apache-2.0), and the RustCrypto AEAD and Argon2 crates. Every
+  dependency and its licence: [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## Licence
 

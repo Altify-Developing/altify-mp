@@ -41,6 +41,9 @@ impl Client {
     pub fn join(pass: &str, name: &str, model: &str, cfg: &NetConfig, lan_port: u16, manual: Option<SocketAddr>) -> Result<Client, String> {
         let keys = Keys::derive(pass)?;
         let mut cfg = cfg.clone();
+        if manual.is_some() && cfg.relay_only {
+            return Err("relay_only=1 never connects directly: join without the address, or set relay_only=0".into());
+        }
         let found_by = if let Some(a) = manual {
             cfg.direct.insert(0, a);
             "typed address"

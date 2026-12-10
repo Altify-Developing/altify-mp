@@ -532,6 +532,12 @@ pub fn net_config(h: &Host) -> NetConfig {
     c.dht = on("dht", true);
     c.mdns = on("mdns", true);
     c.port = h.setting("port").and_then(|p| p.trim().parse().ok()).unwrap_or(crate::net::DEFAULT_PORT);
+    // relay_only=1: never a direct path, so other players never see our IP (the relay does)
+    c.relay_only = on("relay_only", false);
+    if c.relay_only {
+        c.lan = false;
+        c.mdns = false;
+    }
     // a bad network on purpose (testing): sim_lag and sim_jitter in ms one way, sim_loss in percent
     let num = |k: &str| h.setting(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
     c.sim = crate::net::Sim { lag_ms: num("sim_lag").min(2000.0) as u32, jitter_ms: num("sim_jitter").min(2000.0) as u32, loss: num("sim_loss").min(90.0) };

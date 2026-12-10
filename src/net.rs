@@ -174,7 +174,8 @@ pub struct NetConfig {
     pub mdns: bool,
     /// The LAN / VPN probe (lan.rs) before the internet lookups.
     pub lan: bool,
-    /// No direct IP paths at all, relay only (tests of the relay fallback).
+    /// No direct IP paths at all, relay only (`relay_only=1`): the other players never learn our
+    /// IP address, the relay still does. Costs latency (every packet goes through the relay).
     pub relay_only: bool,
     /// The host's UDP port (0 picks one); joiners always pick one.
     pub port: u16,
@@ -254,25 +255,81 @@ pub fn relay_mode(cfg: &NetConfig) -> Result<RelayMode, String> {
     })
 }
 
+/// What an endpoint tells the lookup services, and how it reaches others.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Publish our relay to n0's DNS (pkarr), look others up there.
+    pub dns_publish: bool,
+    pub dns_lookup: bool,
+    pub dht_publish: bool,
+    pub dht_lookup: bool,
+    /// Announce ourselves by mDNS on the LAN, look others up by it.
+    pub mdns_advertise: bool,
+    pub mdns_lookup: bool,
+    /// IP sockets (direct paths, hole punching), and UPnP / NAT-PMP port mapping.
+    pub ip: bool,
+    pub portmap: bool,
+}
+
+/// Only the host is ever looked up: a joiner publishes nothing (it dials, it is never dialed by
+/// id), which spares the DHT and n0's DNS one record per joiner and keeps joiners' ids out of
+/// them. Relay only means no IP socket at all, so no direct path can be made either way.
+pub fn plan(cfg: &NetConfig, host: bool) -> Plan {
+    let ip = !cfg.relay_only;
+    Plan {
+        dns_publish: host && cfg.n0_dns,
+        dns_lookup: cfg.n0_dns,
+        dht_publish: host && cfg.dht,
+        dht_lookup: cfg.dht,
+        mdns_advertise: host && cfg.mdns && ip,
+        mdns_lookup: cfg.mdns && ip,
+        ip,
+        portmap: ip && !cfg.loopback,
+    }
+}
+
 fn builder(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<iroh::endpoint::Builder, String> {
+    use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
+    let p = plan(cfg, accept);
+    if cfg.relay_only && relay_mode(cfg).is_ok_and(|m| matches!(m, RelayMode::Disabled)) {
+        return Err("relay_only=1 needs a relay: set relay=default or list yours in relays=".into());
+    }
     let mut b = Endpoint::builder(presets::Minimal).secret_key(secret);
     b = b.relay_mode(relay_mode(cfg)?);
-    if cfg.n0_dns {
-        b = b.address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns()).address_lookup(iroh::address_lookup::PkarrResolver::n0_dns()).address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns());
+    if p.dns_publish {
+        b = b.address_lookup(PkarrPublisher::n0_dns());
     }
-    if cfg.dht {
-        b = b.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
+    if p.dns_lookup {
+        b = b.address_lookup(PkarrResolver::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
     }
-    if cfg.mdns {
-        b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder().service_name("altify-mp"));
+    if p.dht_lookup {
+        let d = iroh_mainline_address_lookup::DhtAddressLookup::builder();
+        b = b.address_lookup(if p.dht_publish { d } else { d.no_publish() });
+    }
+    if p.mdns_lookup {
+        b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder().service_name("altify-mp").advertise(p.mdns_advertise));
     }
     if accept {
         b = b.alpns(vec![ALPN.to_vec()]);
     }
-    if cfg.relay_only {
+    if !p.portmap {
+        b = b.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
+    }
+    if !p.ip {
         b = b.clear_ip_transports();
     }
     Ok(b)
+}
+
+/// The address a joiner dials: the host's id, and the addresses to try first (none relay only).
+pub fn dial_addr(host: EndpointId, cfg: &NetConfig) -> EndpointAddr {
+    let mut addr = EndpointAddr::new(host);
+    if !cfg.relay_only {
+        for d in &cfg.direct {
+            addr = addr.with_ip_addr(*d);
+        }
+    }
+    addr
 }
 
 async fn bind(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<Endpoint, String> {
@@ -583,10 +640,7 @@ impl Link {
         let (tx, cmd) = unbounded_channel::<Cmd>();
         let (out, rx) = mpsc::channel();
         let paths: Paths = Arc::default();
-        let mut addr = EndpointAddr::new(host);
-        for d in &cfg.direct {
-            addr = addr.with_ip_addr(*d);
-        }
+        let addr = dial_addr(host, cfg);
         {
             let (ep, out, paths, wait, keys, me) = (ep.clone(), out.clone(), paths.clone(), cfg.dial_timeout, keys.clone(), ep.id());
             rt.spawn(async move {
@@ -932,6 +986,44 @@ mod tests {
         let t1 = Instant::now();
         link.close();
         assert!(t1.elapsed() < Duration::from_secs(5), "closing is bounded: {:?}", t1.elapsed());
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn joiners_publish_nothing_and_relay_only_has_no_ip_at_all() {
+        let c = NetConfig::default();
+        let (h, j) = (plan(&c, true), plan(&c, false));
+        assert!(h.dns_publish && h.dht_publish && h.mdns_advertise && h.ip && h.portmap);
+        assert!(!j.dns_publish && !j.dht_publish && !j.mdns_advertise, "a joiner is never looked up: {j:?}");
+        assert!(j.dns_lookup && j.dht_lookup && j.mdns_lookup && j.ip);
+        let ro = NetConfig { relay_only: true, ..NetConfig::default() };
+        for p in [plan(&ro, true), plan(&ro, false)] {
+            assert!(!p.ip && !p.portmap && !p.mdns_advertise && !p.mdns_lookup, "{p:?}");
+        }
+        assert!(!plan(&NetConfig::local_only(), true).portmap, "tests never probe the router");
+        // a typed or found address is not dialed relay only
+        let id = SecretKey::generate().public();
+        let mut d = NetConfig { direct: vec![SocketAddr::from(([10, 0, 0, 5], 27015))], ..NetConfig::default() };
+        assert_eq!(dial_addr(id, &d).ip_addrs().count(), 1);
+        d.relay_only = true;
+        assert_eq!(dial_addr(id, &d).ip_addrs().count(), 0);
+        // relay only without a relay can't work, and says so
+        let none = NetConfig { relay_only: true, ..NetConfig::local_only() };
+        assert!(builder(&none, SecretKey::generate(), true).err().is_some_and(|e| e.contains("needs a relay")));
+    }
+
+    /// A relay only endpoint (here with a relay on this PC that is not there) has no IP socket:
+    /// nothing to hole punch with, no address to give a peer. Nothing listens anywhere.
+    #[test]
+    fn a_relay_only_endpoint_binds_no_ip_socket() {
+        let cfg = NetConfig { relay_only: true, relays: vec!["https://127.0.0.1:9".into()], ..NetConfig::local_only() };
+        let rt = runtime().unwrap();
+        for host in [true, false] {
+            let ep = rt.block_on(bind(&cfg, SecretKey::generate(), host)).unwrap();
+            assert!(ep.bound_sockets().is_empty(), "{:?}", ep.bound_sockets());
+            assert_eq!(ep.addr().ip_addrs().count(), 0);
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), ep.close()).await }).ok();
+        }
         rt.shutdown_timeout(Duration::from_secs(1));
     }
 

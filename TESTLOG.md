@@ -1108,3 +1108,28 @@ GET_ENTITY_MODEL (`6DEF2C9A2589560C`) on all seven puppets read `fbf1dae41545b75
 Then 7 with the soak load but no deaths (walking, aiming, firing, bad link), 180 s: no crash, 15 snaps, `lost 0`.
 crashes.log unchanged (last entry 2026-12-08). The cap of 3 stays the default until a long run with deaths has passed
 (below).
+
+The round 6 condition at 7 (story7die, story7long): the full soak load with deaths (dead 5 s of every 30, bad link,
+firing), `story_puppets=7`, 180 s and then 600 s: no crash, `last err 0`, `lost 0`, 12 and 34 snap lines, crashes.log
+unchanged. With protocol 4 a death plays the dead pose instead of deleting the puppet, so the deletion path of the
+analysis (mp-7jason-analysis.md, section 4.2) no longer runs on every death; that may be why. Not changed in code: the
+default cap stays 3 this round. Raising it to 7 is now backed by about 20 minutes of seven Jason puppets in five
+runs with no crash.
+
+### Events (Part B)
+
+See mod-src\EVENTS.md, round 19: no progress on the road events (drivebyplayer and vehiclehitsquad end after 0.5 to
+0.8 s on failed test 0, hopoutambush has no thread), freewayprotests likely runs as program 0xE236ABC5, dronerace
+nothing, `force` on a running cooldown still not exercised.
+
+### Not done or open
+
+- Stairs and a bridge; swimming (no water test native found).
+- Getting out of a car (no in-vehicle native here); a wrecked car puppet (could not wreck a moving one).
+- What each puppet showed for a foreign look, and the clip emotes, by eye: no pictures with the window minimized.
+
+Round end (03:25): game closed unsaved (nosave blocked every save), settings.ini and options.ini equal to their
+`.user-backup` copies, `plugins\altify_mp.settings.txt` removed, no bots, guards or watchers left. Installed: core
+worldsmith `ebca35c` (mods-custom\worldsmith_core.dll; backup of `083395b` beside it as .bak-083395b), `altify_mp.dll` =
+main `c05d415` code (backup of the round 18 plugin: F:\gta6-work\altify_mp.dll.bak-359670a). Bot rebuilt from the same
+tree (protocol 4, unchanged wire format). Plugin tests: 67 unit, 8 loopback; core tests: 415.

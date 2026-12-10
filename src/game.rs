@@ -558,6 +558,12 @@ fn is_story(model: &str) -> bool {
     model == crate::DEFAULT_MODEL || STORY_KEYS.contains(&model)
 }
 
+/// A person the host streams that we may make: never a story lead (heavy: a few at once crashed
+/// the game in a soak), whatever a host sends. The players' own puppets are capped apart.
+pub fn mirror_ped_ok(model: u64) -> bool {
+    model != 0 && !is_story(&format!("{model:016x}"))
+}
+
 /// What "jason" spawns as: the `jason_key` setting (hex), else Jason's model name.
 fn jason_model(h: &Host) -> String {
     h.setting("jason_key").map(|k| k.trim().to_ascii_lowercase()).filter(|k| k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_else(|| JASON_MODEL.to_string())
@@ -1973,7 +1979,7 @@ impl Worker {
             }
             Event::World { hour, minute, second, weather } => s.world = Some((hour, minute, second, weather)),
             Event::Peds(sent, v) => {
-                for p in v {
+                for p in v.into_iter().filter(|p| mirror_ped_ok(p.model)) {
                     let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror::new(false, p.model, now));
                     mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
                 }
@@ -2973,6 +2979,14 @@ mod tests {
         assert!(aim_again_standing(AIM_MOVE_FIRING + 0.1, Some(ms(100)), true), "a clearly new target");
         assert!(aim_again_standing(0.0, Some(AIM_AGAIN_FIRING + ms(1)), true));
         assert!(aim_again_standing(0.0, None, true));
+    }
+
+    #[test]
+    fn a_host_cannot_have_us_make_story_leads_as_its_people() {
+        assert!(!mirror_ped_ok(0xfbf1_dae4_1545_b75d));
+        assert!(!mirror_ped_ok(0x6b13_b6b4_3f95_9856));
+        assert!(!mirror_ped_ok(0));
+        assert!(mirror_ped_ok(NEUTRAL_KEY));
     }
 
     #[test]

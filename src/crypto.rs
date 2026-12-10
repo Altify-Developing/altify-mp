@@ -11,7 +11,8 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 pub const MIN_PASS: usize = 8;
 pub const MAX_PASS: usize = 128;
-const SALT: &[u8] = b"altify-mp/v1/pass";
+/// v2 with protocol 5 (the stronger Argon2 cost): a pass gives other keys than under v1.
+const SALT: &[u8] = b"altify-mp/v2/pass";
 const NONCE: usize = 24;
 /// Bytes a sealed frame adds: the nonce and the tag.
 pub const OVERHEAD: usize = NONCE + 16;
@@ -126,11 +127,35 @@ pub fn make_pass() -> String {
     b.iter().map(|&i| WORDS[usize::from(i)]).collect::<Vec<_>>().join("-")
 }
 
+/// Argon2id cost: RFC 9106's second recommended setting (64 MiB, 3 passes; one lane, as the
+/// crate runs lanes one after another anyway). The host's node id is public while it hosts and the
+/// salt has to be fixed (a joiner has nothing but the pass), so every guess at a pass costs this.
+/// Protocol 4 used 19 MiB and 2 passes, OWASP's floor for stored passwords.
+pub const KDF_MIB: u32 = 64;
+pub const KDF_PASSES: u32 = 3;
+
+/// The last few passes derived and their keys: a rejoin, or the LAN probe and the dial, need not
+/// pay the cost again.
+static CACHE: std::sync::Mutex<Vec<(String, Keys)>> = std::sync::Mutex::new(Vec::new());
+
 impl Keys {
-    /// Slow on purpose (about 50 ms optimised): run it off the game threads.
+    /// Slow on purpose (a few hundred ms optimised): run it off the game threads.
     pub fn derive(pass: &str) -> Result<Keys, String> {
         check_pass(pass)?;
-        let params = argon2::Params::new(19 * 1024, 2, 1, Some(80)).map_err(|e| e.to_string())?;
+        let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, k)) = cache.iter().find(|(p, _)| p == pass) {
+            return Ok(k.clone());
+        }
+        let k = Self::derive_uncached(pass)?;
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((pass.to_string(), k.clone()));
+        Ok(k)
+    }
+
+    fn derive_uncached(pass: &str) -> Result<Keys, String> {
+        let params = argon2::Params::new(KDF_MIB * 1024, KDF_PASSES, 1, Some(80)).map_err(|e| e.to_string())?;
         let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut out = [0u8; 80];
         a.hash_password_into(pass.as_bytes(), SALT, &mut out).map_err(|e| e.to_string())?;
@@ -188,6 +213,9 @@ pub fn random_u32() -> u32 {
 mod tests {
     use super::*;
 
+    /// The room id of "kdf cost pass 1" under protocol 5's keys.
+    const KNOWN_ROOM_PREFIX: &str = "6f323496";
+
     #[test]
     fn same_pass_same_room_and_key() {
         let (a, b) = (Keys::derive("correct horse").unwrap(), Keys::derive("correct horse").unwrap());
@@ -220,6 +248,20 @@ mod tests {
         assert!(check_pass("tab\there!").is_err());
         assert!(check_pass(&"x".repeat(129)).is_err());
         assert!(Keys::derive("1234567").is_err());
+    }
+
+    #[test]
+    fn the_kdf_cost_is_the_current_guidance_and_cached() {
+        // RFC 9106 section 4, second recommended option: 64 MiB, t = 3
+        assert!(KDF_MIB >= 64 && KDF_PASSES >= 3);
+        let a = Keys::derive_uncached("kdf cost pass 1").unwrap();
+        let b = Keys::derive("kdf cost pass 1").unwrap();
+        assert!(CACHE.lock().unwrap().iter().any(|(p, _)| p == "kdf cost pass 1"), "kept for the next derive");
+        let c = Keys::derive("kdf cost pass 1").unwrap();
+        assert_eq!((a.room(), a.host_secret()), (c.room(), c.host_secret()));
+        assert_eq!(b.room(), c.room());
+        // a fixed known answer: a change of parameters or salt is a protocol change
+        assert_eq!(&a.room()[..8], KNOWN_ROOM_PREFIX, "update proto::VERSION when the pass keys change");
     }
 
     #[test]

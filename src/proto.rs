@@ -9,7 +9,10 @@ pub const MAGIC: [u8; 2] = *b"AM";
 /// 3: a sender clock in every state and entity frame, movement frames may travel unreliably
 /// (their own counter space), and a version mismatch is told apart from a broken frame.
 /// 4: a state says whether its player is in the air (the top bit of the move byte).
-pub const VERSION: u8 = 4;
+/// 5: the pass keys come from a stronger Argon2id (crypto::KDF_MIB, salt v2), so a protocol 4
+/// player derives another host id from the same pass and the two never meet; the joiner's hello
+/// proves the pass before it takes a place; the host's hello carries its instance number.
+pub const VERSION: u8 = 5;
 /// The bit of a state's move byte that says "in the air".
 const AIR: u8 = 0x80;
 /// Counters of frames sent unreliably (states, the mirrored world) have this bit set: they are

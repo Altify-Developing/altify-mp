@@ -681,3 +681,71 @@ proven to be the crash. The cap of 3 stays.
    minute, and `forgot` against rule 0.
 5. Scenario: `pnat 1E5C6769E414BD3C h<scenario name> ...` then `pnat EDD6EAB0ADB4ABC9 h<scenario name> i0 i1 i0 f-1 i0`
    on a female puppet, once with a scenario the player can start by `/e` and once with a twerk variant.
+
+## 2026-12-09, round 16: the offline branches live (20:13 to about 23:40)
+
+Core: worldsmith main (merge of `corefix2`) plus the round's event commits, hot swapped about 20 times. Plugin: main
+`f355ac2` (merge of `mp2`), no code change this round. One launch. Bots from `F:\gta6-work\altify-mp-bot.exe`, `--local`.
+Logs and scripts: F:\gta6-work\round16 (mp.sh, mp5.sh, mps.sh, mp-*.txt, bot-*.log).
+
+**No pictures this round.** From this round on the test game's window is kept minimized (owner's rule; tools\min-watch.ps1,
+SW_SHOWMINNOACTIVE, started by mp-launch.sh). A minimized window has no client area, so shot.ps1, burst.ps1 and shot-hud.ps1
+capture nothing. Everything below is from the counters and the log; the muzzle flash picture asked for was not taken.
+The game starts minimized too: `press a 200` gets it past the title screen and `press b 200` out of the resume prompt.
+
+Settings are read when the plugin loads: write `plugins\altify_mp.settings.txt`, then reload (mp.sh does it by touching the
+core copy). The first run of the round had `snap_log=1` in the file and no snap lines for that reason.
+
+### The spot matters more than the rule
+
+- The airport point of the landmark list (-1856, -986) has no floor where the bot stands: a standing puppet fell 4 m and
+  was put back every second (`snap: 0.0 m behind, dz -4.2`), 64 snaps a minute, and it never fired (`shooting 0`). The
+  put-back gives the aiming task again each time.
+- The car dealership lot (-580, 1468, 2.8) is flat where the host stands: a standing puppet had 0 snaps in every run. The
+  person bots' 25 to 45 m legs leave the flat part (cars, a kerb, a 4 m drop somewhere), so the soaks below still carry
+  height snaps (`dz` over 1.5 m: 182 of 481 lines with rule 1, 195 of 757 with rule 0). A truly flat lot is still not found.
+
+### Shots, standing (plan steps 1 and 2)
+
+One bot, `--script stand`, `BOT_AIM=10,0,0 BOT_FIRE=1 BOT_WEAPON=5dd5e66d`, 62 s, puppet in Jason's model:
+
+| shot_gap_ms | ordered | refused | forgot | told to the game | dropped | shooting ticks | bullet ticks |
+|---|---|---|---|---|---|---|---|
+| default | 139 | 0 | 0 | 139 | 0 | 72 | 145 |
+| 150 | 134 | 0 | 0 | 134 | 0 | 70 | 140 |
+| 300 | 134 | 0 | 0 | 134 | 0 | 73 | 143 |
+
+Every shot the bot counted was ordered, taken and told to the game, none forgotten. About half the orders show as a
+shooting tick and every order has a bullet tick (round 14: 176 to 226 shooting ticks for about 2,600 orders). The gap
+between shots changes nothing, so the weapon's own rate was not what merged orders; the fix was leaving the aim alone
+under the shots. `waited for the aim` was 5 to 8 per run.
+
+### The neutral person still does not fire (plan step 3)
+
+Five standing shooters at once (mp5.sh): puppets 1 to 3 are Jason, 4 and 5 the neutral person (the cap of 3 story models).
+Ordered 90 to 96 each, `forgot 0`, all told to the game. Shooting ticks 41, 44, 36 on the Jasons, 0 and 0 on the neutral
+ones. Sampled on all five with `pnat` while they stood aiming: IS_PED_AIMING 1, IS_PED_WEAPON_READY_TO_SHOOT 1, IS_PED_ARMED
+(7 and 4) 1, not reloading, selected weapon `5dd5e66d` on every one. So the neutral person holds the weapon and aims like
+the others, and the forced shot does nothing on it. Same in both soaks (0 shooting ticks on puppets 4 to 7). Cause not found;
+the spawn setup in the trainer is the same for both models, so it is something in the model's own data. Open.
+
+### `armed_rule=1` against the old rule (plan step 4)
+
+The soak load (7 person bots, 60 ms each way, 30 ms jitter, 3 % loss, rifle, aim, fire 1.5 s of every 4 s, dead 5 s of every
+30 s), `snap_log=1`, host on the dealership lot, 10 minutes each, the same spot and load. Per puppet at 480 s:
+
+| | snaps (7 puppets) | sum | shots ordered | forgot | shooting ticks (Jasons) |
+|---|---|---|---|---|---|
+| `armed_rule=1` | 37, 24, 73, 76, 71, 89, 28 | 398 | 6,219 | 1,140 (18 %) | 51, 64, 52 |
+| rule 0 | 64, 39, 108, 105, 88, 81, 41 | 526 | 4,080 | 3,444 (84 %) | 45, 53, 38 |
+
+Snap lines of the whole run: 481 with rule 1 (182 of them height), 757 with rule 0 (195 height); without the height ones
+299 against 562. So with rule 1 a puppet is put on the spot about half as often for being behind, and it forgets a fifth
+of its player's shots where the old rule forgot most of them (shots at a run are ordered now). No crash, no bot lost,
+`last err 0` in both. Neither run is near the 2 snaps a minute of round 13's flat lot: this lot is not flat for walkers.
+The rule stays off by default until someone has looked at a running, firing puppet by eye; by the numbers it is the better one.
+
+### Not done
+
+- Muzzle flash picture or clip: no capture is possible with the window minimized.
+- Scenario emotes on puppets (plan step 5): not run.

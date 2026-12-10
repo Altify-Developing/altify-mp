@@ -183,22 +183,35 @@ impl Keys {
     }
 
     pub fn seal(&self, plain: &[u8]) -> Vec<u8> {
+        self.seal_for(plain, &[])
+    }
+
+    /// None when the frame was not sealed with this pass (or was changed on the way).
+    pub fn open(&self, data: &[u8]) -> Option<Vec<u8>> {
+        self.open_for(data, &[])
+    }
+
+    /// Sealed for one context only (the associated data is the room id and `ctx`): the joiner's
+    /// hello is bound to both ends of its connection, so it proves the pass and is worth nothing
+    /// on any other connection.
+    pub fn seal_for(&self, plain: &[u8], ctx: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE];
         getrandom::fill(&mut nonce).expect("no OS randomness");
-        let ct = self.aead.encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: &self.room }).expect("seal");
+        let aad = [&self.room[..], ctx].concat();
+        let ct = self.aead.encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad: &aad }).expect("seal");
         let mut out = Vec::with_capacity(NONCE + ct.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
         out
     }
 
-    /// None when the frame was not sealed with this pass (or was changed on the way).
-    pub fn open(&self, data: &[u8]) -> Option<Vec<u8>> {
+    pub fn open_for(&self, data: &[u8], ctx: &[u8]) -> Option<Vec<u8>> {
         if data.len() < OVERHEAD {
             return None;
         }
         let (nonce, ct) = data.split_at(NONCE);
-        self.aead.decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &self.room }).ok()
+        let aad = [&self.room[..], ctx].concat();
+        self.aead.decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &aad }).ok()
     }
 }
 

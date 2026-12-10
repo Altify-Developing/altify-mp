@@ -16,6 +16,8 @@ pub const C_YOU: u8 = 0;
 pub const C_PRESENT: u8 = 1;
 pub const C_GONE: u8 = 2;
 pub const C_FULL: u8 = 3;
+/// Host: the link refused a hello of another protocol version (the version in the slot byte).
+pub const C_OLD: u8 = 4;
 /// A joiner says something to the host at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(1);
 
@@ -155,6 +157,8 @@ pub struct Session {
     last_states: Instant,
     /// Frames that failed to open or parse.
     pub refused: u32,
+    /// Host: a hello of another version was already reported.
+    told_old: bool,
     /// Frames for the link: (reliable, `[to][sealed]`).
     out: Vec<(bool, Vec<u8>)>,
     events: Vec<Event>,
@@ -204,6 +208,7 @@ impl Session {
             last_hello: None,
             last_states: now,
             refused: 0,
+            told_old: false,
             out: Vec::new(),
             events: Vec::new(),
             gone: Vec::new(),
@@ -570,6 +575,13 @@ impl Session {
         if from == CONTROL {
             if let Some(why) = crate::net::closed_reason(frame) {
                 self.close(&why);
+                return;
+            }
+            if let [C_OLD, v] = *body {
+                if self.role == Role::Host && !std::mem::replace(&mut self.told_old, true) {
+                    let fix = if v > self.version { "update your Altify MP to play with them" } else { "they need to update" };
+                    self.events.push(Event::Notice(format!("a player with another Altify MP version tried to join (protocol {v}, yours is {}): {fix}", self.version)));
+                }
                 return;
             }
             if let [kind, slot] = *body
@@ -1049,6 +1061,15 @@ mod tests {
         j.on_frame(&[CONTROL, C_PRESENT, 0], t);
         j.on_frame(&frame_in_version(&room.s[0], 0, VERSION - 1, Msg::HostHello { name: "H".into(), model: "jason".into() }), t);
         assert!(matches!(j.take_events().last(), Some(Event::Closed(w)) if w.contains("the host needs to update")));
+        // the link refused a hello of another version: the host's player is told once
+        let mut h = Session::new(keys(), Role::Host, "H", "jason", t);
+        h.on_frame(&[CONTROL, C_YOU, 0], t);
+        h.take_events();
+        h.on_frame(&[CONTROL, C_OLD, 4], t);
+        h.on_frame(&[CONTROL, C_OLD, 4], t);
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(matches!(&ev[0], Event::Notice(w) if w.contains("protocol 4") && w.contains("they need to update")));
     }
 
     #[test]

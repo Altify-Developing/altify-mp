@@ -23,15 +23,14 @@
 //! session, and datagrams that do not fit the send buffer are dropped oldest first by QUIC.
 
 use crate::crypto::Keys;
-use crate::session::{BROADCAST, CONTROL, C_FULL, C_GONE, C_PRESENT, C_YOU};
+use crate::session::{BROADCAST, CONTROL, C_FULL, C_GONE, C_OLD, C_PRESENT, C_YOU};
 use bytes::Bytes;
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
-use std::collections::BTreeMap;
+use iroh::endpoint::{Connection, IncomingAddr, RecvStream, SendStream, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 
@@ -44,7 +43,12 @@ const MAX_FRAME: usize = 8192;
 /// not closed yet) was told "the party is full".
 const MAX_JOINERS: u8 = crate::proto::MAX_PLAYERS as u8 - 1;
 /// The joiner's first frame: a QUIC stream reaches the other side only once data is written.
+/// From protocol 5 on it is `"AMH" version sealed_for(HELLO, joiner id ++ host id)`: it proves the
+/// pass before the joiner gets a place, and is bound to this one connection. Before, the bare
+/// HELLO took a place: anyone who learned the host's id (it is public while hosting) could fill
+/// every place with connections that never knew the pass.
 const HELLO: &[u8] = b"altify-mp hello";
+const HELLO_TAG: &[u8; 3] = b"AMH";
 /// Reliable frames waiting for one joiner: more than this and it is not reading (dropped).
 const WRITE_QUEUE: usize = 1024;
 /// Frames read from one peer and not yet taken by the reader's owner (backpressure beyond it).
@@ -52,8 +56,21 @@ const READ_QUEUE: usize = 256;
 /// Frames a second one joiner may send (the game sends about 25), and the burst.
 const PEER_RATE: f64 = 300.0;
 const PEER_BURST: f64 = 600.0;
-/// Connections that have not said hello yet, at most.
+/// Connections that have not said hello yet, at most, and at most from one source (an IP
+/// address, or an endpoint id through a relay).
 const MAX_PENDING: usize = 32;
+const MAX_PENDING_PER_SOURCE: usize = 4;
+/// A source whose hellos fail this often in BAD_WINDOW is not let in for BAD_WINDOW.
+const MAX_BAD: u32 = 5;
+const BAD_WINDOW: Duration = Duration::from_secs(60);
+/// The whole handshake (QUIC, then the hello), and the hello once the stream is open.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
+const HELLO_LIMIT: Duration = Duration::from_secs(5);
+/// Frames a second the host may send a joiner (it sends about 100), and the burst.
+const HOST_RATE: f64 = 1000.0;
+const HOST_BURST: f64 = 2000.0;
+/// Longest reason a host may give when it closes our connection.
+const MAX_REASON: usize = 160;
 /// A joiner's write to the host that makes no progress for this long ends the connection: the
 /// host has stopped reading, and waiting on would stall everything else on the link behind it.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
@@ -373,6 +390,97 @@ impl Writer {
 /// Host: every joiner's writer.
 type Writers = Arc<Mutex<BTreeMap<u8, Writer>>>;
 
+fn hello_ctx(joiner: &EndpointId, host: &EndpointId) -> Vec<u8> {
+    [&joiner.as_bytes()[..], &host.as_bytes()[..]].concat()
+}
+
+/// The joiner's hello: the pass proven for this connection only.
+pub fn hello_frame(keys: &Keys, joiner: &EndpointId, host: &EndpointId) -> Vec<u8> {
+    let mut f = HELLO_TAG.to_vec();
+    f.push(crate::proto::VERSION);
+    f.extend_from_slice(&keys.seal_for(HELLO, &hello_ctx(joiner, host)));
+    f
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Hello {
+    Good,
+    /// A hello of another protocol version (it may prove nothing we can check).
+    Version(u8),
+    Bad,
+}
+
+pub fn check_hello(keys: &Keys, f: &[u8], joiner: &EndpointId, host: &EndpointId) -> Hello {
+    if f == HELLO {
+        // protocol 4 and before
+        return Hello::Version(4);
+    }
+    match f {
+        [a, b, c, v, rest @ ..] if [*a, *b, *c] == *HELLO_TAG => {
+            if *v != crate::proto::VERSION {
+                Hello::Version(*v)
+            } else if keys.open_for(rest, &hello_ctx(joiner, host)).as_deref() == Some(HELLO) {
+                Hello::Good
+            } else {
+                Hello::Bad
+            }
+        }
+        _ => Hello::Bad,
+    }
+}
+
+/// Host: who may start a handshake. Bounded in every way: connections waiting for their hello in
+/// all and per source, and sources whose hellos keep failing are shut out for a while.
+#[derive(Default)]
+pub struct Gate {
+    pending: HashMap<String, usize>,
+    total: usize,
+    /// Per source: failed hellos and since when they are counted.
+    bad: HashMap<String, (u32, Instant)>,
+}
+
+impl Gate {
+    pub fn source(a: &IncomingAddr) -> String {
+        match a {
+            IncomingAddr::Ip(sa) => sa.ip().to_string(),
+            IncomingAddr::Relay { endpoint_id, .. } => endpoint_id.to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// May this source start a handshake now? If so, it counts as pending until `done`.
+    pub fn admit(&mut self, src: &str, now: Instant) -> bool {
+        self.bad.retain(|_, b| now.duration_since(b.1) < BAD_WINDOW);
+        if self.total >= MAX_PENDING || self.pending.get(src).copied().unwrap_or(0) >= MAX_PENDING_PER_SOURCE || self.bad.get(src).is_some_and(|b| b.0 >= MAX_BAD) {
+            return false;
+        }
+        self.total += 1;
+        *self.pending.entry(src.to_string()).or_default() += 1;
+        true
+    }
+
+    /// The handshake of a connection from `src` ended, with a good hello or not.
+    pub fn done(&mut self, src: &str, good: bool, now: Instant) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(n) = self.pending.get_mut(src) {
+            *n -= 1;
+            if *n == 0 {
+                self.pending.remove(src);
+            }
+        }
+        if !good {
+            // bounded: the oldest record goes first when there are too many
+            if self.bad.len() >= 1024 && !self.bad.contains_key(src) {
+                if let Some(k) = self.bad.iter().min_by_key(|b| b.1.1).map(|b| b.0.clone()) {
+                    self.bad.remove(&k);
+                }
+            }
+            let b = self.bad.entry(src.to_string()).or_insert((0, now));
+            b.0 += 1;
+        }
+    }
+}
+
 impl Link {
     pub fn host(keys: &Keys, cfg: &NetConfig) -> Result<Link, String> {
         let rt = runtime()?;
@@ -386,30 +494,48 @@ impl Link {
         // accept loop
         {
             let (ep, out, paths, writers) = (ep.clone(), out.clone(), paths.clone(), writers.clone());
-            let pending = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Mutex::new(Gate::default()));
+            let host_id = ep.id();
+            let keys = keys.clone();
             rt.spawn(async move {
                 while let Some(inc) = ep.accept().await {
-                    if pending.load(Ordering::SeqCst) >= MAX_PENDING {
-                        // a flood of connections that never say hello: no more until some finish
+                    let src = Gate::source(&inc.remote_addr());
+                    if !lock(&gate).admit(&src, Instant::now()) {
+                        // a flood of connections that never prove the pass: no more until some finish
                         inc.refuse();
                         continue;
                     }
-                    pending.fetch_add(1, Ordering::SeqCst);
-                    let (out, paths, writers, pending) = (out.clone(), paths.clone(), writers.clone(), pending.clone());
+                    let (out, paths, writers, gate, keys) = (out.clone(), paths.clone(), writers.clone(), gate.clone(), keys.clone());
                     tokio::spawn(async move {
-                        let hello = tokio::time::timeout(Duration::from_secs(15), async {
+                        let hello = tokio::time::timeout(HANDSHAKE_LIMIT, async {
                             let conn = inc.await.ok()?;
-                            let (send, mut recv) = conn.accept_bi().await.ok()?;
-                            if tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await.ok().flatten().as_deref() != Some(HELLO) {
-                                conn.close(2u32.into(), b"bad hello");
-                                return None;
+                            let (mut send, mut recv) = conn.accept_bi().await.ok()?;
+                            let f = tokio::time::timeout(HELLO_LIMIT, read_frame(&mut recv)).await.ok().flatten().unwrap_or_default();
+                            match check_hello(&keys, &f, &conn.remote_id(), &host_id) {
+                                Hello::Good => Some((conn, send, recv)),
+                                Hello::Version(v) => {
+                                    // told in words its build understands (a close frame), and the
+                                    // host's player is told once by the session
+                                    let ours = crate::proto::VERSION;
+                                    let fix = if v > ours { "the host needs to update Altify MP" } else { "update your Altify MP" };
+                                    let why = format!("version mismatch: the host runs protocol {ours}, you run {v} ({fix})");
+                                    let _ = tokio::time::timeout(WRITE_LIMIT, write_frame(&mut send, &close_frame(&why))).await;
+                                    let _ = send.finish();
+                                    let _ = out.send((true, vec![CONTROL, C_OLD, v]));
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    conn.close(5u32.into(), b"version");
+                                    None
+                                }
+                                Hello::Bad => {
+                                    conn.close(2u32.into(), b"bad hello");
+                                    None
+                                }
                             }
-                            Some((conn, send, recv))
                         })
                         .await
                         .ok()
                         .flatten();
-                        pending.fetch_sub(1, Ordering::SeqCst);
+                        lock(&gate).done(&src, hello.is_some(), Instant::now());
                         if let Some((conn, send, recv)) = hello {
                             host_conn(conn, send, recv, out, paths, writers).await;
                         }
@@ -462,7 +588,7 @@ impl Link {
             addr = addr.with_ip_addr(*d);
         }
         {
-            let (ep, out, paths, wait) = (ep.clone(), out.clone(), paths.clone(), cfg.dial_timeout);
+            let (ep, out, paths, wait, keys, me) = (ep.clone(), out.clone(), paths.clone(), cfg.dial_timeout, keys.clone(), ep.id());
             rt.spawn(async move {
                 let conn = match tokio::time::timeout(wait, ep.connect(addr, ALPN)).await {
                     Ok(Ok(c)) => c,
@@ -471,11 +597,11 @@ impl Link {
                         return;
                     }
                     Err(_) => {
-                        let _ = out.send((true, close_frame("no host found with that pass (is the host in a world, and is the pass the same?)")));
+                        let _ = out.send((true, close_frame("no host found with that pass (is the host in a world, with the same pass and the same Altify MP version?)")));
                         return;
                     }
                 };
-                joiner_conn(conn, cmd, out, paths).await;
+                joiner_conn(conn, cmd, out, paths, keys, me).await;
             });
         }
         let local_port = port_of(&ep);
@@ -659,18 +785,37 @@ async fn host_conn(conn: Connection, mut send: SendStream, recv: RecvStream, out
     conn.close(0u32.into(), b"bye");
 }
 
-async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inbox, paths: Paths) {
+/// A frame from the host's stream as the session may see it. Control frames are three bytes, and
+/// a close frame (the host's last words, a version mismatch) is cut short and cleaned, so a host
+/// can't put long or odd text in our chat. None: dropped.
+fn from_host(f: Vec<u8>) -> Option<Vec<u8>> {
+    if f.first() != Some(&CONTROL) {
+        return Some(f);
+    }
+    if let Some(why) = closed_reason(&f) {
+        let mut clean: String = why.chars().filter(|c| crate::proto::text_ok(&c.to_string())).collect();
+        while clean.len() > MAX_REASON {
+            clean.pop();
+        }
+        return Some(close_frame(&format!("the host closed the connection: {}", clean.trim())));
+    }
+    (f.len() == 3 && f[1] != C_OLD).then_some(f)
+}
+
+async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inbox, paths: Paths, keys: Keys, me: EndpointId) {
     let Ok((mut send, recv)) = conn.open_bi().await else {
         let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     };
-    if !tokio::time::timeout(WRITE_LIMIT, write_frame(&mut send, HELLO)).await.unwrap_or(false) {
+    if !tokio::time::timeout(WRITE_LIMIT, write_frame(&mut send, &hello_frame(&keys, &me, &conn.remote_id()))).await.unwrap_or(false) {
         let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     }
     lock(&paths).insert(0, path_of(&conn));
     let (mut frames, read_task) = reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // what the host may push at our session, whatever it sends
+    let mut rate = crate::session::Bucket::new(HOST_RATE, HOST_BURST, Instant::now());
     let gone = |conn: &Connection| {
         let why = conn.close_reason().map(|e| format!(" ({e})")).unwrap_or_default();
         close_frame(&format!("the host left{why}"))
@@ -678,7 +823,13 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inb
     loop {
         tokio::select! {
             f = frames.recv() => match f {
-                Some(f) => { if out.send((true, f)).is_err() { break; } }
+                Some(f) => {
+                    if let Some(f) = from_host(f).filter(|_| rate.take(Instant::now()))
+                        && out.send((true, f)).is_err()
+                    {
+                        break;
+                    }
+                }
                 None => {
                     let _ = out.send((true, gone(&conn)));
                     break;
@@ -686,7 +837,7 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inb
             },
             d = conn.read_datagram() => match d {
                 // control frames only ever come down the stream
-                Ok(d) => { if !d.is_empty() && d.len() <= MAX_FRAME && d[0] != CONTROL && out.send((false, d.to_vec())).is_err() { break; } }
+                Ok(d) => { if !d.is_empty() && d.len() <= MAX_FRAME && d[0] != CONTROL && rate.take(Instant::now()) && out.send((false, d.to_vec())).is_err() { break; } }
                 Err(_) => {
                     let _ = out.send((true, gone(&conn)));
                     break;
@@ -781,6 +932,124 @@ mod tests {
         let t1 = Instant::now();
         link.close();
         assert!(t1.elapsed() < Duration::from_secs(5), "closing is bounded: {:?}", t1.elapsed());
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_hello_proves_the_pass_for_this_connection_only() {
+        let (k, w) = (Keys::derive("hello proof pass").unwrap(), Keys::derive("hello wrong pass").unwrap());
+        let (j, h, other) = (SecretKey::generate().public(), SecretKey::generate().public(), SecretKey::generate().public());
+        let f = hello_frame(&k, &j, &h);
+        assert_eq!(check_hello(&k, &f, &j, &h), Hello::Good);
+        assert_eq!(check_hello(&w, &f, &j, &h), Hello::Bad, "another pass");
+        assert_eq!(check_hello(&k, &hello_frame(&w, &j, &h), &j, &h), Hello::Bad, "made without the pass");
+        assert_eq!(check_hello(&k, &f, &other, &h), Hello::Bad, "replayed by another endpoint");
+        assert_eq!(check_hello(&k, &f, &j, &other), Hello::Bad, "replayed to another host");
+        assert_eq!(check_hello(&k, HELLO, &j, &h), Hello::Version(4), "the hello of protocol 4");
+        let mut newer = f.clone();
+        newer[3] = crate::proto::VERSION + 1;
+        assert_eq!(check_hello(&k, &newer, &j, &h), Hello::Version(crate::proto::VERSION + 1));
+        let mut t = f.clone();
+        let last = t.len() - 1;
+        t[last] ^= 1;
+        assert_eq!(check_hello(&k, &t, &j, &h), Hello::Bad);
+        for n in 0..f.len() {
+            assert_ne!(check_hello(&k, &f[..n], &j, &h), Hello::Good, "cut to {n}");
+        }
+    }
+
+    #[test]
+    fn the_gate_bounds_handshakes_per_source_and_shuts_out_bad_ones() {
+        let t = Instant::now();
+        let mut g = Gate::default();
+        assert!((0..MAX_PENDING_PER_SOURCE).all(|_| g.admit("1.2.3.4", t)));
+        assert!(!g.admit("1.2.3.4", t), "one source holds a few places at most");
+        assert!(g.admit("5.6.7.8", t), "others still get in");
+        g.done("1.2.3.4", true, t);
+        assert!(g.admit("1.2.3.4", t), "a finished handshake gives its place back");
+        // everything waiting at once is bounded too
+        let mut n = 0;
+        while g.admit(&format!("10.0.0.{n}"), t) {
+            n += 1;
+            assert!(n <= MAX_PENDING, "bounded");
+        }
+        assert_eq!(g.total, MAX_PENDING);
+        // a source whose hellos keep failing is shut out for a while, then let in again
+        let mut g = Gate::default();
+        for _ in 0..MAX_BAD {
+            assert!(g.admit("6.6.6.6", t));
+            g.done("6.6.6.6", false, t);
+        }
+        assert!(!g.admit("6.6.6.6", t + Duration::from_secs(1)));
+        assert!(g.admit("6.6.6.7", t + Duration::from_secs(1)));
+        assert!(g.admit("6.6.6.6", t + BAD_WINDOW + Duration::from_secs(1)));
+        // the record of bad sources is bounded
+        let mut g = Gate::default();
+        for i in 0..3000 {
+            let src = format!("bad {i}");
+            g.admit(&src, t);
+            g.done(&src, false, t);
+        }
+        assert!(g.bad.len() <= 1024 && g.pending.is_empty() && g.total == 0);
+    }
+
+    #[test]
+    fn what_a_host_sends_down_the_stream_is_checked() {
+        assert_eq!(from_host(vec![3, 1, 2]), Some(vec![3, 1, 2]), "a session frame");
+        assert_eq!(from_host(vec![CONTROL, C_PRESENT, 2]), Some(vec![CONTROL, C_PRESENT, 2]));
+        assert_eq!(from_host(vec![CONTROL, C_PRESENT, 2, 0]), None, "control frames are three bytes");
+        assert_eq!(from_host(vec![CONTROL, C_OLD, 2]), None, "host side only");
+        let mut long = close_frame(&format!("line\n[MP] fake\u{202e} {}", "x".repeat(5000)));
+        long.extend_from_slice(&[0xff, 0xfe]);
+        let why = closed_reason(&from_host(long).unwrap()).unwrap();
+        assert!(why.starts_with("the host closed the connection: line[MP] fake "), "{why}");
+        assert!(why.len() <= MAX_REASON + 40 && crate::proto::text_ok(&why), "{} bytes", why.len());
+    }
+
+    /// Someone who knows the host's id but not the pass (the id is public while hosting) dials
+    /// it: no place is given, the party is never told, and a real joiner still gets slot 1. A
+    /// build of another version is told why in words.
+    #[test]
+    fn a_connection_without_the_pass_takes_no_place() {
+        let keys = Keys::derive("no place pass 1").unwrap();
+        let cfg = NetConfig::local_only();
+        let host = Link::host(&keys, &cfg).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], host.local_port));
+        let host_id: EndpointId = host.ep.id();
+        let rt = runtime().unwrap();
+        let mut whys = Vec::new();
+        for first in [b"not a hello at all".to_vec(), HELLO.to_vec(), hello_frame(&Keys::derive("not the right pass").unwrap(), &host_id, &host_id)] {
+            let why = rt.block_on(async {
+                let ep = bind(&cfg, SecretKey::generate(), false).await.unwrap();
+                let conn = ep.connect(EndpointAddr::new(host_id).with_ip_addr(addr), ALPN).await.unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                write_frame(&mut send, &first).await;
+                let said = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await.ok().flatten();
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                ep.close().await;
+                said.and_then(|f| closed_reason(&f))
+            });
+            whys.push(why);
+        }
+        assert_eq!(whys[0], None);
+        assert!(whys[1].as_deref().is_some_and(|w| w.contains("version mismatch") && w.contains("you run 4")), "{whys:?}");
+        assert_eq!(whys[2], None);
+        let seen: Vec<Vec<u8>> = host.poll();
+        assert!(!seen.iter().any(|f| f.len() == 3 && f[0] == CONTROL && f[1] == C_PRESENT), "nobody was let in: {seen:?}");
+        assert!(seen.contains(&vec![CONTROL, C_OLD, 4]), "the host's player is told of the old build");
+        // a joiner with the pass gets the first place
+        let mut jc = cfg.clone();
+        jc.direct = vec![addr];
+        let j = Link::join(&keys, &jc).unwrap();
+        let t0 = Instant::now();
+        let mut got = Vec::new();
+        while !got.contains(&vec![CONTROL, C_YOU, 1]) && t0.elapsed() < Duration::from_secs(10) {
+            got.extend(j.poll());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got.contains(&vec![CONTROL, C_YOU, 1]), "{got:?}");
+        j.close();
+        host.close();
         rt.shutdown_timeout(Duration::from_secs(1));
     }
 

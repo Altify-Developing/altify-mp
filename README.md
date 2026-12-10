@@ -267,7 +267,14 @@ network on purpose (`--lag`, `--jitter`, `--loss`); see the top of `src/bin/alti
 Armed puppets, still being tested: `armed_rule=1` makes a puppet travel like an unarmed one and
 raise its weapon only while it stands or for a burst, at any speed, then close the gap at a matched
 speed (the default, 0, never fires at a run). `shot_gap_ms` (40 to 1000, default 80) sets how far
-apart a puppet fires its waiting shots, and `snap_log=1` logs every puppet put on the spot.
+apart a puppet fires its waiting shots, and `snap_log=1` logs every puppet put on the spot and
+every height blend.
+
+Heights: a puppet on foot stands on the ground of the world it is in. The height its player
+reports is used only while that player is in the air (a fall, a climb, flying: the puppet is then
+carried along, blended) or to bring a puppet to another floor when this world has ground at the
+player's height. A height difference alone puts a puppet on the spot only past 30 m. States say
+"in the air" since protocol 4, so every player of a party needs this version or newer.
 
 Testing settings (not for play): `sim_lag`, `sim_jitter` (ms, one way) and `sim_loss` (percent)
 in the settings file put the same bad network on the game's own link.

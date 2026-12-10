@@ -20,6 +20,10 @@ pub const MIN_DELAY: f64 = 0.100;
 pub const MAX_DELAY: f64 = 0.600;
 pub const MAX_EXTRAPOLATE: f64 = 0.250;
 const KEEP: usize = 32;
+/// Two samples farther apart than this (m) plus what this speed (m/s) covers between them are a
+/// teleport: nothing is shown on the line between them.
+const TELEPORT: f32 = 10.0;
+const TELEPORT_SPEED: f32 = 200.0;
 /// A sender clock that jumps by more than this (s) starts the track over (a rejoin, a stall).
 const RESTART: f64 = 5.0;
 /// The time constant `Smooth` closes a position error with (s), and a heading error.
@@ -156,6 +160,11 @@ impl Track {
         let ((ta, a), (tb, b)) = (self.samples[i - 1], self.samples[i]);
         let dt = (tb - ta) as f32;
         let k = ((t - ta) / (tb - ta)) as f32;
+        // a teleport is not a way to travel along: the old place until the new one is due
+        let far = (0..3).map(|i| (b.pos[i] - a.pos[i]).powi(2)).sum::<f32>().sqrt();
+        if far > TELEPORT + TELEPORT_SPEED * dt {
+            return Some(Pose { vel: [0.0; 3], ..a });
+        }
         // a long gap (many samples lost): the straight line, the curve would swing wide
         let pos = if dt <= 0.5 { curve(&a, &b, dt, k) } else { lerp3(a.pos, b.pos, k) };
         Some(Pose { pos, heading: lerp_heading(a.heading, b.heading, k), vel: lerp3(a.vel, b.vel, k) })
@@ -186,8 +195,9 @@ impl Smooth {
         let d = dt as f32;
         let carried = [shown.pos[0] + target.vel[0] * d, shown.pos[1] + target.vel[1] * d, shown.pos[2] + target.vel[2] * d];
         let err = [target.pos[0] - carried[0], target.pos[1] - carried[1], target.pos[2] - carried[2]];
-        let off = (err[0] * err[0] + err[1] * err[1] + err[2] * err[2]).sqrt();
-        if off > snap {
+        // how far off over the ground and how far off in height are judged apart: a height error
+        // (a slope read a moment late, a ramp) is never added to the distance
+        if err[0].hypot(err[1]) > snap || err[2].abs() > snap {
             self.snaps += 1;
             self.shown = Some((now, target));
             return target;
@@ -278,6 +288,26 @@ mod tests {
         t.push(9.0, 500_000, p(50.0, 0.0, 0.0));
         assert_eq!(t.samples.len(), 1);
         assert!(close(t.at(9.2).unwrap().pos[0], 50.0));
+    }
+
+    #[test]
+    fn a_teleport_is_not_travelled() {
+        let mut t = Track::default();
+        t.push(1.00, 1_000, p(0.0, 0.0, 0.0));
+        t.push(1.05, 1_050, p(0.0, 0.0, 0.0));
+        t.push(1.10, 1_100, p(300.0, 90.0, 0.0));
+        t.push(1.15, 1_150, p(300.0, 90.0, 0.0));
+        let d = t.delay();
+        for i in 0..20 {
+            let x = t.at(1.0 + d + f64::from(i) * 0.01).unwrap().pos[0];
+            assert!(x.abs() < 0.01 || (x - 300.0).abs() < 0.01, "never on the line between: {x}");
+        }
+        assert!(close(t.at(1.2 + d).unwrap().pos[0], 300.0));
+        // a fast car is not a teleport: 90 m/s is 4.5 m a sample
+        let mut t = Track::default();
+        t.push(1.00, 1_000, p(0.0, 0.0, 90.0));
+        t.push(1.05, 1_050, p(4.5, 0.0, 90.0));
+        assert!(close(t.at(1.025 + t.delay()).unwrap().pos[0], 2.25));
     }
 
     /// A small deterministic generator.
@@ -428,5 +458,11 @@ mod tests {
         // far past the limit: there at once
         assert_eq!(s.step(1.02, still(50.0), 10.0).pos[0], 50.0);
         assert_eq!(s.snaps, 1);
+        // 12 m off over the ground and 12 m in height: each within the limit, so blended
+        let mut s = Smooth::default();
+        let at = |x: f32, z: f32| Pose { pos: [x, 0.0, z], heading: 0.0, vel: [0.0; 3] };
+        s.step(0.0, at(0.0, 0.0), 15.0);
+        let got = s.step(0.01, at(12.0, 12.0), 15.0);
+        assert!(s.snaps == 0 && got.pos[0] < 1.0 && got.pos[2] < 1.0, "{got:?}");
     }
 }

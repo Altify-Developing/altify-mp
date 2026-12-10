@@ -114,6 +114,7 @@ const CHASE_FROM: f32 = 0.5;
 const CHASE_IN: f32 = 1.2;
 const CHASE_MAX: f32 = 6.5;
 const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
+const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
 /// How long a puppet is left to get out of a car before it is steered again.
 const LEAVE_FOR: Duration = Duration::from_millis(2500);
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
@@ -238,6 +239,20 @@ pub struct Walk {
     /// whether a standing puppet was sent the last bit to its spot (it is turned once there).
     aimed: Option<Instant>,
     closing: bool,
+    /// The last tick (the time step of a height blend).
+    ticked: Option<Instant>,
+    /// Its player is in the air and it is carried along the track (no walking meanwhile).
+    carried: bool,
+    /// It stands on another level than its grounded player (since `off_level`) and is being
+    /// brought to the ground at the player's height; when the ground was last asked for.
+    lifting: bool,
+    off_level: Option<Instant>,
+    probed: Option<Instant>,
+    /// Where a blend last put it: the next step goes on from there, whatever the game did with
+    /// it in between (a ped lifted a few centimetres is pulled back onto its ground).
+    held: Option<[f32; 3]>,
+    /// Times it was carried or brought to another level (blended, not a snap).
+    pub lifts: u32,
 }
 
 #[derive(Default)]
@@ -641,7 +656,10 @@ pub fn tick(h: &Host) {
             (0, [0.0; 3])
         };
         let aim_at = if aim_at.iter().all(|c| c.is_finite() && c.abs() < 1.0e5) { aim_at } else { [0.0; 3] };
-        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at, shots: s.shots, t: clock_ms(now) });
+        // off the ground on foot (a jump, a fall, a climb, flying): the others carry our puppet at
+        // our height then; otherwise it stands on the ground of their world
+        let air = veh.is_none() && n(IS_ENTITY_IN_AIR, &me).is_some_and(|r| r[0] & 0xff != 0);
+        s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, air, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at, shots: s.shots, t: clock_ms(now) });
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -730,7 +748,7 @@ pub fn tick(h: &Host) {
             } else if driving {
                 // while driving the person waits out of sight under the car
                 h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
-                r.walk = Walk { at: r.walk.at, snaps: r.walk.snaps, ..Walk::default() };
+                r.walk = Walk { at: r.walk.at, snaps: r.walk.snaps, lifts: r.walk.lifts, ..Walk::default() };
             } else if r.last.is_some_and(|l| l.health == 0) {
                 // the player is dead in their world: our puppet lies down (the worker plays the
                 // trainer's play_dead action on it; health 0 set from here would not take)
@@ -756,7 +774,7 @@ pub fn tick(h: &Host) {
                     r.seen_bullets += u32::from(n(IS_BULLET_IN_AREA, &[at[0], at[1], f(12.0), 0]).is_some_and(|x| x[0] & 0xff != 0));
                 }
                 let first = !r.walk.settled;
-                match steer(h, e, &r.track, t, &mut r.walk, now, r.aim_applied.is_some(), armed_rule()) {
+                match steer(h, e, &r.track, t, &mut r.walk, now, r.last.is_some_and(|l| l.air), r.aim_applied.is_some(), armed_rule()) {
                     OK => s.placed.0 += 1,
                     err => s.placed.1 = err,
                 }
@@ -795,7 +813,8 @@ pub fn tick(h: &Host) {
                         h.place_entity(e, sp.pos, sp.heading, Some(sp.vel));
                     }
                 } else if !m.seated {
-                    steer(h, e, &m.track, t, &mut m.walk, now, false, 0);
+                    // the people of the host's world walk on ground
+                    steer(h, e, &m.track, t, &mut m.walk, now, false, false, 0);
                 }
             }
             if let Some((hh, mm, ss, w)) = s.world
@@ -1054,28 +1073,88 @@ pub fn catch_up(blend: f32, err: f32) -> f32 {
     }
 }
 
-/// Script thread: moves a person puppet like a person. The game simulates it (gravity,
-/// collision, its own walk and idle animations); we give it a go-to task toward where the remote
-/// is heading, at the remote's pace, and turn it to the remote's heading when idle. Only when it
-/// is more than SNAP_AT behind (a teleport, a lag spike) is it put on the spot.
-fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant, aiming: bool, rule: u8) -> i32 {
-    let n = |id: u64, a: &[u64]| h.native(id, a).ok();
-    let Some(p) = track.at(t) else { return OK };
-    let Some(cur) = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)) else { return ERR_NO_NATIVE };
+// Heights. A puppet on foot is simulated by the game: it stands on the ground of this world.
+// That is the right height whenever its player stands on ground too, so the height a grounded
+// player reports is never forced on its puppet (a puppet a few metres behind on a slope is lower
+// or higher than its player, and both are right). Height is corrected apart from the distance
+// behind, and blended over time:
+// - a player in the air (a state says so) more than Z_FREE above or below its puppet: the puppet
+//   is carried along the track, all three axes blended, until the player is on ground again;
+// - a grounded player whose puppet stays more than Z_LEVEL off for Z_PATIENCE: it may stand on
+//   another floor. Only when this world has ground at the player's height under the puppet is it
+//   brought there, a part of the way per tick. With no such ground it is left where it stands.
+// A pure height error is put right in one jump only past Z_HARD.
+/// A height difference up to this (m) is left alone even for a player in the air: a jump, a step.
+const Z_FREE: f32 = 1.5;
+const Z_LEVEL: f32 = 2.5;
+const Z_PATIENCE: Duration = Duration::from_millis(1000);
+/// Another floor is only looked for when the puppet is this near (m) its spot, this often.
+const Z_NEAR: f32 = 2.5;
+const Z_PROBE_EVERY: Duration = Duration::from_millis(500);
+/// A height blend closes with this time constant (s), at most this fast (m/s), and ends this near (m).
+const Z_BLEND: f32 = 0.30;
+const Z_RATE: f32 = 12.0;
+/// A carried puppet closes what the track's own velocity leaves at most this fast (m/s, per axis).
+const CARRY_RATE: f32 = 20.0;
+const Z_DONE: f32 = 0.3;
+/// A height error past this (m) is a teleport: on the spot at once.
+const Z_HARD: f32 = 30.0;
+/// A standing ped's position is about this far (m) above the ground under it.
+const PED_ORIGIN: f32 = 1.0;
+/// A snapped puppet of a grounded player is stood on this world's ground when that is at most this
+/// far (m) below the height its player reports, or this far above it.
+const SPOT_BELOW: f32 = 6.0;
+const SPOT_ABOVE: f32 = 8.0;
+
+/// The ground height under (x, y), looking down from a height; None where there is none.
+pub type Ground<'a> = &'a dyn Fn(f32, f32, f32) -> Option<f32>;
+
+/// What `steer` does with a puppet this tick: decided here without the game, done by `steer`.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct Plan {
+    /// Put it here: (position, heading or None to keep its own, velocity).
+    pub place: Option<([f32; 3], Option<f32>, [f32; 3])>,
+    /// Send it walking: (to, blend, heading at the end).
+    pub go: Option<([f32; 3], f32, f32)>,
+    /// `place` is a jump onto the spot (counted), not a blend.
+    pub snapped: bool,
+    /// A height blend began this tick.
+    pub lift_began: bool,
+    /// How far behind it is (m, on the ground plane) and how far it may be.
+    pub err: f32,
+    pub room: f32,
+}
+
+/// Where a snapped puppet is put: on its player's spot, and for a grounded player on the ground
+/// of this world there (the heights of two worlds differ by a little at best).
+fn spot(p: &Pose, air: bool, ground: Ground) -> [f32; 3] {
+    if air {
+        return p.pos;
+    }
+    let [x, y, z] = p.pos;
+    let below = ground(x, y, z + PED_ORIGIN).map(|g| g + PED_ORIGIN).filter(|g| z - g <= SPOT_BELOW);
+    // nothing under the player's height: this world's ground may be above it
+    let found = below.or_else(|| ground(x, y, z + SPOT_ABOVE).map(|g| g + PED_ORIGIN).filter(|g| *g > z));
+    [x, y, found.unwrap_or(z)]
+}
+
+/// The height the ground of this world has for a puppet at `cur`, at the height `z` its grounded
+/// player stands at: Some only when there is ground at that height (another floor, a bridge).
+fn level_at(cur: [f32; 3], z: f32, ground: Ground) -> Option<f32> {
+    let g = ground(cur[0], cur[1], z + PED_ORIGIN)? + PED_ORIGIN;
+    ((g - z).abs() <= Z_FREE).then_some(g)
+}
+
+/// The decisions of `steer`: a puppet at `cur` whose player is shown at `p` (`air`: off the
+/// ground). Counts snaps and blends in `w`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aiming: bool, rule: u8, ground: Ground) -> Plan {
+    let dt = w.ticked.map_or(0.01, |at| now.duration_since(at).as_secs_f32()).clamp(0.001, 0.1);
+    w.ticked = Some(now);
     let err = (cur[0] - p.pos[0]).hypot(cur[1] - p.pos[1]);
     w.at = cur;
     w.error = err;
     w.worst = w.worst.max(err);
-    if !w.settled {
-        w.settled = true;
-        // spawned in or on a car: out to the side, clear of it
-        if let Some(c) = h.nearby(NEARBY_VEHICLES, cur, 2.5, 1).first() {
-            let (dx, dy) = (cur[0] - c.pos[0], cur[1] - c.pos[1]);
-            let l = dx.hypot(dy).max(0.1);
-            let out = [c.pos[0] + dx / l * 3.5, c.pos[1] + dy / l * 3.5, p.pos[2]];
-            return h.place_entity(e, out, p.heading, Some([0.0; 3]));
-        }
-    }
     let speed = p.vel[0].hypot(p.vel[1]);
     if speed >= w.peak || w.peak_at.is_none_or(|at| now.duration_since(at) > PEAK_FOR) {
         w.peak = speed;
@@ -1085,14 +1164,73 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
         w.aimed = Some(now);
     }
     let room = snap_room(rule, w.peak, w.aimed.is_some_and(|at| now.duration_since(at) < AIM_ROOM_FOR));
-    if err > room || (cur[2] - p.pos[2]).abs() > 4.0 {
+    let mut out = Plan { err, room, ..Plan::default() };
+    let snap = |w: &mut Walk, mut out: Plan| {
         w.snaps += 1;
-        if SNAP_LOG.load(Ordering::Relaxed) {
-            h.log(&format!("snap: {err:.1} m behind (limit {room:.1}), dz {:.1}, target speed {speed:.1}, pace {}, tasked {:?} ms ago, delay {:.0} ms, aiming {aiming}, rule {rule}", cur[2] - p.pos[2], w.pace, w.tasked.map(|t| now.duration_since(t).as_millis()), track.delay() * 1000.0));
-        }
         w.tasked = None;
-        // the remote's own z (it reports where it stands); gravity settles the rest
-        return h.place_entity(e, p.pos, p.heading, Some(p.vel));
+        w.idle_heading = None;
+        (w.carried, w.lifting, w.off_level, w.held) = (false, false, None, None);
+        out.snapped = true;
+        out.place = Some((spot(&p, air, ground), Some(p.heading), p.vel));
+        out
+    };
+    // far behind on the ground plane (a teleport, a lag spike): on the spot
+    if err > room {
+        return snap(w, out);
+    }
+    let dz = p.pos[2] - cur[2];
+    let k = 1.0 - (-dt / Z_BLEND).exp();
+    if air && (w.carried || dz.abs() > Z_FREE) {
+        if dz.abs() > Z_HARD {
+            return snap(w, out);
+        }
+        out.lift_began = !w.carried;
+        w.lifts += u32::from(!w.carried);
+        let from = w.held.filter(|_| w.carried).unwrap_or(cur);
+        (w.carried, w.lifting, w.off_level) = (true, false, None);
+        // no ground to walk on: carried along the track's velocity, the rest of the way blended
+        let mut pos = [0.0; 3];
+        for i in 0..3 {
+            let carried = from[i] + p.vel[i] * dt;
+            pos[i] = carried + ((p.pos[i] - carried) * k).clamp(-CARRY_RATE * dt, CARRY_RATE * dt);
+        }
+        w.held = Some(pos);
+        out.place = Some((pos, Some(p.heading), [(pos[0] - from[0]) / dt, (pos[1] - from[1]) / dt, (pos[2] - from[2]) / dt]));
+        // walking starts over when it is let go
+        w.tasked = None;
+        w.idle_heading = None;
+        return out;
+    }
+    if std::mem::take(&mut w.carried) {
+        w.held = None;
+    }
+    if dz.abs() <= Z_LEVEL {
+        w.off_level = None;
+    } else if !w.lifting && !air {
+        let since = *w.off_level.get_or_insert(now);
+        if now.duration_since(since) >= Z_PATIENCE && err <= Z_NEAR && w.probed.is_none_or(|at| now.duration_since(at) >= Z_PROBE_EVERY) {
+            w.probed = Some(now);
+            if level_at(cur, p.pos[2], ground).is_some() {
+                w.lifting = true;
+                w.held = None;
+                w.lifts += 1;
+                out.lift_began = true;
+            }
+        }
+    }
+    if w.lifting {
+        let from = w.held.map_or(cur[2], |h| h[2]);
+        match level_at(cur, p.pos[2], ground).map(|z| z - from) {
+            Some(e) if e.abs() > Z_HARD => return snap(w, out),
+            Some(e) if e.abs() > Z_DONE => {
+                let step = (e * k).clamp(-Z_RATE * dt, Z_RATE * dt);
+                // up or down only: it keeps walking by itself meanwhile
+                let pos = [cur[0], cur[1], from + step];
+                w.held = Some(pos);
+                out.place = Some((pos, None, [0.0, 0.0, step / dt]));
+            }
+            _ => (w.lifting, w.off_level, w.held) = (false, None, None),
+        }
     }
     let (pace, blend) = pace_of(speed);
     let (pace, blend) = if rule != 0 && pace != 0 { chase(speed, err) } else { (pace, catch_up(blend, err)) };
@@ -1105,29 +1243,86 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
             w.pace = 0;
             w.idle_heading = Some(p.heading);
             w.closing = err > 0.6;
-            if err > 0.6 {
-                // short of the spot: there first (rule 1: at the speed that closes the gap)
-                h.ped_move(e, p.pos, if rule != 0 { chase(0.0, err).1 } else { 1.0 }, p.heading);
+            // short of the spot: there first (rule 1: at the speed that closes the gap)
+            let blend = if err <= 0.6 {
+                0.0
+            } else if rule != 0 {
+                chase(0.0, err).1
             } else {
-                h.ped_move(e, p.pos, 0.0, p.heading);
-            }
+                1.0
+            };
+            out.go = Some((p.pos, blend, p.heading));
             w.tasked = Some(now);
         }
-        return OK;
+        return out;
     }
     w.closing = false;
     if w.pace == pace && w.tasked.is_some_and(|at| now.duration_since(at) < if aiming { AIM_RETASK } else { RETASK }) {
-        return OK;
+        return out;
     }
     // an aiming ped slows down within a couple of metres of where it is told to go (the game's
     // aiming walk), so it is sent farther ahead: at least AIM_AHEAD m along its way
     let reach = if aiming { LOOKAHEAD.max(AIM_AHEAD / speed.max(0.3)) } else { LOOKAHEAD };
-    let ahead = [p.pos[0] + p.vel[0] * reach, p.pos[1] + p.vel[1] * reach, p.pos[2]];
-    h.ped_move(e, ahead, blend, p.heading);
+    out.go = Some(([p.pos[0] + p.vel[0] * reach, p.pos[1] + p.vel[1] * reach, p.pos[2]], blend, p.heading));
     w.pace = pace;
     w.idle_heading = None;
     w.tasked = Some(now);
-    OK
+    out
+}
+
+/// Script thread: moves a person puppet like a person. The game simulates it (gravity,
+/// collision, its own walk and idle animations); we give it a go-to task toward where the remote
+/// is heading, at the remote's pace, and turn it to the remote's heading when idle. Only when it
+/// is far behind on the ground plane (a teleport, a lag spike) is it put on the spot; its height
+/// is the game's business while its player is on ground (see `plan`).
+#[allow(clippy::too_many_arguments)]
+fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instant, air: bool, aiming: bool, rule: u8) -> i32 {
+    let n = |id: u64, a: &[u64]| h.native(id, a).ok();
+    let Some(p) = track.at(t) else { return OK };
+    let Some(cur) = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)) else { return ERR_NO_NATIVE };
+    if !w.settled {
+        w.settled = true;
+        // spawned in or on a car: out to the side, clear of it
+        if let Some(c) = h.nearby(NEARBY_VEHICLES, cur, 2.5, 1).first() {
+            let (dx, dy) = (cur[0] - c.pos[0], cur[1] - c.pos[1]);
+            let l = dx.hypot(dy).max(0.1);
+            let out = [c.pos[0] + dx / l * 3.5, c.pos[1] + dy / l * 3.5, p.pos[2]];
+            return h.place_entity(e, out, p.heading, Some([0.0; 3]));
+        }
+    }
+    let (pace, tasked) = (w.pace, w.tasked);
+    let ground = |x: f32, y: f32, from: f32| h.ground_z(x, y, from);
+    let out = plan(w, now, cur, p, air, aiming, rule, &ground);
+    if SNAP_LOG.load(Ordering::Relaxed) && (out.snapped || out.lift_began) {
+        let what = if out.snapped { "snap" } else { "height blend" };
+        h.log(&format!(
+            "{what}: {:.1} m behind (limit {:.1}), dz {:.1}, in the air {air}, put at {:?}, target speed {:.1}, pace {pace}, tasked {:?} ms ago, delay {:.0} ms, aiming {aiming}, rule {rule}",
+            out.err,
+            out.room,
+            cur[2] - p.pos[2],
+            out.place.map(|x| x.0),
+            p.vel[0].hypot(p.vel[1]),
+            tasked.map(|t| now.duration_since(t).as_millis()),
+            track.delay() * 1000.0
+        ));
+    }
+    let mut res = OK;
+    if let Some((pos, heading, vel)) = out.place {
+        res = match heading {
+            Some(hd) => h.place_entity(e, pos, hd, Some(vel)),
+            None => {
+                // a height blend under a walking puppet: its own heading and its own speed over
+                // the ground stay
+                let hd = n(GET_ENTITY_HEADING, &e).map_or(p.heading, |r| f32::from_bits(r[0] as u32));
+                let own = n(GET_ENTITY_VELOCITY, &[e[0], e[1], 0]).map_or(p.vel, |r| to_v3(&r));
+                h.place_entity(e, pos, hd, Some([own[0], own[1], vel[2]]))
+            }
+        };
+    }
+    if let Some((to, blend, heading)) = out.go {
+        h.ped_move(e, to, blend, heading);
+    }
+    res
 }
 
 /// Host: the clock, the weather and the ambient entities near any player.
@@ -1748,7 +1943,7 @@ impl Worker {
                     r.leaving = None;
                     r.health_base = None;
                     r.killed = false;
-                    r.walk = Walk { snaps: r.walk.snaps, worst: r.walk.worst, ..Walk::default() };
+                    r.walk = Walk { snaps: r.walk.snaps, lifts: r.walk.lifts, worst: r.walk.worst, ..Walk::default() };
                     None
                 }
                 None => got.ok(), // left meanwhile
@@ -2038,7 +2233,7 @@ pub fn debug_text() -> String {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
         }
         s.players.values_mut().for_each(|r| r.car_lurch = 0.0);
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
@@ -2107,6 +2302,326 @@ pub fn unloading(h: &Host) {
 mod tests {
     use super::*;
 
+    /// A small deterministic generator.
+    struct Rng(u64);
+    impl Rng {
+        fn f(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % 1_000_000) as f64 / 1_000_000.0
+        }
+    }
+
+    /// The game's part of a puppet on foot, simulated: it walks toward where it was sent at its
+    /// pace's speed (getting up to speed takes a moment), stands on the ground under it, and
+    /// falls when it is put in the air.
+    struct Body {
+        pos: [f32; 3],
+        vz: f32,
+        speed: f32,
+        goal: Option<([f32; 3], f32)>,
+    }
+
+    impl Body {
+        fn step(&mut self, dt: f32, ground: Ground) {
+            let want = match self.goal {
+                Some((to, blend)) if blend > 0.0 && (to[0] - self.pos[0]).hypot(to[1] - self.pos[1]) > 0.3 => match blend {
+                    b if b <= 1.0 => 1.4 * b,
+                    b if b <= 2.0 => 1.4 + (b - 1.0) * 2.6,
+                    b => 4.0 + (b - 2.0) * 2.5,
+                },
+                _ => 0.0,
+            };
+            self.speed += (want - self.speed) * (1.0 - (-dt / 0.25).exp());
+            if let Some((to, _)) = self.goal {
+                let (dx, dy) = (to[0] - self.pos[0], to[1] - self.pos[1]);
+                let l = dx.hypot(dy);
+                if l > 0.01 {
+                    let d = (self.speed * dt).min(l);
+                    self.pos[0] += dx / l * d;
+                    self.pos[1] += dy / l * d;
+                }
+            }
+            // the ground under its feet (looked for from its own height: the floor it is on)
+            let floor = ground(self.pos[0], self.pos[1], self.pos[2] + 0.3).map_or(f32::MIN, |g| g + PED_ORIGIN);
+            if self.pos[2] > floor + 0.35 {
+                self.vz -= 9.8 * dt;
+                self.pos[2] = (self.pos[2] + self.vz * dt).max(floor);
+            } else {
+                // on it: up and down the slope with the ground
+                self.pos[2] = floor;
+                self.vz = 0.0;
+            }
+        }
+    }
+
+    /// What a walk came to.
+    #[derive(Debug, Default)]
+    struct Seen {
+        snaps: u32,
+        lifts: u32,
+        /// Ticks the puppet was put somewhere, and the largest change of height a blend made in one tick (m).
+        placed: u32,
+        z_step: f32,
+        /// The farthest behind (m), and the largest height difference to its player (m).
+        behind: f32,
+        dz: f32,
+        /// Ticks the rule before this one (a height difference over 4 m is a snap) would have fired.
+        old_rule: u32,
+        /// Where the puppet ended, and the last pose shown for its player.
+        end: [f32; 3],
+        target: [f32; 3],
+    }
+
+    /// A player walking for `secs`: `player(t)` is where it is, how it moves and whether it is in
+    /// the air; states go out 20 times a second over a link with `lag` (s, one way), `jitter` and
+    /// `loss`; a watcher 100 times a second steers a simulated puppet over its own `ground`.
+    fn walk(secs: f64, player: &dyn Fn(f64) -> (Pose, bool), ground: Ground, start: [f32; 3], lag: f64, jitter: f64, loss: f64, seed: u64) -> Seen {
+        let mut rng = Rng(seed);
+        let mut arrivals: Vec<(f64, u32, Pose, bool)> = Vec::new();
+        let mut t = 0.0;
+        while t < secs {
+            if rng.f() >= loss {
+                let (p, air) = player(t);
+                arrivals.push((t + lag + rng.f() * jitter, (t * 1000.0) as u32 + 9_000_000, p, air));
+            }
+            t += 0.05;
+        }
+        arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let t0 = Instant::now();
+        let (mut track, mut w) = (Track::default(), Walk::default());
+        let mut body = Body { pos: start, vz: 0.0, speed: 0.0, goal: None };
+        let (mut next, mut air, mut seen) = (0, false, Seen::default());
+        let mut last_put: Option<f32> = None;
+        let mut now = 0.0;
+        while now < secs {
+            while next < arrivals.len() && arrivals[next].0 <= now {
+                track.push(arrivals[next].0, arrivals[next].1, arrivals[next].2);
+                air = arrivals[next].3;
+                next += 1;
+            }
+            if let Some(p) = track.at(now) {
+                let out = plan(&mut w, t0 + Duration::from_secs_f64(now), body.pos, p, air, false, 0, ground);
+                if !out.snapped && (body.pos[2] - p.pos[2]).abs() > 4.0 {
+                    seen.old_rule += 1;
+                }
+                if let Some((pos, _, vel)) = out.place {
+                    seen.placed += 1;
+                    if !out.snapped {
+                        // a blend: how far from where it was put the tick before (or from where it stood)
+                        seen.z_step = seen.z_step.max((pos[2] - last_put.unwrap_or(body.pos[2])).abs());
+                    }
+                    last_put = Some(pos[2]);
+                    body.pos = pos;
+                    body.vz = vel[2];
+                    if out.snapped {
+                        body.goal = None;
+                    }
+                }
+                if out.place.is_none() {
+                    last_put = None;
+                }
+                if let Some((to, blend, _)) = out.go {
+                    body.goal = Some((to, blend));
+                }
+                body.step(0.01, ground);
+                if !out.snapped && now > 3.0 {
+                    seen.behind = seen.behind.max(out.err);
+                    seen.dz = seen.dz.max((body.pos[2] - p.pos[2]).abs());
+                }
+                seen.target = p.pos;
+            }
+            now += 0.01;
+        }
+        seen.snaps = w.snaps;
+        seen.lifts = w.lifts;
+        seen.end = body.pos;
+        seen
+    }
+
+    /// A walker on a winding way: it strolls, runs and stands in turn (0 to 4.5 m/s). (x, y),
+    /// the velocity and the heading at `t`.
+    fn stroll(t: f64) -> ([f32; 2], [f32; 2], f32) {
+        // the way is integrated in 5 ms steps from the start
+        let (mut x, mut y, mut v, mut th) = (0.0f64, 0.0f64, 0.0, 0.0);
+        let mut u = 0.0;
+        while u <= t {
+            v = (2.0 + 2.5 * (0.31 * u).sin()).max(0.0);
+            th = 0.9 * (0.17 * u).sin();
+            x += v * th.cos() * 0.005;
+            y += v * th.sin() * 0.005;
+            u += 0.005;
+        }
+        ([x as f32, y as f32], [(v * th.cos()) as f32, (v * th.sin()) as f32], ((-th.cos()).atan2(th.sin()).to_degrees() as f32).rem_euclid(360.0))
+    }
+
+    /// `stroll`, read once for every 5 ms of `secs` (the integration is not done again per state).
+    fn strolled(secs: f64) -> Vec<([f32; 2], [f32; 2], f32)> {
+        let (mut x, mut y) = (0.0f64, 0.0f64);
+        (0..=(secs / 0.005) as usize + 1)
+            .map(|i| {
+                let u = i as f64 * 0.005;
+                let v = (2.0 + 2.5 * (0.31 * u).sin()).max(0.0);
+                let th = 0.9 * (0.17 * u).sin();
+                let out = ([x as f32, y as f32], [(v * th.cos()) as f32, (v * th.sin()) as f32], ((-th.cos()).atan2(th.sin()).to_degrees() as f32).rem_euclid(360.0));
+                x += v * th.cos() * 0.005;
+                y += v * th.sin() * 0.005;
+                out
+            })
+            .collect()
+    }
+
+    /// A hillside: 35 % up along x, 20 % along y, with humps (slopes up to about 70 %).
+    fn hill(x: f32, y: f32) -> f32 {
+        0.35 * x + 0.2 * y + 2.0 * (x / 6.0).sin() + 1.0 * (y / 4.0).sin()
+    }
+
+    const SECS: f64 = 120.0;
+    // the link of the task: 100 ms one way, 40 ms of jitter, 4 % lost
+    const LINK: (f64, f64, f64) = (0.100, 0.040, 0.04);
+
+    #[test]
+    fn the_stroll_table_is_the_stroll() {
+        let way = strolled(20.0);
+        let (a, b) = (way[(17.3 / 0.005) as usize], stroll(17.3));
+        assert!((a.0[0] - b.0[0]).abs() < 0.05 && (a.0[1] - b.0[1]).abs() < 0.05, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_walk_on_a_slope_over_a_bad_link_never_snaps() {
+        let way = strolled(SECS);
+        // both worlds have the same hillside; the player stands on it
+        let player = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            // its height changes as it walks the slope: the velocity says so too
+            let ahead = hill(xy[0] + v[0] * 0.01, xy[1] + v[1] * 0.01);
+            let z = hill(xy[0], xy[1]);
+            (Pose { pos: [xy[0], xy[1], z + PED_ORIGIN], heading: h, vel: [v[0], v[1], (ahead - z) / 0.01] }, false)
+        };
+        let ground = |x: f32, y: f32, _from: f32| Some(hill(x, y));
+        for seed in 1..=8u64 {
+            let s = walk(SECS, &player, &ground, [0.0, 0.0, hill(0.0, 0.0) + PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed * 7919);
+            assert_eq!(s.snaps, 0, "seed {seed}: {s:?}");
+            assert_eq!((s.placed, s.lifts), (0, 0), "seed {seed}: never put anywhere, the game walks it: {s:?}");
+            assert!(s.behind < 4.0, "seed {seed}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn a_player_on_another_ground_than_ours_never_snaps_its_puppet() {
+        // round 14: the bots walk a flat plane at the host's height, the host's ground there is
+        // a slope up to 4.5 m above and below it. The puppets stand on the ground.
+        let way = strolled(SECS);
+        let player = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            (Pose { pos: [xy[0], xy[1], PED_ORIGIN], heading: h, vel: [v[0], v[1], 0.0] }, false)
+        };
+        let slope = |x: f32, _y: f32| 4.5 * (x / 12.0).sin();
+        // looking down from under the ground finds nothing
+        let ground = |x: f32, y: f32, from: f32| (from >= slope(x, y)).then(|| slope(x, y));
+        let mut old = 0;
+        for seed in 1..=8u64 {
+            let s = walk(SECS, &player, &ground, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed * 104_729);
+            assert_eq!(s.snaps, 0, "seed {seed}: {s:?}");
+            assert_eq!((s.placed, s.lifts), (0, 0), "seed {seed}: it stays on our ground: {s:?}");
+            assert!(s.dz > 4.0, "seed {seed}: the heights do differ: {s:?}");
+            old += s.old_rule;
+        }
+        assert!(old > 1000, "the rule before this one fired here: {old} ticks");
+    }
+
+    #[test]
+    fn a_jump_is_left_to_the_puppet_and_a_flight_is_carried() {
+        let way = strolled(SECS);
+        let flat = |_x: f32, _y: f32, _from: f32| Some(0.0);
+        // a hop of 1.2 m every 3 s
+        let hops = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            let u = (t % 3.0) as f32;
+            let up = if u < 1.0 { 4.8 * u * (1.0 - u) } else { 0.0 };
+            (Pose { pos: [xy[0], xy[1], PED_ORIGIN + up], heading: h, vel: [v[0], v[1], if u < 1.0 { 4.8 * (1.0 - 2.0 * u) } else { 0.0 }] }, u < 1.0)
+        };
+        let s = walk(SECS, &hops, &flat, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, 5);
+        assert_eq!((s.snaps, s.placed, s.lifts), (0, 0, 0), "{s:?}");
+        // off the ground for 10 s of every 20: up to 8 m and down again, moving on meanwhile
+        let flight = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            let u = (t % 20.0) as f32;
+            let a = (u - 10.0) / 10.0 * std::f32::consts::PI;
+            let (up, vz) = if u >= 10.0 { (8.0 * a.sin(), 8.0 * a.cos() * std::f32::consts::PI / 10.0) } else { (0.0, 0.0) };
+            (Pose { pos: [xy[0], xy[1], PED_ORIGIN + up], heading: h, vel: [v[0], v[1], vz] }, u >= 10.0 && up > 0.05)
+        };
+        for seed in 1..=4u64 {
+            let s = walk(SECS, &flight, &flat, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed * 31);
+            assert_eq!(s.snaps, 0, "seed {seed}: {s:?}");
+            assert!((5..=7).contains(&s.lifts), "seed {seed}: carried once per flight: {s:?}");
+            assert!(s.z_step < 0.15, "seed {seed}: no jump in height, a blend: {s:?}");
+            assert!(s.dz < 2.2 && s.behind < 4.0, "seed {seed}: it stays with its player: {s:?}");
+        }
+    }
+
+    #[test]
+    fn a_puppet_on_the_wrong_floor_is_brought_to_its_players_floor() {
+        // a deck 3.5 m over the ground; the player stands on it, the puppet under it
+        let deck = |_x: f32, _y: f32, from: f32| Some(if from >= 3.5 { 3.5 } else { 0.0 });
+        let player = |_t: f64| (Pose { pos: [1.0, 0.0, 3.5 + PED_ORIGIN], heading: 0.0, vel: [0.0; 3] }, false);
+        let s = walk(6.0, &player, &deck, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, 3);
+        assert_eq!((s.snaps, s.lifts), (0, 1), "{s:?}");
+        assert!((s.end[2] - 4.5).abs() < 0.01, "on the deck: {s:?}");
+        assert!(s.z_step < 0.13, "brought up over some ticks: {s:?}");
+        // our world has no deck there: the puppet stays on our ground and is never touched
+        let bare = |_x: f32, _y: f32, _from: f32| Some(0.0);
+        let s = walk(6.0, &player, &bare, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, 3);
+        assert_eq!((s.snaps, s.lifts, s.placed), (0, 0, 0), "{s:?}");
+        assert!((s.end[2] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_teleport_is_one_snap_onto_our_ground() {
+        let slope = |x: f32, _y: f32, _from: f32| Some(0.1 * x);
+        // the player reports a height 3 m over our ground, and is 300 m away after 5 s
+        let player = |t: f64| (Pose { pos: [if t < 5.0 { 0.0 } else { 300.0 }, 0.0, if t < 5.0 { 1.0 } else { 34.0 }], heading: 0.0, vel: [0.0; 3] }, false);
+        let s = walk(10.0, &player, &slope, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, 3);
+        assert_eq!(s.snaps, 1, "{s:?}");
+        assert!((s.end[0] - 300.0).abs() < 0.7 && (s.end[2] - 31.0).abs() < 0.1, "stood on our ground there: {s:?}");
+    }
+
+    #[test]
+    fn a_snapped_puppet_is_stood_on_our_ground_within_reason() {
+        let at = |z: f32| Pose { pos: [5.0, 5.0, z], heading: 0.0, vel: [0.0; 3] };
+        let flat = |_x: f32, _y: f32, from: f32| (from >= 10.0).then_some(10.0);
+        assert_eq!(spot(&at(11.0), false, &flat)[2], 11.0, "the same ground in both worlds");
+        assert_eq!(spot(&at(14.0), false, &flat)[2], 11.0, "our ground is 3 m lower: on it");
+        assert_eq!(spot(&at(40.0), false, &flat)[2], 40.0, "far above any ground of ours (a roof we do not have): as told");
+        assert_eq!(spot(&at(6.0), false, &flat)[2], 11.0, "our ground is above: on it");
+        assert_eq!(spot(&at(-20.0), false, &flat)[2], -20.0, "nothing near: as told");
+        assert_eq!(spot(&at(14.0), true, &flat)[2], 14.0, "in the air: its own height");
+        let none = |_x: f32, _y: f32, _from: f32| None;
+        assert_eq!(spot(&at(14.0), false, &none)[2], 14.0, "no ground known (far away): as told");
+    }
+
+    #[test]
+    fn a_height_error_alone_snaps_only_past_the_hard_limit() {
+        let none = |_x: f32, _y: f32, _from: f32| None;
+        let t0 = Instant::now();
+        let p = |z: f32| Pose { pos: [0.0, 0.0, z], heading: 0.0, vel: [0.0; 3] };
+        // grounded, 25 m off for a minute: never touched
+        let mut w = Walk::default();
+        for i in 0..6000 {
+            let out = plan(&mut w, t0 + Duration::from_millis(i * 10), [0.0; 3], p(25.0), false, false, 0, &none);
+            assert!(out.place.is_none() && !out.snapped);
+        }
+        // in the air 25 m up: carried, a part of the way per tick
+        let out = plan(&mut w, t0 + Duration::from_millis(60_010), [0.0; 3], p(25.0), true, false, 0, &none);
+        let (pos, ..) = out.place.unwrap();
+        assert!(!out.snapped && out.lift_began && pos[2] > 0.0 && pos[2] <= 0.4, "{out:?}");
+        // in the air 31 m up: a teleport
+        let mut w = Walk::default();
+        let out = plan(&mut w, t0, [0.0; 3], p(31.0), true, false, 0, &none);
+        assert!(out.snapped && w.snaps == 1);
+    }
+
     #[test]
     fn a_running_puppet_gets_more_room_before_it_is_put_on_the_spot() {
         assert_eq!(snap_at(0.0), SNAP_AT);
@@ -2138,7 +2653,7 @@ mod tests {
     }
 
     fn armed(speed: f32, aim: u8) -> PlayerState {
-        PlayerState { pos: [0.0; 3], heading: 0.0, vel: [speed, 0.0, 0.0], mv: Move::from_speed(speed), anim: 0, health: 200, weapon: 0x1234, vehicle: 0, outfit: 0, ride: 0, seat: -1, aim, aim_at: [10.0, 0.0, 0.0], shots: 0, t: 0 }
+        PlayerState { pos: [0.0; 3], heading: 0.0, vel: [speed, 0.0, 0.0], mv: Move::from_speed(speed), air: false, anim: 0, health: 200, weapon: 0x1234, vehicle: 0, outfit: 0, ride: 0, seat: -1, aim, aim_at: [10.0, 0.0, 0.0], shots: 0, t: 0 }
     }
 
     #[test]

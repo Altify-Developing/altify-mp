@@ -12,7 +12,8 @@
 //                      person: walks 25 to 45 m routes, stops, looks around, runs at times
 //                      (BOT_EMOTE=<action> plays an action now and then)
 //                      stand: stands 3 m from the host (BOT_EMOTES=a,b,c plays them in turn,
-//                      BOT_AIM=dx,dy,dz aims, BOT_FIRE=1 fires, BOT_RIDE_CYCLE=N gets in and out)
+//                      BOT_AIM=dx,dy,dz aims, BOT_FIRE=1 fires, BOT_RIDE_CYCLE=N gets in and out,
+//                      BOT_DRIVE_CYCLE=N with --drive: in the car N s, out of it N s)
 //                      any script: BOT_FLY=height,period leaves the ground half of every period
 //   --secs N           stop after N seconds (default 600)
 //   --local            relay and internet lookups off (LAN / loopback only)
@@ -138,7 +139,11 @@ fn main() {
 }
 
 fn connect(o: &Opts, t0: Instant) -> Option<Client> {
-    match Client::join(&o.pass, &o.name, "jason", &o.cfg, o.lan_port, o.addr) {
+    // BOT_MODELS=a,b,c: the model each bot of a swarm says it plays, in turn (model tests)
+    let models: Vec<String> = std::env::var("BOT_MODELS").map(|v| v.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect()).unwrap_or_default();
+    let k = BOT_K.with(|c| c.get()).max(1) - 1;
+    let model = if models.is_empty() { "jason" } else { models[k % models.len()].as_str() };
+    match Client::join(&o.pass, &o.name, model, &o.cfg, o.lan_port, o.addr) {
         Ok(mut c) => {
             // BOT_LOOK=<look>: the sizes and clothes the bot says it has (look tests)
             if let Ok(l) = std::env::var("BOT_LOOK") {
@@ -406,12 +411,17 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 _ => (cn, [0.0; 3], Move::Idle),
             };
             let heading = if mv == Move::Idle { 0.0 } else { heading_of(vel) };
-            let mv = if o.drive != 0 { Move::InVehicle } else { mv };
+            // BOT_DRIVE_CYCLE=N: drives for N s, then stands out of the car for N s, and so on
+            let drive = match std::env::var("BOT_DRIVE_CYCLE").ok().and_then(|v| v.parse::<f32>().ok()) {
+                Some(n) if n > 0.0 && since_start() % (2.0 * n) >= n => 0,
+                _ => o.drive,
+            };
+            let mv = if drive != 0 { Move::InVehicle } else { mv };
             if let Some(name) = emote_due(&mut emote_n) {
                 let _ = c.set_anim(&name);
                 log(&o.name, t0, &format!("emote {name}"));
             }
-            c.set_state(aimed(PlayerState { pos, heading, vel, mv, air: false, anim: 0, health: 200, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
+            c.set_state(aimed(PlayerState { pos, heading, vel, mv, air: false, anim: 0, health: 200, weapon: bot_weapon(), vehicle: drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
         }
         if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
             last_chat = now;

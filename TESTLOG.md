@@ -852,3 +852,85 @@ the stack at that address.
    fall and the trainer's flight.
 4. The height of a standing ped over its ground (taken as 1.0 m).
 5. Getting out of a car: the person puppet (it waits 40 m under the car) is on the spot at once.
+
+## 2026-12-09, round 17: protocol 4 live (23:21 to 23:43, cut short by the usage limit)
+
+Core: worldsmith `083395b`, unchanged. Plugin: main `5152dd0` (protocol 4), then the neutral model change of this round
+hot swapped in. One launch, window minimized, so no pictures: everything is from the counters and the log. Bots from
+`F:\gta6-work\altify-mp-bot.exe` (protocol 4), `--local`. Logs and scripts: F:\gta6-work\round17 (soak.sh, checks.sh,
+air.sh, mp-slope.txt, slope-snaps.txt, checks.log, air.log, neu.log, bot-*.log).
+
+### Slope soak (23:26 to 23:36, 600 s, `snap_log=1`)
+
+The round 14 load (7 person bots, 60 ms each way, 30 ms jitter, 3 % loss, rifle, aim, fire 1.5 s of every 4 s, dead 5 s
+of every 30 s) at -7333, 1791. The host stood at height 7.02 there (the teleport's ground probe said 32).
+
+- No crash, no bot lost, `last err 0`, `lost 0`, 7 of 7 puppets live at every sample.
+- Snaps per puppet at 480 s: 45, 16, 36, 33, 9, 17, 16 (172; 212 snap lines in the 600 s). Round 14 had 295 to 573
+  per puppet in 30 minutes, so 79 to 153 in 8 minutes: about a fifth to a third of that now.
+- **`dz` snaps are not gone.** 26 of the 212 lines are height alone, all with `dz -30`: the puppet had fallen 30 m
+  under its spot and the 30 m rule put it back, again and again on some legs (twice `dz -257` and `-286` after a
+  death). 186 are distance snaps (4.0 or 6.8 m behind); 80 of them at the same height, 70 with the puppet more than
+  1.5 m below its spot, 36 above.
+- **Cause found: the ground of our world is never asked.** Every one of the 212 lines says `put at [.., .., 7.0196]`,
+  the bot's own height, also where the puppet stood level with it. `plan` gets its ground from `Host::ground_z`, and
+  the trainer's `ground_z` answers "wrong thread" on the script thread, which is where the plugin's tick runs. So the
+  parts of `mp4` that need the ground (standing a snapped puppet on our ground, bringing a puppet to another floor) did
+  nothing in this round: a puppet whose bot walks a plane through the hillside is put inside the hill at the bot's
+  height and falls out of the world. The parts that need no ground worked (no 4 m height rule, blends in the air).
+  A fix is on branch `mp5`, not tested live (see below).
+
+### The mp4 checks
+
+One party of 7: five standing shooters of five models, one bot with `BOT_FLY=6,20` walking a circle, one with the new
+`BOT_DRIVE_CYCLE=8` (in a Sultan 8 s, out of it 8 s), 60 s.
+
+- **Walking while carried:** the flying bot's puppet had 3 height blends for its 3 flights and 0 snaps, `walk pace 1`
+  at all three samples, worst error 2.49 m. Blend lines: `height blend: 0.5 m behind, dz -1.5, in the air true`. So it
+  is carried without a snap and is still on a walking order after; whether the walk looks right was not seen.
+- **Getting out of a car:** 4 exits in 60 s, 4 snaps, each one line at the moment of the exit: `snap: 0.0 m behind,
+  dz -39.0, put at` the spot. The puppet is on the spot in the same tick, one snap per exit.
+- **IS_ENTITY_IN_AIR on the player** (`nat B68DFF497791C813`): standing 0. Falling from 43 m over the spot: 1 at every
+  sample of the fall (heights 48, 38, 21, 6.3), 0 from the first sample on the ground. **Trainer flight: 0.** With
+  noclip on and the player held 24 m over the ground the game says "not in the air", three samples. So a flying
+  player is sent as grounded, and with protocol 4 a grounded player's puppet keeps our ground: the puppet of a flying
+  player walks under it until the 30 m rule. Protocol 3 put it up at 4 m (and it fell again). Fixed on `mp5`, not live.
+- Jump: `press x 300` gave 0 three times; nothing says the press made a jump with the window minimized. Not known.
+- Stairs and swimming: not done. The height of a standing ped over its ground: not measured (no ground reading on
+  the script thread, see above).
+
+### The neutral person: the model was the cause
+
+Five standing shooters, one model each, about 132 shots ordered each, all told to the game:
+
+| model | key | shooting ticks |
+|---|---|---|
+| Jason (`player_story000_01`) | | 43 |
+| `s_m_x_aa_navycombat_00`, the neutral person so far | 3fdca8bfd9f800ae | 6 (all in the first 20 s, then none) |
+| `ci_up_mmcops_m_00` | b6a8ec0ea3e41801 | 45 |
+| `a_m_y_aa_criminalinnercity_casual_mixed_low_00` | be87b459db325423 | 65 |
+| `cs_sam_billysgang` | 5d040bc4a4cfce56 | 61 |
+
+Three other models fire like Jason's with the same spawn, weapon, aim and shot orders, so it is the navy model's own
+data, not the trainer's setup. What in its data was not looked for (ped type, combat data and clip sets were not
+compared: no time). The neutral person is now the inner city model. With the cap of 3 and five "jason" bots after the
+change: shooting ticks 46, 40, 21 on the Jasons and 25, 22 on the two neutral ones (90 to 98 shots each), 0 snaps.
+
+Bot: `BOT_MODELS=a,b,c` (the model each bot of a swarm says it plays) and `BOT_DRIVE_CYCLE=N` (with `--drive`).
+
+### Not done
+
+The 7 Jason crash runs and the trap logging (the trainer has no exception handler of its own to add it to).
+
+### Branch `mp5` (offline, after the game was closed; not installed, not tested live)
+
+- `Host::ground_z` asks the game's ground command itself when it is called on the script thread.
+- Our player counts as in the air when the game says so or when it stands more than 2.5 m over our ground (trainer
+  flight). `snap_log=1` logs `own state: in the air ..` when that changes.
+- To check live: the slope soak again (the `put at` heights must differ from the bots' 7.02 and the `dz -30` lines
+  go), a host in noclip seen from a bot, and that a puppet on a bridge or a second floor is not pulled to the wrong level.
+
+Round end (23:43): game closed unsaved (nosave on), settings.ini and options.ini equal to their `.user-backup`
+copies, `plugins\altify_mp.settings.txt` removed, no bots, guards or watchers left. Installed: core `083395b`,
+`altify_mp.dll` = main (protocol 4 with the new neutral model). Backup of the protocol 3 plugin:
+F:\gta6-work\altify_mp.dll.bak-9beedd1; the protocol 3 bot: F:\gta6-work\round17\altify-mp-bot-v3.exe.

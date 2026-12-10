@@ -510,10 +510,13 @@ pub fn net_config(h: &Host) -> NetConfig {
     c
 }
 
-/// A neutral person every build has (the trainer's default spawn): the last resort for "jason".
+/// A neutral person every build has: the last resort for "jason".
 /// Never our own model: the trainer's per-model body sliders and the partner swap apply to every
 /// copy of it (the first live round's puppets came out as giant partners).
-const NEUTRAL_KEY: u64 = 0x3fdc_a8bf_d9f8_00ae;
+/// Round 17: the navy model used before (s_m_x_aa_navycombat_00, 3fdca8bfd9f800ae) aims and holds
+/// the weapon but hardly ever fires a forced shot; this one (a_m_y_aa_criminalinnercity_casual_mixed_low_00)
+/// fired like Jason's model, as did a police model and a gang model.
+const NEUTRAL_KEY: u64 = 0xbe87_b459_db32_5423;
 
 /// Jason's story player model, by its name in the host's ped-models list (resolved on the
 /// player's machine; verified live: it spawns Jason).

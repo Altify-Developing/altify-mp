@@ -264,9 +264,9 @@ the tests and `--local` bots open is on 127.0.0.1 only, so they never make Windo
 The test bot (`altify-mp-bot`) can join, swarm or host a fake world for load tests, with a bad
 network on purpose (`--lag`, `--jitter`, `--loss`); see the top of `src/bin/altify-mp-bot.rs`.
 
-Armed puppets, still being tested: `armed_rule=1` makes a puppet travel like an unarmed one and
-raise its weapon only while it stands or for a burst, at any speed, then close the gap at a matched
-speed (the default, 0, never fires at a run). `shot_gap_ms` (40 to 1000, default 80) sets how far
+Armed puppets: a puppet travels like an unarmed one and raises its weapon only while it stands or
+for a burst, at any speed, then closes the gap at a matched speed (`armed_rule=1`, the default since
+round 19; `armed_rule=0` is the older rule that never fires at a run). `shot_gap_ms` (40 to 1000, default 80) sets how far
 apart a puppet fires its waiting shots, and `snap_log=1` logs every puppet put on the spot and
 every height blend.
 

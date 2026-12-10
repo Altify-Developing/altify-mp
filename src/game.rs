@@ -483,15 +483,17 @@ fn off_ground(native: bool, over: Option<f32>) -> bool {
 /// `shot_gap_ms` in the settings (testing): how far apart a puppet fires its waiting shots.
 static SHOT_GAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PUPPET_SHOT_EVERY.as_millis() as u32);
 
-/// `armed_rule` in the settings: 0 the round 13 rule, 1 run and raise (see `aim_wanted`).
-static ARMED_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `armed_rule` in the settings: 0 the round 13 rule, 1 run and raise (the default; see `aim_wanted`).
+static ARMED_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 fn armed_rule() -> u8 {
     ARMED_RULE.load(Ordering::Relaxed)
 }
 
 fn armed_rule_setting(v: Option<&str>) -> u8 {
-    u8::from(v.is_some_and(|v| v.trim() == "1"))
+    // rule 1 is the default since round 19 (fewer snaps, far fewer shots forgotten); 0 asks for
+    // the round 13 rule
+    u8::from(!v.is_some_and(|v| v.trim() == "0"))
 }
 
 fn shot_gap() -> Duration {
@@ -2869,13 +2871,15 @@ mod tests {
         assert!(!fell_behind(0, false, 2.4) && fell_behind(0, false, 2.6));
         assert!(fell_behind(0, true, 1.0) && !fell_behind(0, true, 0.7), "down until the gap is closed");
         assert_eq!(snap_room(0, 1.4, true), SNAP_AT, "no extra room");
-        assert_eq!(armed_rule_setting(None), 0);
-        assert_eq!(armed_rule_setting(Some("on")), 0);
+        assert_eq!(armed_rule_setting(Some("0")), 0);
+        assert_eq!(armed_rule_setting(Some(" 0 ")), 0);
     }
 
     #[test]
     fn run_and_raise_fires_at_any_speed_and_travels_like_an_unarmed_puppet() {
         assert_eq!(armed_rule_setting(Some(" 1 ")), 1);
+        assert_eq!(armed_rule_setting(None), 1, "the default since round 19");
+        assert_eq!(armed_rule_setting(Some("on")), 1);
         // standing: as before
         assert!(aim_wanted(1, &armed(0.0, 1), false, 0));
         // on the move the weapon stays down while the player only aims

@@ -75,7 +75,7 @@ impl Client {
     /// Moves frames both ways and runs the timers; what happened comes back.
     pub fn poll(&mut self, now: Instant) -> Vec<Event> {
         if let Some(l) = &self.link {
-            self.sess.set_links(l.links());
+            self.sess.set_links_at(l.links(), now);
             for f in l.poll() {
                 self.sess.on_frame(&f, now);
             }

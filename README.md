@@ -328,7 +328,9 @@ player's height. A height difference alone puts a puppet on the spot only past 3
 "in the air" since protocol 4, so every player of a party needs this version or newer.
 
 Testing settings (not for play): `sim_lag`, `sim_jitter` (ms, one way) and `sim_loss` (percent)
-in the settings file put the same bad network on the game's own link.
+in the settings file put the same bad network on the game's own link. `sim_link_loss`
+(percent) and `sim_link_rtt` (ms) on the host only tell the mirror rate rule each joiner's link is
+that bad (NETWORKING.md), without touching the link.
 
 ## Credits
 

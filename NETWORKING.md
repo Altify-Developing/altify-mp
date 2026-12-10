@@ -191,8 +191,16 @@ same distance) until the joiner's byte budget is spent (`mirror_budget_kb`, 16 K
 what did not fit is more overdue next time, so nothing starves. The mirror rate is
 `mirror_rate_direct` (10 a second) on a direct link and `mirror_rate_relay` (5) on a relayed one,
 or a direct one that lost more than 3 % of its packets lately or whose round trip is over 250 ms
-(measured once a second from QUIC's own counts). `/players` shows each joiner's path, round trip,
-loss and world rate on the host.
+(measured once a second from QUIC's own counts). A link that turned poor counts as good again only
+after 5 s under 1.5 % and 200 ms in a row, so a link around a threshold does not switch the rate
+every second. `/players` shows each joiner's path, round trip and measured loss (0.0 % too) and,
+on the host, its world rate.
+
+The bot's `--lag`, `--jitter` and `--loss` act above the link, so the host's QUIC counters see a
+perfect one. To try the lower rate in a test, the host's settings `sim_link_loss` (percent) and
+`sim_link_rtt` (ms) tell the rule every joiner's link is at least that bad, without touching
+the link; `/players` then shows both, as `direct 2 ms, 0.0 % lost (simulated 300 ms, 4.0 % lost),
+world 5/s`. They are for tests only.
 
 `/mpdebug` and the bot's log have a line per link: bytes a second out and in over the last second,
 split into player states, the world (mirror frames and acknowledgements) and the rest, as sealed

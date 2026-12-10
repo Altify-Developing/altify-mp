@@ -6,7 +6,7 @@
 //! counter that must rise, so a relay replaying old frames gets nowhere.
 
 use crate::crypto::{Keys, random_u32};
-use crate::mirror::{Inbound, LinkInfo, MirrorConfig, View};
+use crate::mirror::{Inbound, LinkInfo, MirrorConfig, Quality, View};
 use crate::proto::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -281,6 +281,8 @@ pub struct Session {
     /// Host: mirror rates and budget, and what the link says of each joiner.
     pub mirror: MirrorConfig,
     links: BTreeMap<u8, LinkInfo>,
+    /// Host: the link quality rule per joiner (poor or not, with hysteresis).
+    quality: BTreeMap<u8, Quality>,
     /// Bytes per link and kind: counted since `counted_at`, and the rates of the last second.
     counts: BTreeMap<u8, Counts>,
     counted_at: Instant,
@@ -344,6 +346,7 @@ impl Session {
             views: BTreeMap::new(),
             mirror: MirrorConfig::default(),
             links: BTreeMap::new(),
+            quality: BTreeMap::new(),
             counts: BTreeMap::new(),
             counted_at: now,
             rates: BTreeMap::new(),
@@ -560,7 +563,7 @@ impl Session {
         let joiners: Vec<(u8, [f32; 3])> = self.peers.iter().filter(|p| p.1.info.is_some()).filter_map(|(s, p)| Some((*s, p.state?.pos))).collect();
         self.views.retain(|s, _| joiners.iter().any(|j| j.0 == *s));
         for (slot, at) in joiners {
-            let (rate, budget) = (self.mirror.rate(self.links.get(&slot)), self.mirror.budget);
+            let (rate, budget) = (self.mirror_rate_of(slot), self.mirror.budget);
             for f in self.views.entry(slot).or_default().plan(t, at, peds, vehs, rate, budget) {
                 self.send(slot, Msg::Mirror(f));
             }
@@ -570,7 +573,27 @@ impl Session {
     /// What the link says of each peer now (relayed, round trip, loss): the host lowers the mirror
     /// rate on relayed and poor links.
     pub fn set_links(&mut self, links: BTreeMap<u8, LinkInfo>) {
-        self.links = links;
+        self.set_links_at(links, Instant::now());
+    }
+
+    /// `set_links` on a clock of the caller's. The rule sees each link as `MirrorConfig::seen`
+    /// makes it (the test settings `sim_link_loss`, `sim_link_rtt` on top of the measurement).
+    pub fn set_links_at(&mut self, links: BTreeMap<u8, LinkInfo>, now: Instant) {
+        self.links = links.into_iter().map(|(s, l)| (s, self.mirror.seen(l))).collect();
+        self.quality.retain(|s, _| self.links.contains_key(s));
+        for (s, l) in &self.links {
+            self.quality.entry(*s).or_default().update(l, now);
+        }
+    }
+
+    /// A peer's link as the rate rule sees it: relayed or not, round trip, loss.
+    pub fn link_of(&self, slot: u8) -> Option<LinkInfo> {
+        self.links.get(&slot).copied()
+    }
+
+    /// Our own latest state.
+    pub fn own(&self) -> Option<PlayerState> {
+        self.own
     }
 
     /// Bytes a second per link over the last second (sealed frames, by kind).
@@ -586,7 +609,7 @@ impl Session {
 
     /// The mirror rate a joiner gets now (samples a second near it).
     pub fn mirror_rate_of(&self, slot: u8) -> f32 {
-        self.mirror.rate(self.links.get(&slot))
+        self.mirror.rate(self.quality.get(&slot).is_some_and(|q| q.poor))
     }
 
     /// Host: removes a player (they are told why and leave; their frames are ignored).
@@ -1800,6 +1823,32 @@ mod tests {
             let total: f64 = per.iter().skip(1).map(|p| p[0] + p[1]).sum();
             eprintln!("crowd of 7 joiners, {} link, budget {budget}: host sends {total:.0} B/s in all", if link.relay { "relayed" } else { "direct" });
         }
+    }
+
+    #[test]
+    fn the_simulated_link_settings_feed_the_rate_rule() {
+        // the bot's --loss acts above the link: the host's counters read a perfect one, and only
+        // sim_link_loss / sim_link_rtt make the reduced rate show (in /players and the frames)
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let perfect = LinkInfo { relay: false, rtt_ms: 2, loss: 0.0 };
+        let mut h = Session::new(keys(), Role::Host, "H", "jason", t);
+        h.set_links_at([(1, perfect)].into(), at(0));
+        assert_eq!(h.mirror_rate_of(1), crate::mirror::RATE_DIRECT);
+        h.mirror = MirrorConfig::from_settings(|k| (k == "sim_link_loss").then(|| "4".to_string()));
+        h.set_links_at([(1, perfect)].into(), at(1));
+        assert_eq!(h.link_of(1), Some(LinkInfo { loss: 4.0, ..perfect }));
+        assert_eq!(h.mirror_rate_of(1), crate::mirror::RATE_RELAY);
+        // the setting gone (a measured 0 % again): the rate comes back only after GOOD_FOR
+        h.mirror = MirrorConfig::default();
+        h.set_links_at([(1, perfect)].into(), at(2));
+        assert_eq!(h.mirror_rate_of(1), crate::mirror::RATE_RELAY);
+        h.set_links_at([(1, perfect)].into(), at(2) + crate::mirror::GOOD_FOR);
+        assert_eq!(h.mirror_rate_of(1), crate::mirror::RATE_DIRECT);
+        // a round trip alone does it too
+        h.mirror = MirrorConfig::from_settings(|k| (k == "sim_link_rtt").then(|| "300".to_string()));
+        h.set_links_at([(1, perfect)].into(), at(20));
+        assert_eq!((h.link_of(1).map(|l| l.rtt_ms), h.mirror_rate_of(1)), (Some(300), crate::mirror::RATE_RELAY));
     }
 
     #[test]

@@ -1616,9 +1616,8 @@ impl Worker {
             .into_iter()
             .map(|(s, p)| {
                 let l = links.get(&s).copied().unwrap_or_default();
-                let lost = if l.loss >= 1.0 { format!(", {:.0} % lost", l.loss) } else { String::new() };
-                let world = if role == Role::Host { format!(", world {}/s", c.session().mirror_rate_of(s)) } else { String::new() };
-                (s, if p == "connecting" { p.to_string() } else { format!("{p} {} ms{lost}{world}", l.rtt_ms) })
+                let world = (role == Role::Host).then(|| c.session().mirror_rate_of(s));
+                (s, link_text(p, l, c.session().link_of(s), world))
             })
             .collect();
         let traffic: Vec<String> = c.session().bandwidth().iter().map(|(slot, r)| r.line(*slot, paths.get(slot).map_or("connecting", String::as_str))).collect();
@@ -2413,6 +2412,23 @@ pub fn hurt_verb(rest: &str) -> String {
     })
 }
 
+/// A peer's line in /players: the path, round trip and loss the link measured (always, 0 % too),
+/// what the rate rule sees when that differs (the test settings sim_link_loss, sim_link_rtt), and
+/// (host) how often the joiner gets the mirrored world.
+pub fn link_text(path: &str, measured: crate::mirror::LinkInfo, seen: Option<crate::mirror::LinkInfo>, world: Option<f32>) -> String {
+    if path == "connecting" {
+        return path.to_string();
+    }
+    let mut out = format!("{path} {} ms, {:.1} % lost", measured.rtt_ms, measured.loss);
+    if let Some(v) = seen.filter(|v| v.rtt_ms != measured.rtt_ms || (v.loss - measured.loss).abs() >= 0.05) {
+        out.push_str(&format!(" (simulated {} ms, {:.1} % lost)", v.rtt_ms, v.loss));
+    }
+    if let Some(w) = world {
+        out.push_str(&format!(", world {w}/s"));
+    }
+    out
+}
+
 /// `/mpdebug`: puppets and placement.
 /// Own distance over the player's, 0 with nothing measured.
 fn ratio(m: (f32, f32)) -> f32 {
@@ -2811,6 +2827,17 @@ mod tests {
             }
         }
         V5.with(|v| v.set(false));
+    }
+
+    #[test]
+    fn players_shows_the_measured_loss_and_the_world_rate() {
+        use crate::mirror::LinkInfo;
+        let m = LinkInfo { relay: false, rtt_ms: 3, loss: 0.0 };
+        // a perfect link says so: 0 % lost is a figure too (round 24 showed nothing)
+        assert_eq!(link_text("direct", m, Some(m), Some(10.0)), "direct 3 ms, 0.0 % lost, world 10/s");
+        assert_eq!(link_text("relay", LinkInfo { relay: true, rtt_ms: 120, loss: 2.4 }, None, None), "relay 120 ms, 2.4 % lost");
+        assert_eq!(link_text("direct", m, Some(LinkInfo { rtt_ms: 300, loss: 4.0, ..m }), Some(5.0)), "direct 3 ms, 0.0 % lost (simulated 300 ms, 4.0 % lost), world 5/s");
+        assert_eq!(link_text("connecting", m, None, Some(10.0)), "connecting");
     }
 
     #[test]

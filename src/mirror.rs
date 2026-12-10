@@ -16,6 +16,7 @@
 
 use crate::proto::{ANCHOR_UNIT, EntPed, EntVeh, Fixed, MAX_ENTS_PER_FRAME, MAX_PEDS, MAX_VEHS, MEnt, MIRROR_BYTES, MirrorFrame, Move, NO_DRIVER, NO_SEAT, POS_UNIT, Statics, tag_of};
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 /// People nearer than this (m) to a joiner go at the full rate, up to FAR at a third of it.
 pub const PED_NEAR: f32 = 40.0;
@@ -108,9 +109,14 @@ const _: () = assert!(MAX_PEDS <= 64 && MAX_VEHS <= 32, "a mask holds every id")
 
 // ---- rates per link ----
 
-/// A link counts as poor (and gets the relay rate) past this loss (percent) or round trip (ms).
+/// A link turns poor (and gets the relay rate) past this loss (percent) or round trip (ms) ...
 pub const POOR_LOSS: f32 = 3.0;
 pub const POOR_RTT: u32 = 250;
+/// ... and good again only once it has stayed under these for GOOD_FOR: a link that hovers
+/// around a threshold does not switch the joiner's world rate back and forth every second.
+pub const GOOD_LOSS: f32 = 1.5;
+pub const GOOD_RTT: u32 = 200;
+pub const GOOD_FOR: Duration = Duration::from_secs(5);
 
 /// What the link knows of one peer: relayed or direct, round trip, packets lost lately.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -120,24 +126,67 @@ pub struct LinkInfo {
     pub loss: f32,
 }
 
+impl LinkInfo {
+    /// Bad enough now to lower the rate.
+    pub fn poor(&self) -> bool {
+        self.relay || self.loss > POOR_LOSS || self.rtt_ms > POOR_RTT
+    }
+    /// Good enough now to raise it again (when it stays so).
+    pub fn good(&self) -> bool {
+        !self.relay && self.loss < GOOD_LOSS && self.rtt_ms < GOOD_RTT
+    }
+}
+
+/// The link quality rule for one joiner, with hysteresis: poor at once, good again after GOOD_FOR
+/// of good readings in a row (a reading between the two thresholds starts the wait over).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quality {
+    pub poor: bool,
+    good_since: Option<Instant>,
+}
+
+impl Quality {
+    /// One reading of the link at `now`; whether it counts as poor now.
+    pub fn update(&mut self, l: &LinkInfo, now: Instant) -> bool {
+        if l.poor() {
+            (self.poor, self.good_since) = (true, None);
+        } else if self.poor {
+            if l.good() {
+                let since = *self.good_since.get_or_insert(now);
+                if now.duration_since(since) >= GOOD_FOR {
+                    (self.poor, self.good_since) = (false, None);
+                }
+            } else {
+                self.good_since = None;
+            }
+        }
+        self.poor
+    }
+}
+
 /// The mirror settings: samples a second near a joiner on a direct link and on a relayed or poor
-/// one, and each joiner's budget (bytes a second).
+/// one, and each joiner's budget (bytes a second). `sim_loss` and `sim_rtt` (testing only) are
+/// what the rule is told of every joiner's link on top of what the link measured: the bot's
+/// `--lag`, `--jitter` and `--loss` act above the link, so its counters see a perfect one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MirrorConfig {
     pub rate_direct: f32,
     pub rate_relay: f32,
     pub budget: u32,
+    pub sim_loss: Option<f32>,
+    pub sim_rtt: Option<u32>,
 }
 
 impl Default for MirrorConfig {
     fn default() -> Self {
-        MirrorConfig { rate_direct: RATE_DIRECT, rate_relay: RATE_RELAY, budget: BUDGET }
+        MirrorConfig { rate_direct: RATE_DIRECT, rate_relay: RATE_RELAY, budget: BUDGET, sim_loss: None, sim_rtt: None }
     }
 }
 
 impl MirrorConfig {
     /// From the settings `mirror_rate_direct`, `mirror_rate_relay` (samples a second, 1 to 20)
-    /// and `mirror_budget_kb` (KB a second per joiner, 2 to 200). Missing or odd values keep the
+    /// and `mirror_budget_kb` (KB a second per joiner, 2 to 200); for tests `sim_link_loss`
+    /// (percent, 0 to 100) and `sim_link_rtt` (ms, 0 to 5000). Missing or odd values keep the
     /// defaults.
     pub fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
         let num = |k: &str, lo: f32, hi: f32| get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi));
@@ -146,16 +195,20 @@ impl MirrorConfig {
             rate_direct: num("mirror_rate_direct", 1.0, 20.0).unwrap_or(d.rate_direct),
             rate_relay: num("mirror_rate_relay", 1.0, 20.0).unwrap_or(d.rate_relay),
             budget: num("mirror_budget_kb", 2.0, 200.0).map_or(d.budget, |kb| (kb * 1000.0) as u32),
+            sim_loss: num("sim_link_loss", 0.0, 100.0),
+            sim_rtt: num("sim_link_rtt", 0.0, 5000.0).map(|v| v as u32),
         }
     }
 
-    /// The rate for a joiner on `link` (unknown yet: direct). A relayed link, or one that loses
-    /// packets or is slow, gets the relay rate (or the direct one if that is lower).
-    pub fn rate(&self, link: Option<&LinkInfo>) -> f32 {
-        match link {
-            Some(l) if l.relay || l.loss > POOR_LOSS || l.rtt_ms > POOR_RTT => self.rate_relay.min(self.rate_direct),
-            _ => self.rate_direct,
-        }
+    /// The link as the rule sees it: the measured one, worse by the simulated loss and round trip.
+    pub fn seen(&self, l: LinkInfo) -> LinkInfo {
+        LinkInfo { relay: l.relay, rtt_ms: l.rtt_ms.max(self.sim_rtt.unwrap_or(0)), loss: l.loss.max(self.sim_loss.unwrap_or(0.0)) }
+    }
+
+    /// The rate for a joiner whose link is poor or not (relayed counts as poor): the relay rate
+    /// (or the direct one if that is lower), else the direct one.
+    pub fn rate(&self, poor: bool) -> f32 {
+        if poor { self.rate_relay.min(self.rate_direct) } else { self.rate_direct }
     }
 }
 
@@ -468,18 +521,56 @@ mod tests {
         let set = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string());
         assert_eq!(MirrorConfig::from_settings(set(&[])), MirrorConfig::default());
         let c = MirrorConfig::from_settings(set(&[("mirror_rate_direct", " 12 "), ("mirror_rate_relay", "3"), ("mirror_budget_kb", "8")]));
-        assert_eq!(c, MirrorConfig { rate_direct: 12.0, rate_relay: 3.0, budget: 8000 });
+        assert_eq!(c, MirrorConfig { rate_direct: 12.0, rate_relay: 3.0, budget: 8000, ..MirrorConfig::default() });
         let odd = MirrorConfig::from_settings(set(&[("mirror_rate_direct", "500"), ("mirror_rate_relay", "x"), ("mirror_budget_kb", "0")]));
-        assert_eq!(odd, MirrorConfig { rate_direct: 20.0, rate_relay: RATE_RELAY, budget: 2000 });
+        assert_eq!(odd, MirrorConfig { rate_direct: 20.0, rate_relay: RATE_RELAY, budget: 2000, ..MirrorConfig::default() });
         let c = MirrorConfig::default();
         let link = |relay: bool, rtt_ms: u32, loss: f32| LinkInfo { relay, rtt_ms, loss };
-        assert_eq!(c.rate(None), RATE_DIRECT);
-        assert_eq!(c.rate(Some(&link(false, 40, 0.5))), RATE_DIRECT);
-        assert_eq!(c.rate(Some(&link(true, 40, 0.0))), RATE_RELAY);
-        assert_eq!(c.rate(Some(&link(false, 40, 6.0))), RATE_RELAY, "lossy");
-        assert_eq!(c.rate(Some(&link(false, 400, 0.0))), RATE_RELAY, "slow");
+        assert_eq!(c.rate(false), RATE_DIRECT);
+        assert_eq!(c.rate(true), RATE_RELAY);
+        assert!(!link(false, 40, 0.5).poor() && link(true, 40, 0.0).poor());
+        assert!(link(false, 40, 6.0).poor(), "lossy");
+        assert!(link(false, 400, 0.0).poor(), "slow");
         let low = MirrorConfig { rate_direct: 4.0, ..c };
-        assert_eq!(low.rate(Some(&link(true, 40, 0.0))), 4.0, "never more on a relay than direct");
+        assert_eq!(low.rate(true), 4.0, "never more on a relay than direct");
+    }
+
+    #[test]
+    fn link_quality_thresholds_and_hysteresis() {
+        let link = |relay: bool, rtt_ms: u32, loss: f32| LinkInfo { relay, rtt_ms, loss };
+        let t = Instant::now();
+        let at = |s: f32| t + Duration::from_secs_f32(s);
+        // the thresholds, each side
+        assert!(!link(false, POOR_RTT, POOR_LOSS).poor(), "at the thresholds: not yet poor");
+        assert!(link(false, POOR_RTT + 1, 0.0).poor() && link(false, 0, POOR_LOSS + 0.1).poor());
+        assert!(link(false, GOOD_RTT - 1, GOOD_LOSS - 0.1).good());
+        assert!(!link(false, GOOD_RTT, 0.0).good() && !link(false, 0, GOOD_LOSS).good() && !link(true, 0, 0.0).good());
+        let mut q = Quality::default();
+        assert!(!q.update(&link(false, 20, 0.0), at(0.0)), "a new link is good");
+        assert!(!q.update(&link(false, 240, 2.9), at(1.0)), "between the two: stays good");
+        assert!(q.update(&link(false, 20, 4.0), at(2.0)), "4 % lost: poor at once");
+        // back under the poor thresholds but not under the good ones: stays poor
+        assert!(q.update(&link(false, 220, 2.0), at(3.0)));
+        assert!(q.update(&link(false, 220, 2.0), at(30.0)));
+        // good readings: poor until they have lasted GOOD_FOR
+        assert!(q.update(&link(false, 20, 0.5), at(31.0)));
+        assert!(q.update(&link(false, 20, 0.5), at(35.9)));
+        // one reading between the thresholds starts the wait over
+        assert!(q.update(&link(false, 20, 2.0), at(36.0)));
+        assert!(q.update(&link(false, 20, 0.0), at(37.0)));
+        assert!(q.update(&link(false, 20, 0.0), at(41.9)));
+        assert!(!q.update(&link(false, 20, 0.0), at(42.0)), "good for 5 s: good again");
+        // a relayed link is poor whatever it measures, and stays so while relayed
+        assert!(q.update(&link(true, 10, 0.0), at(50.0)));
+        assert!(q.update(&link(true, 10, 0.0), at(80.0)));
+        // the simulated link (sim_link_loss, sim_link_rtt) is what the rule sees
+        let set = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string());
+        let c = MirrorConfig::from_settings(set(&[("sim_link_loss", "4"), ("sim_link_rtt", "300")]));
+        assert_eq!((c.sim_loss, c.sim_rtt), (Some(4.0), Some(300)));
+        assert_eq!(c.seen(link(false, 3, 0.0)), link(false, 300, 4.0));
+        assert_eq!(c.seen(link(false, 400, 9.0)), link(false, 400, 9.0), "a worse measurement stands");
+        assert!(c.seen(link(false, 3, 0.0)).poor());
+        assert_eq!(MirrorConfig::default().seen(link(false, 3, 0.5)), link(false, 3, 0.5));
     }
 
     #[test]

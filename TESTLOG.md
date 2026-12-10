@@ -721,7 +721,7 @@ Simulated (a walker that strolls, runs and stands, 0 to 4.5 m/s, 120 s, 8 seeds,
 | round 14: a flat plane against a slope 4.5 m up and down | 0 | never | over 1,000 ticks |
 | a 1.2 m hop every 3 s | 0 | never | |
 | 10 s off the ground to 8 m, every 20 s | 0 | carried once per flight, no step over 15 cm a tick | |
-| the puppet a floor below (3.5 m) | 0 | brought up in under 2 s | |
+| the puppet a floor below (3.5 m) | 0 | brought up after the 1 s wait, at most 12 cm a tick | |
 | a 300 m teleport | 1 | on our ground there | |
 
 ### Version mismatch, end to end (loopback)

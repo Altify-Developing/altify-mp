@@ -757,7 +757,7 @@ The rule stays off by default until someone has looked at a running, firing pupp
 - Scenario emotes on puppets (plan step 5): not run.
 
 Round end (23:16): game closed unsaved (nosave on, saves blocked), settings.ini and options.ini equal to their
-`.user-backup` copies, `pluginsltify_mp.settings.txt` removed, no bots, guards or watchers left. A second short launch
+`.user-backup` copies, `plugins\altify_mp.settings.txt` removed, no bots, guards or watchers left. A second short launch
 (23:11 to 23:15) checked the launch tool with the minimize watch and the trainer's `perf` after a load. Installed: core =
 worldsmith `083395b`, `altify_mp.dll` = main (`f355ac2` code). Backups: mods-custom\worldsmith_core.dll.bak-9ffc8b9 and
-F:\gta6-workltify_mp.dll.bak-48ee856. Plugin tests: 53 unit, 6 loopback, all pass.
+F:\gta6-work\altify_mp.dll.bak-48ee856. Plugin tests: 53 unit, 6 loopback, all pass.

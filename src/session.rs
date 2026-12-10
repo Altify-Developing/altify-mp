@@ -6,7 +6,7 @@
 //! counter that must rise, so a relay replaying old frames gets nowhere.
 
 use crate::crypto::{Keys, random_u32};
-use crate::mirror::{self, Key, View};
+use crate::mirror::{self, Inbound, View};
 use crate::proto::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -24,6 +24,8 @@ pub const C_OLD: u8 = 4;
 pub const C_NOTE: u8 = 10;
 /// A joiner says something to the host at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(1);
+/// A joiner acknowledges the mirror frames it got at most this often (each says the last 33).
+const ACK_EVERY: Duration = Duration::from_millis(200);
 /// A player's aim point is at most this far (m) from where it stands (the game aims 40 m out from
 /// the camera); further, the aim is dropped, so a puppet never shoots across the map.
 pub const AIM_RANGE: f32 = 80.0;
@@ -215,17 +217,15 @@ pub struct Session {
     /// Mirror samples a second near a joiner, and a joiner's mirror budget (bytes a second).
     pub mirror_rate: f32,
     pub mirror_budget: u32,
+    /// Joiner: the mirrored world between frames, and when we last acknowledged frames.
+    inbound: Inbound,
+    last_ack: Option<Instant>,
 }
 
 /// Movement and the mirrored world are sent again all the time: a lost one is not worth waiting
 /// for, so they travel as datagrams when the link has them.
-/// What a mirrored person or car costs in a frame, and a frame on top (sealed, with its header).
-const PED_BYTES: usize = 2 + 8 + 12 + 4 + 12 + 1;
-const VEH_BYTES: usize = 2 + 8 + 12 + 4 + 12 + 2 + 8;
-const FRAME_BYTES: usize = 1 + crate::crypto::OVERHEAD + 2 + 1 + 4 + 8 + 1 + 4 + 1;
-
 fn reliable(msg: &Msg) -> bool {
-    !matches!(msg, Msg::State(_) | Msg::States(_) | Msg::Peds(..) | Msg::Vehs(..) | Msg::Interest { .. })
+    !matches!(msg, Msg::State(_) | Msg::States(_) | Msg::Mirror(_) | Msg::MirrorAck { .. })
 }
 
 /// Cleans a name for the roster: printable, trimmed, at most MAX_NAME bytes.
@@ -276,6 +276,8 @@ impl Session {
             views: BTreeMap::new(),
             mirror_rate: mirror::RATE_DIRECT,
             mirror_budget: mirror::BUDGET,
+            inbound: Inbound::default(),
+            last_ack: None,
         }
     }
 
@@ -474,17 +476,8 @@ impl Session {
         self.views.retain(|s, _| joiners.iter().any(|j| j.0 == *s));
         for (slot, at) in joiners {
             let (rate, budget) = (self.mirror_rate, self.mirror_budget);
-            let plan = self.views.entry(slot).or_default().plan(t, at, peds, vehs, rate, budget, |k: Key, _| if k.veh { VEH_BYTES } else { PED_BYTES }, FRAME_BYTES);
-            let p: Vec<EntPed> = plan.peds.iter().map(|&i| peds[i]).collect();
-            let v: Vec<EntVeh> = plan.vehs.iter().map(|&i| vehs[i]).collect();
-            for c in p.chunks(PEDS_PER_FRAME) {
-                self.send(slot, Msg::Peds(t, c.to_vec()));
-            }
-            for c in v.chunks(VEHS_PER_FRAME) {
-                self.send(slot, Msg::Vehs(t, c.to_vec()));
-            }
-            if plan.keep {
-                self.send(slot, Msg::Interest { peds: plan.mask.peds, vehs: plan.mask.vehs });
+            for f in self.views.entry(slot).or_default().plan(t, at, peds, vehs, rate, budget) {
+                self.send(slot, Msg::Mirror(f));
             }
         }
     }
@@ -619,6 +612,13 @@ impl Session {
                     }
                 } else if self.host.and_then(|h| self.peers.get(&h)).is_none_or(|p| now.duration_since(p.heard) > self.timing.silence) {
                     self.close("the host went quiet");
+                } else if let Some(h) = self.host
+                    && self.last_ack.is_none_or(|t| now.duration_since(t) >= ACK_EVERY)
+                    && let Some((seq, bits)) = self.inbound.ack()
+                {
+                    // the mirror frames we got, so the host sends only what we lack
+                    self.last_ack = Some(now);
+                    self.send(h, Msg::MirrorAck { seq, bits });
                 } else if let Some(h) = self.host
                     && now.duration_since(self.last_states) >= KEEPALIVE
                 {
@@ -884,6 +884,13 @@ impl Session {
                     self.send(target, Msg::HitYou { by: from, amount, weapon });
                 }
             }
+            Msg::MirrorAck { seq, bits } => {
+                if p.states.take(now)
+                    && let Some(v) = self.views.get_mut(&from)
+                {
+                    v.ack(seq, bits);
+                }
+            }
             Msg::Bye => self.drop_peer(from, true),
             Msg::HostHello { .. } => {
                 if p.notes.take(now) {
@@ -971,9 +978,16 @@ impl Session {
                 }
             }
             Msg::LookOf { slot, look } if Some(slot) != self.me => self.events.push(Event::Look { slot, look }),
-            Msg::Peds(t, v) => self.events.push(Event::Peds(t, v)),
-            Msg::Vehs(t, v) => self.events.push(Event::Vehs(t, v)),
-            Msg::Interest { peds, vehs } => self.events.push(Event::Interest { peds, vehs }),
+            Msg::Mirror(f) => {
+                let (mask, peds, vehs) = self.inbound.take(&f);
+                self.events.push(Event::Interest { peds: mask.peds, vehs: mask.vehs });
+                if !peds.is_empty() {
+                    self.events.push(Event::Peds(f.t, peds));
+                }
+                if !vehs.is_empty() {
+                    self.events.push(Event::Vehs(f.t, vehs));
+                }
+            }
             Msg::Bye => self.close("the host closed the world"),
             _ => {}
         }
@@ -1569,7 +1583,7 @@ mod tests {
                     for (_, f) in room.s[i].take_out() {
                         moved = true;
                         let kind = k.open(&f[1..]).and_then(|p| decode(&p).ok()).map(|e| e.msg);
-                        let mirror = matches!(kind, Some(Msg::Peds(..) | Msg::Vehs(..))) || kind.as_ref().is_some_and(|m| format!("{m:?}").starts_with("Mirror") || format!("{m:?}").starts_with("Interest"));
+                        let mirror = matches!(kind, Some(Msg::Mirror(_)));
                         let player = matches!(kind, Some(Msg::States(_)));
                         for j in 0..room.s.len() {
                             if j == i || !(f[0] == BROADCAST || f[0] as usize == j) {
@@ -1685,8 +1699,8 @@ mod tests {
                 r /= 20;
                 let txt = texts[(r % texts.len() as u64) as usize].to_string();
                 let st = PlayerState { pos: g.v3(), heading: g.fl(), vel: g.v3(), vehicle: g.next() % 3, outfit: g.next() as u32 % 3, weapon: g.next() as u32 % 3, aim: (g.next() % 3) as u8, aim_at: g.v3(), ride: g.next() as u16, seat: (g.next() % 12) as i8 - 2, ..PlayerState::default() };
-                let ent = EntPed { id: g.next() as u16 % 80, model: g.next(), pos: g.v3(), heading: g.fl(), vel: g.v3(), mv: Move::Run };
-                let veh = EntVeh { id: g.next() as u16 % 40, model: g.next(), pos: g.v3(), heading: g.fl(), vel: g.v3(), driver: g.next() as u16 % 70, colour: [g.next() as u32, 0] };
+                let ment = |g: &mut G| MEnt { veh: g.next() % 2 == 0, id: (g.next() % 70) as u8, fixed: if g.next() % 2 == 0 { Fixed::Tag(g.next() as u8) } else { Fixed::Full(Statics { model: g.next() % 3, driver: (g.next() % 70) as u8, colour: [0; 2] }) }, pos: [g.next() as i16; 3], heading: g.next() as u8, vel: [g.next() as i8; 3] };
+                let frame = MirrorFrame { t: g.next() as u32, seq: g.next() as u16, anchor: [g.next() as i16 % 26_000, 0, 0], peds: g.next(), vehs: g.next() as u32, ents: (0..g.next() % 4).map(|_| ment(&mut g)).collect() };
                 let msg = match g.next() % 24 {
                     0 => Msg::HostHello { name: txt, model: "jason".into(), instance: g.next() },
                     1 => Msg::Join { name: txt, model: "jason".into() },
@@ -1703,8 +1717,8 @@ mod tests {
                     12 | 13 => Msg::State(st),
                     14 => Msg::States(vec![(s, st), (g.next() as u8 % 4, st)]),
                     15 => Msg::World { hour: (g.next() % 30) as u8, minute: 1, second: 2, weather: g.next() as u32 },
-                    16 => Msg::Peds(1, vec![ent; 1 + (g.next() % 3) as usize]),
-                    17 => Msg::Vehs(1, vec![veh; 1 + (g.next() % 3) as usize]),
+                    16 => Msg::Mirror(frame),
+                    17 => Msg::MirrorAck { seq: g.next() as u16, bits: g.next() as u32 },
                     18 => Msg::Request(Request::SpawnCar { model: g.next(), pos: g.v3(), heading: g.fl() }),
                     19 => Msg::Hit { target: s, amount: (g.next() % 1200) as u16, weapon: 0 },
                     20 => Msg::HitYou { by: s, amount: (g.next() % 1200) as u16, weapon: 0 },
@@ -1717,7 +1731,7 @@ mod tests {
                 room.s[to].on_frame(&frame, now);
                 let out = room.s[to].take_out();
                 let ev = room.s[to].take_events();
-                assert!(ev.len() <= 3 && out.len() <= 3, "one message, a few results: {ev:?}");
+                assert!(ev.len() <= 4 && out.len() <= 3, "one message, a few results: {ev:?}");
                 for e in &ev {
                     match (round, e) {
                         (0, Event::State { slot, state }) => {
@@ -1727,7 +1741,7 @@ mod tests {
                         (0, Event::Chat { slot, .. } | Event::Skin { slot, .. } | Event::Anim { slot, .. } | Event::Look { slot, .. } | Event::Request { slot, .. } | Event::Left { slot, .. }) => assert_eq!(*slot, 1, "{e:?}"),
                         (0, Event::Hurt { by, .. }) => assert_eq!(*by, 1),
                         (0, Event::Joined(r)) => assert_eq!(r.slot, 1),
-                        (0, Event::World { .. } | Event::Peds(..) | Event::Vehs(..) | Event::Ready { .. }) => panic!("a joiner can't send the world: {e:?}"),
+                        (0, Event::World { .. } | Event::Peds(..) | Event::Vehs(..) | Event::Interest { .. } | Event::Ready { .. }) => panic!("a joiner can't send the world: {e:?}"),
                         (1, Event::Peds(_, v)) => assert!(v.iter().all(|p| usize::from(p.id) < MAX_PEDS)),
                         (1, Event::Vehs(_, v)) => assert!(v.iter().all(|p| usize::from(p.id) < MAX_VEHS && (p.driver == NO_DRIVER || usize::from(p.driver) < MAX_PEDS))),
                         (_, Event::Chat { text, name, .. }) => assert!(text_ok(text) && text_ok(name) && !name.starts_with('/')),

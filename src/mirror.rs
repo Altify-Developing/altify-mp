@@ -5,9 +5,17 @@
 //! joiner is told it left, and removes it). What is due goes out most relevant first (the longest
 //! overdue, the nearest, cars before people at the same distance) until the joiner's byte budget
 //! for the second is spent; what did not fit is overdue the next time and so comes first then.
+//!
+//! Encoding (proto::MirrorFrame): each frame carries its anchor (near the joiner) and the whole
+//! interest mask, so every datagram reads on its own. Positions are 1/64 m from the anchor,
+//! headings 256ths of a turn, velocities small steps. An entity's model, driver and paint go in
+//! full until the joiner has acknowledged a frame with them (`MirrorAck`), then only a check byte.
+//! An entity whose quantised state equals the last one the joiner acknowledged is left out. Every
+//! entity in the interest goes in full at least every FULL_EVERY, so a lost frame or a joiner
+//! that lost track can never keep a stale mirror for long.
 
-use crate::proto::{EntPed, EntVeh, MAX_PEDS, MAX_VEHS};
-use std::collections::HashMap;
+use crate::proto::{ANCHOR_UNIT, EntPed, EntVeh, Fixed, MAX_ENTS_PER_FRAME, MAX_PEDS, MAX_VEHS, MEnt, MIRROR_BYTES, MirrorFrame, Move, NO_DRIVER, NO_SEAT, POS_UNIT, Statics, tag_of};
+use std::collections::{HashMap, VecDeque};
 
 /// People nearer than this (m) to a joiner go at the full rate, up to FAR at a third of it.
 pub const PED_NEAR: f32 = 40.0;
@@ -26,6 +34,17 @@ pub const BUDGET: u32 = 16_000;
 pub const KEEP_EVERY: u32 = 400;
 /// What a budget may save up (s of it): a burst after a quiet spell stays small.
 const SAVE: f64 = 0.25;
+/// Every entity in a joiner's interest goes in full at least this often (ms).
+pub const FULL_EVERY: u32 = 2000;
+/// Frames the host remembers per joiner until they are acknowledged or given up.
+const HISTORY: usize = 64;
+/// What a frame costs besides its entities: the slot byte, sealing, the envelope, the type and the
+/// frame header (t, seq, anchor, masks, count).
+pub const FRAME_BYTES: usize = 1 + crate::crypto::OVERHEAD + 15 + 1 + 4 + 2 + 6 + 8 + 4 + 1;
+/// An entity in a frame: a check byte and its state, or its fixed part and its state.
+pub const DELTA_BYTES: usize = 1 + 1 + 6 + 1 + 3;
+pub const FULL_PED_BYTES: usize = 1 + 8 + 6 + 1 + 3;
+pub const FULL_VEH_BYTES: usize = 1 + 8 + 1 + 8 + 6 + 1 + 3;
 
 /// A mirrored entity: a car or a person, by its stream id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,12 +103,73 @@ impl Mask {
 
 const _: () = assert!(MAX_PEDS <= 64 && MAX_VEHS <= 32, "a mask holds every id");
 
+// ---- quantising ----
+
+/// An entity's state as the joiner gets it: position in 1/POS_UNIT m (absolute), heading in
+/// 256ths of a turn, velocity in steps (`vel_steps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q {
+    pub pos: [i32; 3],
+    pub heading: u8,
+    pub vel: [i8; 3],
+}
+
+/// Velocity steps a m/s: people 1/8 m/s up to 16 m/s, cars 1/2 m/s up to 64 m/s.
+pub fn vel_steps(veh: bool) -> f32 {
+    if veh { 2.0 } else { 8.0 }
+}
+
+pub fn quantise(veh: bool, pos: [f32; 3], heading: f32, vel: [f32; 3]) -> Q {
+    let k = vel_steps(veh);
+    Q {
+        pos: pos.map(|c| (c * POS_UNIT).round() as i32),
+        heading: (heading.rem_euclid(360.0) / 360.0 * 256.0).round() as u32 as u8,
+        vel: vel.map(|v| (v * k).round().clamp(-127.0, 127.0) as i8),
+    }
+}
+
+/// The pose a joiner rebuilds from a quantised state.
+pub fn unquantise(veh: bool, q: Q) -> ([f32; 3], f32, [f32; 3]) {
+    let k = vel_steps(veh);
+    (q.pos.map(|c| c as f32 / POS_UNIT), f32::from(q.heading) * 360.0 / 256.0, q.vel.map(|v| f32::from(v) / k))
+}
+
+pub fn ped_statics(p: &EntPed) -> Statics {
+    Statics { model: p.model, driver: NO_SEAT, colour: [0; 2] }
+}
+
+pub fn veh_statics(v: &EntVeh) -> Statics {
+    let driver = if v.driver == NO_DRIVER || usize::from(v.driver) >= MAX_PEDS { NO_SEAT } else { v.driver as u8 };
+    Statics { model: v.model, driver, colour: v.colour }
+}
+
+/// An anchor near `at`, in ANCHOR_UNIT m.
+pub fn anchor_of(at: [f32; 3]) -> [i16; 3] {
+    at.map(|c| (c / ANCHOR_UNIT as f32).round().clamp(-25_000.0, 25_000.0) as i16)
+}
+
+fn anchor_q(a: [i16; 3]) -> [i32; 3] {
+    a.map(|c| i32::from(c) * ANCHOR_UNIT * POS_UNIT as i32)
+}
+
+// ---- the host's side ----
+
 /// What the host knows of one entity on one joiner.
 #[derive(Clone, Debug, Default)]
 pub struct Ent {
-    /// Host clock (ms) of the last sample sent.
+    /// Host clock (ms) of the last sample sent, and of the last one in full.
     pub last_sent: Option<u32>,
+    pub last_full: Option<u32>,
+    /// Which coming into the interest this is: an acknowledgement of a frame from before it
+    /// left is not about this one.
+    epoch: u32,
+    /// The newest state and fixed part the joiner acknowledged.
+    pub acked: Option<Q>,
+    pub acked_statics: Option<Statics>,
 }
+
+/// What a frame carried, for when it is acknowledged: (entity, its epoch, state, fixed part if full).
+type Sent = Vec<(Key, u32, Q, Option<Statics>)>;
 
 /// One joiner's side of the mirrored world.
 #[derive(Debug, Default)]
@@ -99,129 +179,278 @@ pub struct View {
     at: Option<u32>,
     last_keep: Option<u32>,
     last_mask: Mask,
-}
-
-/// What goes to one joiner this time.
-#[derive(Debug, Default, PartialEq)]
-pub struct Plan {
-    /// Indexes into the snapshot's people and cars, most relevant first.
-    pub peds: Vec<usize>,
-    pub vehs: Vec<usize>,
-    pub mask: Mask,
-    /// The mask must go out (it changed, or it was not said for a while).
-    pub keep: bool,
+    seq: u16,
+    epoch: u32,
+    history: VecDeque<(u16, Sent)>,
 }
 
 impl View {
-    /// What to send at `t` (host clock, ms) to a joiner at `me`, of the snapshot `peds` and
-    /// `vehs`, at `rate` samples a second near it and within `budget` bytes a second. `cost` says
-    /// what an entity's sample costs (bytes) and `frame` what a frame costs on top.
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan(&mut self, t: u32, me: [f32; 3], peds: &[EntPed], vehs: &[EntVeh], rate: f32, budget: u32, cost: impl Fn(Key, &Ent) -> usize, frame: usize) -> Plan {
+    /// The frames for a joiner at `me` at `t` (host clock, ms), of the snapshot `peds` and `vehs`,
+    /// at `rate` samples a second near it and within `budget` bytes a second.
+    pub fn plan(&mut self, t: u32, me: [f32; 3], peds: &[EntPed], vehs: &[EntVeh], rate: f32, budget: u32) -> Vec<MirrorFrame> {
         let dt = self.at.map_or(1000, |a| t.wrapping_sub(a).min(1000));
         self.at = Some(t);
         let budget = f64::from(budget);
         self.tokens = (self.tokens + budget * f64::from(dt) / 1000.0).min(budget * SAVE);
         let every = (1000.0 / rate.clamp(0.5, 30.0)) as u32;
+        let anchor = anchor_of(me);
+        let base = anchor_q(anchor);
         let mut mask = Mask::default();
-        // (priority, index, key)
-        let mut due: Vec<(f32, usize, Key)> = Vec::new();
-        let all = peds.iter().map(|p| (Key { veh: false, id: p.id }, p.pos)).chain(vehs.iter().map(|v| (Key { veh: true, id: v.id }, v.pos)));
-        let n_peds = peds.len();
-        for (i, (k, pos)) in all.enumerate() {
+        // (priority, key, entry, full)
+        let mut due: Vec<(f32, Key, MEnt, Q, Option<Statics>)> = Vec::new();
+        let all = peds.iter().map(|p| (Key { veh: false, id: p.id }, p.pos, p.heading, p.vel, ped_statics(p))).chain(vehs.iter().map(|v| (Key { veh: true, id: v.id }, v.pos, v.heading, v.vel, veh_statics(v))));
+        for (k, pos, heading, vel, st) in all {
             let d = dist(me, pos);
             let r = ring(k.veh, d);
-            if r == Ring::Far || mask.has(k) {
+            let q = quantise(k.veh, pos, heading, vel);
+            let off = [0, 1, 2].map(|i| i16::try_from(q.pos[i] - base[i]).ok());
+            if r == Ring::Far || mask.has(k) || usize::from(k.id) >= if k.veh { MAX_VEHS } else { MAX_PEDS } || off.iter().any(Option::is_none) {
                 continue;
             }
             mask.set(k);
             let ival = if r == Ring::Near { every } else { every * MID_EVERY };
-            let e = self.ents.entry(k).or_default();
+            let epoch = &mut self.epoch;
+            let e = self.ents.entry(k).or_insert_with(|| {
+                *epoch += 1;
+                Ent { epoch: *epoch, ..Ent::default() }
+            });
             // a sample is due a little early rather than a whole snapshot late
             let since = e.last_sent.map_or(u32::MAX / 2, |s| t.wrapping_sub(s));
-            if since.saturating_add(ival / 4) >= ival {
-                let over = (since as f32 / ival as f32).min(5.0);
-                due.push((over * relevance(k.veh, d), if k.veh { i - n_peds } else { i }, k));
+            if since.saturating_add(ival / 4) < ival {
+                continue;
             }
+            let full = e.acked_statics != Some(st) || e.last_full.is_none_or(|f| t.wrapping_sub(f) >= FULL_EVERY);
+            if !full && e.acked == Some(q) {
+                // the joiner has exactly this
+                continue;
+            }
+            let over = (since as f32 / ival as f32).min(5.0);
+            let fixed = if full { Fixed::Full(st) } else { Fixed::Tag(tag_of(st.model)) };
+            let ent = MEnt { veh: k.veh, id: k.id as u8, fixed, pos: off.map(|o| o.unwrap_or(0)), heading: q.heading, vel: q.vel };
+            due.push((over * relevance(k.veh, d), k, ent, q, full.then_some(st)));
         }
         // what left the interest is forgotten: back in, it is new again
         self.ents.retain(|k, _| mask.has(*k));
-        due.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2)));
-        let mut plan = Plan { mask, ..Plan::default() };
-        let mut frames = 0;
-        for (_, i, k) in due {
-            let e = &self.ents[&k];
-            let c = cost(k, e) as f64;
-            let more = if (k.veh && plan.vehs.is_empty()) || (!k.veh && plan.peds.is_empty()) { frame as f64 } else { 0.0 };
-            if self.tokens < c + more {
+        due.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut frames: Vec<(MirrorFrame, Sent, usize)> = Vec::new();
+        for (_, k, ent, q, full) in due {
+            let size = match (full.is_some(), k.veh) {
+                (false, _) => DELTA_BYTES,
+                (true, false) => FULL_PED_BYTES,
+                (true, true) => FULL_VEH_BYTES,
+            };
+            let open = frames.last().is_some_and(|f| f.2 + size <= MIRROR_BYTES && f.0.ents.len() < MAX_ENTS_PER_FRAME);
+            let cost = size + if open { 0 } else { FRAME_BYTES };
+            if self.tokens < cost as f64 {
                 continue;
             }
-            self.tokens -= c + more;
-            frames += usize::from(more > 0.0);
-            if let Some(e) = self.ents.get_mut(&k) {
-                e.last_sent = Some(t);
+            self.tokens -= cost as f64;
+            if !open {
+                frames.push((MirrorFrame { t, anchor, peds: mask.peds, vehs: mask.vehs, ..MirrorFrame::default() }, Vec::new(), 0));
             }
-            if k.veh { plan.vehs.push(i) } else { plan.peds.push(i) }
+            let Some(f) = frames.last_mut() else { continue };
+            f.0.ents.push(ent);
+            f.2 += size;
+            let e = self.ents.get_mut(&k).expect("in the interest");
+            e.last_sent = Some(t);
+            if full.is_some() {
+                e.last_full = Some(t);
+            }
+            f.1.push((k, e.epoch, q, full));
         }
-        plan.keep = mask != self.last_mask || self.last_keep.is_none_or(|l| t.wrapping_sub(l) >= KEEP_EVERY) || frames > 0;
-        if plan.keep {
+        if frames.is_empty() && (mask != self.last_mask || self.last_keep.is_none_or(|l| t.wrapping_sub(l) >= KEEP_EVERY)) {
+            // nothing to send, but the interest is said again
+            self.tokens -= FRAME_BYTES as f64;
+            frames.push((MirrorFrame { t, anchor, peds: mask.peds, vehs: mask.vehs, ..MirrorFrame::default() }, Vec::new(), 0));
+        }
+        if !frames.is_empty() {
             self.last_keep = Some(t);
             self.last_mask = mask;
-            if frames == 0 {
-                self.tokens -= frame as f64;
+        }
+        frames
+            .into_iter()
+            .map(|(mut f, sent, _)| {
+                self.seq = self.seq.wrapping_add(1);
+                f.seq = self.seq;
+                if self.history.len() >= HISTORY {
+                    self.history.pop_front();
+                }
+                self.history.push_back((f.seq, sent));
+                f
+            })
+            .collect()
+    }
+
+    /// The joiner got frame `seq`, and of the 32 before it those whose bit is set in `bits`
+    /// (bit 0: seq - 1). Frames at or before `seq` that it did not get never will be: the
+    /// session drops a datagram older than one it has.
+    pub fn ack(&mut self, seq: u16, bits: u32) {
+        let got = |s: u16| {
+            let d = seq.wrapping_sub(s);
+            d == 0 || ((1..=32).contains(&d) && bits >> (d - 1) & 1 == 1)
+        };
+        let mut later = VecDeque::new();
+        for (s, sent) in self.history.drain(..) {
+            if seq.wrapping_sub(s) >= 0x8000 {
+                later.push_back((s, sent));
+                continue;
+            }
+            if got(s) {
+                for (k, epoch, q, st) in sent {
+                    if let Some(e) = self.ents.get_mut(&k).filter(|e| e.epoch == epoch) {
+                        e.acked = Some(q);
+                        if st.is_some() {
+                            e.acked_statics = st;
+                        }
+                    }
+                }
             }
         }
-        plan
+        self.history = later;
+    }
+}
+
+// ---- the joiner's side ----
+
+/// What a joiner holds of the mirrored world between frames: each entity's fixed part, and which
+/// frames it got (for its acknowledgements).
+#[derive(Debug, Default)]
+pub struct Inbound {
+    statics: HashMap<Key, Statics>,
+    latest: Option<u16>,
+    bits: u32,
+    fresh: bool,
+    /// Entities dropped because their fixed part was not here (a full sample was lost).
+    pub unknown: u32,
+}
+
+impl Inbound {
+    /// A frame from the host: the interest, and the people and cars it carried, rebuilt.
+    pub fn take(&mut self, f: &MirrorFrame) -> (Mask, Vec<EntPed>, Vec<EntVeh>) {
+        match self.latest {
+            Some(l) if f.seq.wrapping_sub(l) == 0 || f.seq.wrapping_sub(l) >= 0x8000 => {
+                let d = l.wrapping_sub(f.seq);
+                if (1..=32).contains(&d) {
+                    self.bits |= 1 << (d - 1);
+                }
+            }
+            Some(l) => {
+                let d = u32::from(f.seq.wrapping_sub(l));
+                self.bits = if d > 32 { 0 } else { ((u64::from(self.bits) << d) as u32) | 1 << (d - 1) };
+                self.latest = Some(f.seq);
+            }
+            None => self.latest = Some(f.seq),
+        }
+        self.fresh = true;
+        let mask = Mask { peds: f.peds, vehs: f.vehs };
+        self.statics.retain(|k, _| mask.has(*k));
+        let base = anchor_q(f.anchor);
+        let (mut peds, mut vehs) = (Vec::new(), Vec::new());
+        for e in &f.ents {
+            let k = Key { veh: e.veh, id: u16::from(e.id) };
+            let st = match e.fixed {
+                Fixed::Full(st) => {
+                    self.statics.insert(k, st);
+                    st
+                }
+                Fixed::Tag(tag) => match self.statics.get(&k) {
+                    Some(st) if tag_of(st.model) == tag => *st,
+                    _ => {
+                        self.unknown += 1;
+                        continue;
+                    }
+                },
+            };
+            let q = Q { pos: [0, 1, 2].map(|i| base[i] + i32::from(e.pos[i])), heading: e.heading, vel: e.vel };
+            let (pos, heading, vel) = unquantise(e.veh, q);
+            if e.veh {
+                let driver = if st.driver == NO_SEAT { NO_DRIVER } else { u16::from(st.driver) };
+                vehs.push(EntVeh { id: k.id, model: st.model, pos, heading, vel, driver, colour: st.colour });
+            } else {
+                peds.push(EntPed { id: k.id, model: st.model, pos, heading, vel, mv: Move::from_speed(vel[0].hypot(vel[1])) });
+            }
+        }
+        (mask, peds, vehs)
+    }
+
+    /// What to acknowledge, once per frame got: the newest frame and the 32 before it.
+    pub fn ack(&mut self) -> Option<(u16, u32)> {
+        std::mem::take(&mut self.fresh).then_some((self.latest?, self.bits))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{Envelope, Msg, decode, encode};
 
     fn ped(id: u16, x: f32) -> EntPed {
-        EntPed { id, pos: [x, 0.0, 0.0], ..EntPed::default() }
+        EntPed { id, model: 100 + u64::from(id), pos: [x, 0.0, 0.0], ..EntPed::default() }
     }
     fn veh(id: u16, x: f32) -> EntVeh {
-        EntVeh { id, pos: [x, 0.0, 0.0], ..EntVeh::default() }
+        EntVeh { id, model: 200 + u64::from(id), pos: [x, 0.0, 0.0], driver: NO_DRIVER, ..EntVeh::default() }
+    }
+    fn moving(mut p: EntPed, t: u32) -> EntPed {
+        p.pos[1] = t as f32 / 1000.0;
+        p.vel = [0.0, 1.0, 0.0];
+        p
+    }
+    fn ids(frames: &[MirrorFrame], veh: bool) -> Vec<u8> {
+        frames.iter().flat_map(|f| f.ents.iter().filter(|e| e.veh == veh).map(|e| e.id)).collect()
+    }
+    /// Every frame is acknowledged at once.
+    fn plan_acked(v: &mut View, t: u32, peds: &[EntPed], vehs: &[EntVeh], rate: f32, budget: u32) -> Vec<MirrorFrame> {
+        let f = v.plan(t, [0.0; 3], peds, vehs, rate, budget);
+        if let Some(l) = f.last() {
+            v.ack(l.seq, u32::MAX);
+        }
+        f
     }
 
     #[test]
     fn rings_rates_and_the_mask() {
-        let peds = [ped(0, 10.0), ped(1, 80.0), ped(2, 500.0)];
-        let vehs = [veh(0, 100.0), veh(1, 200.0)];
         let mut v = View::default();
         let mut sent = [0u32; 5];
         for i in 0..30u32 {
-            let p = v.plan(i * 100, [0.0; 3], &peds, &vehs, 10.0, 100_000, |_, _| 40, 60);
-            assert_eq!(p.mask, Mask { peds: 0b011, vehs: 0b01 }, "the far ones are out");
-            p.peds.iter().for_each(|&i| sent[i] += 1);
-            p.vehs.iter().for_each(|&i| sent[3 + i] += 1);
+            let t = i * 100;
+            let peds = [moving(ped(0, 10.0), t), moving(ped(1, 80.0), t), moving(ped(2, 500.0), t)];
+            let vehs = [veh(0, 100.0), veh(1, 200.0)].map(|mut c| {
+                c.pos[1] = t as f32 / 100.0;
+                c
+            });
+            let f = plan_acked(&mut v, t, &peds, &vehs, 10.0, 100_000);
+            assert!(f.iter().all(|f| (f.peds, f.vehs) == (0b011, 0b01)), "the far ones are out");
+            ids(&f, false).iter().for_each(|&i| sent[usize::from(i)] += 1);
+            ids(&f, true).iter().for_each(|&i| sent[3 + usize::from(i)] += 1);
         }
         assert_eq!(sent, [30, 10, 0, 10, 0], "near every time, the middle every third, far never");
     }
 
     #[test]
     fn the_budget_holds_and_the_nearest_go_first() {
-        let peds: Vec<EntPed> = (0..60).map(|i| ped(i, 5.0 + f32::from(i))).collect();
         let mut v = View::default();
         let (mut bytes, mut first) = (0usize, Vec::new());
         for i in 0..100u32 {
-            let p = v.plan(i * 100, [0.0; 3], &peds, &[], 10.0, 8_000, |_, _| 40, 60);
+            let peds: Vec<EntPed> = (0..60).map(|j| moving(ped(j, 5.0 + f32::from(j)), i * 100)).collect();
+            let f = plan_acked(&mut v, i * 100, &peds, &[], 10.0, 4_000);
             if i == 0 {
-                first = p.peds.clone();
+                first = ids(&f, false);
             }
-            bytes += p.peds.len() * 40 + if p.peds.is_empty() { 0 } else { 60 };
+            bytes += f.iter().map(|f| encode(&Envelope { session: 1, counter: 1, msg: Msg::Mirror(f.clone()) }).len() + 1 + crate::crypto::OVERHEAD).sum::<usize>();
         }
-        // 10 s at 8 KB/s, and what the first quarter second saved
-        assert!(bytes <= 82_000 && bytes > 70_000, "{bytes}");
+        // 10 s at 4 KB/s, and what the first quarter second saved
+        assert!(bytes <= 41_000 && bytes > 35_000, "{bytes}");
         assert!(first.windows(2).all(|w| w[0] < w[1]), "nearest first: {first:?}");
-        // starved ones are overdue and get their turn: everyone is sent within the 10 s
+    }
+
+    #[test]
+    fn starved_entities_get_their_turn() {
         let mut v = View::default();
         let mut seen = [false; 60];
         for i in 0..100u32 {
-            for j in v.plan(i * 100, [0.0; 3], &peds, &[], 10.0, 8_000, |_, _| 40, 60).peds {
-                seen[j] = true;
+            let peds: Vec<EntPed> = (0..60).map(|j| moving(ped(j, 5.0 + f32::from(j)), i * 100)).collect();
+            for j in ids(&plan_acked(&mut v, i * 100, &peds, &[], 10.0, 3_000), false) {
+                seen[usize::from(j)] = true;
             }
         }
         assert!(seen.iter().all(|s| *s));
@@ -230,17 +459,164 @@ mod tests {
     #[test]
     fn leaving_the_interest_is_said_and_coming_back_is_new() {
         let mut v = View::default();
-        let p = v.plan(0, [0.0; 3], &[ped(3, 10.0)], &[], 10.0, 100_000, |_, _| 40, 60);
-        assert!(p.keep && p.mask.has(Key { veh: false, id: 3 }));
-        let p = v.plan(100, [0.0; 3], &[ped(3, 300.0)], &[], 10.0, 100_000, |_, _| 40, 60);
-        assert!(p.keep && p.mask == Mask::default() && p.peds.is_empty(), "{p:?}");
+        let f = plan_acked(&mut v, 0, &[ped(3, 10.0)], &[], 10.0, 100_000);
+        assert!(f.len() == 1 && f[0].peds == 1 << 3 && matches!(f[0].ents[0].fixed, Fixed::Full(_)));
+        let f = plan_acked(&mut v, 100, &[ped(3, 300.0)], &[], 10.0, 100_000);
+        assert!(f.len() == 1 && f[0].peds == 0 && f[0].ents.is_empty(), "{f:?}");
         assert!(v.ents.is_empty());
-        let p = v.plan(150, [0.0; 3], &[ped(3, 10.0)], &[], 10.0, 100_000, |_, _| 40, 60);
-        assert_eq!(p.peds, [0], "back at once, not when its old turn comes");
-        // nothing changes: the mask is said again every KEEP_EVERY
-        let keeps = (1..=20u32).filter(|i| v.plan(150 + i * 100, [0.0; 3], &[ped(3, 10.0)], &[], 10.0, 100_000, |_, _| 40, 60).keep).count();
-        assert_eq!(keeps, 20, "a sample goes with its mask");
-        let keeps = (1..=20u32).filter(|i| v.plan(3000 + i * 100, [0.0; 3], &[ped(3, 100.0)], &[], 0.5, 100_000, |_, _| 40, 60).keep).count();
-        assert!((4..=7).contains(&keeps), "{keeps}");
+        let f = plan_acked(&mut v, 150, &[ped(3, 10.0)], &[], 10.0, 100_000);
+        assert!(matches!(f[0].ents[..], [MEnt { id: 3, fixed: Fixed::Full(_), .. }]), "back at once and in full: {f:?}");
+    }
+
+    #[test]
+    fn unchanged_entities_are_left_out_and_refreshed_in_full() {
+        let mut v = View::default();
+        let peds: Vec<EntPed> = (0..20).map(|j| ped(j, 5.0 + f32::from(j))).collect();
+        let (mut ents, mut full, mut frames) = (0, 0, 0);
+        for i in 0..100u32 {
+            let f = plan_acked(&mut v, i * 100, &peds, &[], 10.0, 100_000);
+            frames += f.len();
+            for e in f.iter().flat_map(|f| &f.ents) {
+                ents += 1;
+                full += usize::from(matches!(e.fixed, Fixed::Full(_)));
+            }
+        }
+        // 10 s of 20 people standing still: each once, then in full every FULL_EVERY
+        assert_eq!((ents, full), (20 * 5, 20 * 5), "{ents} {full}");
+        assert!(frames <= 30, "the interest is said at least every KEEP_EVERY: {frames}");
+        // walking, acknowledged: a check byte and the state, the model once
+        let mut v = View::default();
+        let (mut delta, mut full) = (0, 0);
+        for i in 0..20u32 {
+            for e in plan_acked(&mut v, i * 100, &[moving(ped(1, 5.0), i * 100)], &[], 10.0, 100_000).iter().flat_map(|f| &f.ents) {
+                if matches!(e.fixed, Fixed::Full(_)) { full += 1 } else { delta += 1 }
+            }
+        }
+        assert_eq!((full, delta), (1, 19));
+        // nothing acknowledged: the fixed part goes every time
+        let mut v = View::default();
+        for i in 0..5u32 {
+            let f = v.plan(i * 100, [0.0; 3], &[moving(ped(1, 5.0), i * 100)], &[], 10.0, 100_000);
+            assert!(matches!(f[0].ents[0].fixed, Fixed::Full(_)));
+        }
+    }
+
+    #[test]
+    fn quantising_loses_little() {
+        for (veh, pos, heading, vel) in [(false, [1234.567, -89.01, 30.3], 359.9, [1.23, -4.56, 0.1]), (true, [-4000.0, 7000.25, -12.0], 0.4, [33.3, -60.0, 2.0])] {
+            let (p, h, v) = unquantise(veh, quantise(veh, pos, heading, vel));
+            assert!((0..3).all(|i| (p[i] - pos[i]).abs() <= 0.5 / POS_UNIT + 1e-3), "{p:?}");
+            let dh = (h - heading).rem_euclid(360.0);
+            assert!(dh.min(360.0 - dh) <= 0.71, "{h}");
+            assert!((0..3).all(|i| (v[i] - vel[i]).abs() <= 0.5 / vel_steps(veh) + 1e-4), "{v:?}");
+        }
+        assert_eq!(quantise(false, [0.0; 3], 0.0, [100.0, -100.0, 0.0]).vel, [127, -127, 0], "clamped");
+    }
+
+    /// The host plans for a joiner for 60 s over a link that loses `loss` of the frames; the
+    /// joiner rebuilds the world from what arrives and acknowledges five times a second. What it
+    /// shows is always right for when it was sent, and never stale for long.
+    fn lossy(loss: f64, seed: u64, stale_ms: Option<u32>) -> (u32, usize) {
+        let mut rng = seed;
+        let mut rnd = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 10_000) as f64 / 10_000.0
+        };
+        let world = |t: u32| -> (Vec<EntPed>, Vec<EntVeh>) {
+            let s = t as f32 / 1000.0;
+            let peds = (0..40u16).map(|j| if j % 4 == 0 { ped(j, 2.0 * f32::from(j)) } else { moving(ped(j, 2.0 * f32::from(j)), t) }).collect();
+            let vehs = (0..20u16).map(|j| {
+                let mut c = veh(j, 5.0 * f32::from(j));
+                if j % 5 != 0 {
+                    // round and round, 20 m across at 10 m/s
+                    let a = s / 2.0;
+                    c.pos = [c.pos[0] + 20.0 * a.cos(), 20.0 * a.sin(), 0.0];
+                    c.vel = [-10.0 * a.sin(), 10.0 * a.cos(), 0.0];
+                }
+                c.driver = if j < 5 { j } else { NO_DRIVER };
+                c
+            }).collect();
+            (peds, vehs)
+        };
+        let (mut v, mut inb) = (View::default(), Inbound::default());
+        // what the joiner shows: per entity, (sender time, position)
+        let mut shown: HashMap<Key, (u32, [f32; 3])> = HashMap::new();
+        let mut bytes = 0;
+        for i in 0..600u32 {
+            let t = i * 100;
+            let (peds, vehs) = world(t);
+            for f in v.plan(t, [0.0; 3], &peds, &vehs, 10.0, 16_000) {
+                let b = encode(&Envelope { session: 1, counter: 1, msg: Msg::Mirror(f) });
+                assert!(b.len() + 1 + crate::crypto::OVERHEAD <= 1100, "one datagram");
+                bytes += b.len() + 1 + crate::crypto::OVERHEAD;
+                if rnd() < loss {
+                    continue;
+                }
+                // every datagram reads on its own
+                let Msg::Mirror(f) = decode(&b).unwrap().msg else { panic!() };
+                let (mask, p, c) = inb.take(&f);
+                shown.retain(|k, _| mask.has(*k));
+                for e in p {
+                    assert_eq!(e.model, 100 + u64::from(e.id), "never another's model");
+                    shown.insert(Key { veh: false, id: e.id }, (f.t, e.pos));
+                }
+                for e in c {
+                    assert_eq!((e.model, e.driver), (200 + u64::from(e.id), if e.id < 5 { e.id } else { NO_DRIVER }));
+                    shown.insert(Key { veh: true, id: e.id }, (f.t, e.pos));
+                }
+            }
+            if i % 2 == 1 && rnd() >= loss {
+                if let Some((seq, bits)) = inb.ack() {
+                    v.ack(seq, bits);
+                }
+            }
+            if i < 20 {
+                continue;
+            }
+            let (peds, vehs) = world(t);
+            let truth = peds.iter().map(|p| (Key { veh: false, id: p.id }, p.pos)).chain(vehs.iter().map(|c| (Key { veh: true, id: c.id }, c.pos)));
+            for (k, pos) in truth {
+                let Some(&(sent, at)) = shown.get(&k) else {
+                    assert!(stale_ms.is_none(), "{k:?} missing at {t}");
+                    continue;
+                };
+                let then = if k.veh { world(sent).1[usize::from(k.id)].pos } else { world(sent).0[usize::from(k.id)].pos };
+                assert!(dist(then, at) < 0.02, "{k:?} shown wrong for its time");
+                // it is where it is now, or it was sent lately
+                if let Some(ms) = stale_ms {
+                    assert!(dist(pos, at) < 0.02 || t - sent <= ms, "{k:?} stale: sent at {sent}, now {t}");
+                }
+            }
+        }
+        (inb.unknown, bytes / 60)
+    }
+
+    #[test]
+    fn loss_never_leaves_a_stale_or_wrong_mirror() {
+        for seed in 1..=4 {
+            let (unknown, bps) = lossy(0.04, seed * 7919, Some(1_500));
+            assert!(bps < 12_000, "{bps}");
+            let (unknown2, _) = lossy(0.20, seed * 104_729, None);
+            assert!(unknown + unknown2 < 200, "{unknown} {unknown2}");
+        }
+        let (unknown, bps) = lossy(0.0, 1, Some(1_000));
+        assert_eq!(unknown, 0);
+        eprintln!("60 people and cars near a joiner, clean link: {bps} B/s");
+    }
+
+    #[test]
+    fn acknowledgements_count_the_window() {
+        let mut inb = Inbound::default();
+        let f = |seq: u16| MirrorFrame { seq, ..MirrorFrame::default() };
+        for s in [65_534u16, 65_535, 1, 2] {
+            inb.take(&f(s));
+        }
+        // 0 was lost
+        assert_eq!(inb.ack(), Some((2, 0b1101)));
+        assert_eq!(inb.ack(), None, "once per frame got");
+        inb.take(&f(40));
+        assert_eq!(inb.ack(), Some((40, 0)), "too far back to say");
     }
 }

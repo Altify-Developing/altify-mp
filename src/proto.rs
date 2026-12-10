@@ -13,7 +13,10 @@ pub const MAGIC: [u8; 2] = *b"AM";
 /// player derives another host id from the same pass and the two never meet; the joiner's hello
 /// proves the pass before it takes a place; the host's hello carries its instance number.
 /// 6: the mirrored world goes to each joiner as its own interest (what is near it), with a mask
-/// of what is in that interest, so what left it is removed at once.
+/// of what is in that interest, so what left it is removed at once; mirror frames are quantised
+/// (positions from an anchor in each frame, small integers for heading and speed), an entity's
+/// model, driver and paint go until the joiner has acknowledged them, and unchanged entities are
+/// left out (`Mirror`, `MirrorAck` replace `Peds`, `Vehs`).
 pub const VERSION: u8 = 6;
 /// The bit of a state's move byte that says "in the air".
 const AIR: u8 = 0x80;
@@ -30,11 +33,15 @@ pub const MAX_WHY: usize = 80;
 pub const MAX_PLAYERS: usize = 16;
 /// Players per party (the host included): the host refuses more. At most MAX_PLAYERS.
 pub const PARTY_CAP: usize = 8;
-/// Mirrored entities per frame (a snapshot is split over frames): what the parser accepts, and
-/// what the host sends so that a frame fits one datagram (about 1,100 bytes).
-pub const MAX_ENTS_PER_FRAME: usize = 32;
-pub const PEDS_PER_FRAME: usize = 24;
-pub const VEHS_PER_FRAME: usize = 20;
+/// Mirrored entities per frame at most (what the parser accepts). The host fills a frame up to
+/// MIRROR_BYTES of entities, so a frame fits one datagram (about 1,100 bytes).
+pub const MAX_ENTS_PER_FRAME: usize = 64;
+pub const MIRROR_BYTES: usize = 900;
+/// Mirror positions are in 1/POS_UNIT m from the frame's anchor, which is in ANCHOR_UNIT m.
+pub const POS_UNIT: f32 = 64.0;
+pub const ANCHOR_UNIT: i32 = 2;
+/// A mirrored car without a mirrored driver (in a mirror frame).
+pub const NO_SEAT: u8 = 0xff;
 /// Mirrored entity budgets.
 pub const MAX_PEDS: usize = 64;
 pub const MAX_VEHS: usize = 32;
@@ -135,6 +142,53 @@ pub struct EntVeh {
     pub colour: [u32; 2],
 }
 
+/// What does not change while an entity is mirrored: its model, and for a car its mirrored driver
+/// (NO_SEAT for none) and paint. A person has NO_SEAT and no paint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Statics {
+    pub model: u64,
+    pub driver: u8,
+    pub colour: [u32; 2],
+}
+
+/// An entity's fixed part, or a check byte of it (the joiner has it already).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    Full(Statics),
+    Tag(u8),
+}
+
+/// The check byte of a model: a joiner drops a sample whose model is not the one it holds.
+pub fn tag_of(model: u64) -> u8 {
+    model.to_le_bytes().iter().fold(0x5a, |a, b| a.rotate_left(1) ^ b)
+}
+
+/// One mirrored entity in a frame, quantised: position from the frame's anchor (1/POS_UNIT m),
+/// heading in 256ths of a turn, velocity in steps of 1/8 m/s (people) or 1/2 m/s (cars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MEnt {
+    pub veh: bool,
+    pub id: u8,
+    pub fixed: Fixed,
+    pub pos: [i16; 3],
+    pub heading: u8,
+    pub vel: [i8; 3],
+}
+
+/// A part of the mirrored world for one joiner, readable on its own: its clock and number, the
+/// anchor, the joiner's whole interest (a bit per stream id), and the entities in it that changed.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct MirrorFrame {
+    /// The host's clock (ms, wraps) of the snapshot.
+    pub t: u32,
+    pub seq: u16,
+    /// In ANCHOR_UNIT m.
+    pub anchor: [i16; 3],
+    pub peds: u64,
+    pub vehs: u32,
+    pub ents: Vec<MEnt>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Roster {
     pub slot: u8,
@@ -170,9 +224,10 @@ pub enum Msg {
     State(PlayerState),
     States(Vec<(u8, PlayerState)>),
     World { hour: u8, minute: u8, second: u8, weather: u32 },
-    /// The host's clock (ms, wraps) when the snapshot was taken, and a part of it.
-    Peds(u32, Vec<EntPed>),
-    Vehs(u32, Vec<EntVeh>),
+    /// Host to a joiner: a part of the mirrored world (its whole interest in the mask).
+    Mirror(MirrorFrame),
+    /// Joiner to host: the newest mirror frame it got, and which of the 32 before it.
+    MirrorAck { seq: u16, bits: u32 },
     Request(Request),
     Bye,
     /// Joiner (or host) to host: I hit the puppet of `target` for `amount` health.
@@ -183,9 +238,6 @@ pub enum Msg {
     Look { look: String },
     /// Host to all: the look of `slot`.
     LookOf { slot: u8, look: String },
-    /// Host to a joiner: the mirrored entities in its interest (a bit per stream id). Any other
-    /// mirror it has goes.
-    Interest { peds: u64, vehs: u32 },
 }
 
 /// Longest look text (sizes and up to 96 kits).
@@ -262,6 +314,23 @@ impl W {
         self.v3(s.aim_at);
         self.u8(s.shots);
         self.u32(s.t);
+    }
+    fn ment(&mut self, e: &MEnt) {
+        self.u8(e.id & 63 | u8::from(e.veh) << 6 | u8::from(matches!(e.fixed, Fixed::Full(_))) << 7);
+        match e.fixed {
+            Fixed::Full(s) => {
+                self.u64(s.model);
+                if e.veh {
+                    self.u8(s.driver);
+                    self.u32(s.colour[0]);
+                    self.u32(s.colour[1]);
+                }
+            }
+            Fixed::Tag(t) => self.u8(t),
+        }
+        e.pos.iter().for_each(|&p| self.u16(p as u16));
+        self.u8(e.heading);
+        e.vel.iter().for_each(|&v| self.u8(v as u8));
     }
     fn roster(&mut self, r: &Roster) {
         self.u8(r.slot);
@@ -357,33 +426,20 @@ pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
             w.u8(*second);
             w.u32(*weather);
         }
-        Msg::Peds(t, v) => {
-            w.u8(16);
-            w.u32(*t);
-            w.u8(v.len().min(MAX_ENTS_PER_FRAME) as u8);
-            for p in v.iter().take(MAX_ENTS_PER_FRAME) {
-                w.u16(p.id);
-                w.u64(p.model);
-                w.v3(p.pos);
-                w.f32(p.heading);
-                w.v3(p.vel);
-                w.u8(p.mv as u8);
-            }
+        Msg::Mirror(f) => {
+            w.u8(25);
+            w.u32(f.t);
+            w.u16(f.seq);
+            f.anchor.iter().for_each(|&a| w.u16(a as u16));
+            w.u64(f.peds);
+            w.u32(f.vehs);
+            w.u8(f.ents.len().min(MAX_ENTS_PER_FRAME) as u8);
+            f.ents.iter().take(MAX_ENTS_PER_FRAME).for_each(|e| w.ment(e));
         }
-        Msg::Vehs(t, v) => {
-            w.u8(17);
-            w.u32(*t);
-            w.u8(v.len().min(MAX_ENTS_PER_FRAME) as u8);
-            for p in v.iter().take(MAX_ENTS_PER_FRAME) {
-                w.u16(p.id);
-                w.u64(p.model);
-                w.v3(p.pos);
-                w.f32(p.heading);
-                w.v3(p.vel);
-                w.u16(p.driver);
-                w.u32(p.colour[0]);
-                w.u32(p.colour[1]);
-            }
+        Msg::MirrorAck { seq, bits } => {
+            w.u8(26);
+            w.u16(*seq);
+            w.u32(*bits);
         }
         Msg::Request(Request::SpawnCar { model, pos, heading }) => {
             w.u8(18);
@@ -407,11 +463,6 @@ pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
             w.u8(23);
             w.u8(*slot);
             w.str16(look, MAX_LOOK);
-        }
-        Msg::Interest { peds, vehs } => {
-            w.u8(24);
-            w.u64(*peds);
-            w.u32(*vehs);
         }
         Msg::HitYou { by, amount, weapon } => {
             w.u8(21);
@@ -489,18 +540,55 @@ impl<'a> R<'a> {
     fn heading(&mut self) -> Result<f32, Bad> {
         self.f32(720.0)
     }
-    /// A mirrored entity's id: the host numbers them 0..budget, so a joiner never keeps more
-    /// mirrors than the budgets, whatever a host sends.
-    fn id(&mut self, budget: usize) -> Result<u16, Bad> {
-        let v = self.u16()?;
-        if usize::from(v) < budget { Ok(v) } else { Err(Bad("id")) }
+    fn i16(&mut self) -> Result<i16, Bad> {
+        Ok(self.u16()? as i16)
     }
-    fn driver(&mut self) -> Result<u16, Bad> {
-        let v = self.u16()?;
-        if v == NO_DRIVER || usize::from(v) < MAX_PEDS { Ok(v) } else { Err(Bad("id")) }
-    }
-    fn mv(&mut self) -> Result<Move, Bad> {
-        Move::from_u8(self.u8()?).ok_or(Bad("move"))
+    fn mirror(&mut self) -> Result<MirrorFrame, Bad> {
+        let (t, seq) = (self.u32()?, self.u16()?);
+        let anchor = [self.i16()?, self.i16()?, self.i16()?];
+        if anchor.iter().any(|&a| (i32::from(a) * ANCHOR_UNIT).abs() as f32 > WORLD) {
+            return Err(Bad("anchor"));
+        }
+        let (peds, vehs) = (self.u64()?, self.u32()?);
+        let n = self.count(MAX_ENTS_PER_FRAME)?;
+        let (mut seen_p, mut seen_v) = (0u64, 0u32);
+        let mut ents = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = self.u8()?;
+            let (id, veh, full) = (b & 63, b & 64 != 0, b & 128 != 0);
+            // a mirrored entity's id: the host numbers them 0..budget, so a joiner never keeps
+            // more mirrors than the budgets, whatever a host sends; and only once, in the interest
+            let (inside, twice) = if veh {
+                if usize::from(id) >= MAX_VEHS {
+                    return Err(Bad("id"));
+                }
+                let was = seen_v;
+                seen_v |= 1 << id;
+                (vehs >> id & 1 == 1, was >> id & 1 == 1)
+            } else {
+                let was = seen_p;
+                seen_p |= 1 << id;
+                (peds >> id & 1 == 1, was >> id & 1 == 1)
+            };
+            if !inside || twice {
+                return Err(Bad("id"));
+            }
+            let fixed = if full {
+                let model = self.u64()?;
+                let (driver, colour) = if veh { (self.u8()?, [self.u32()?, self.u32()?]) } else { (NO_SEAT, [0; 2]) };
+                if driver != NO_SEAT && usize::from(driver) >= MAX_PEDS {
+                    return Err(Bad("id"));
+                }
+                Fixed::Full(Statics { model, driver, colour })
+            } else {
+                Fixed::Tag(self.u8()?)
+            };
+            let pos = [self.i16()?, self.i16()?, self.i16()?];
+            let heading = self.u8()?;
+            let vel = [self.u8()? as i8, self.u8()? as i8, self.u8()? as i8];
+            ents.push(MEnt { veh, id, fixed, pos, heading, vel });
+        }
+        Ok(MirrorFrame { t, seq, anchor, peds, vehs, ents })
     }
     fn slot(&mut self) -> Result<u8, Bad> {
         let s = self.u8()?;
@@ -601,16 +689,8 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
             }
             Msg::World { hour, minute, second, weather }
         }
-        16 => {
-            let t = r.u32()?;
-            let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Peds(t, (0..n).map(|_| Ok(EntPed { id: r.id(MAX_PEDS)?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, mv: r.mv()? })).collect::<Result<_, _>>()?)
-        }
-        17 => {
-            let t = r.u32()?;
-            let n = r.count(MAX_ENTS_PER_FRAME)?;
-            Msg::Vehs(t, (0..n).map(|_| Ok(EntVeh { id: r.id(MAX_VEHS)?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()?, vel: r.v3(MAX_SPEED)?, driver: r.driver()?, colour: [r.u32()?, r.u32()?] })).collect::<Result<_, _>>()?)
-        }
+        25 => Msg::Mirror(r.mirror()?),
+        26 => Msg::MirrorAck { seq: r.u16()?, bits: r.u32()? },
         18 => match r.u8()? {
             1 => Msg::Request(Request::SpawnCar { model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
             _ => return Err(Bad("request")),
@@ -618,7 +698,6 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
         19 => Msg::Bye,
         22 => Msg::Look { look: r.look()? },
         23 => Msg::LookOf { slot: r.slot()?, look: r.look()? },
-        24 => Msg::Interest { peds: r.u64()?, vehs: r.u32()? },
         20 | 21 => {
             let (slot, amount, weapon) = (r.slot()?, r.u16()?, r.u32()?);
             if amount == 0 || amount > MAX_HIT {
@@ -642,6 +721,13 @@ mod tests {
         PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, air: true, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0, aim: 2, aim_at: [4.0, 5.0, 31.0], shots: 200, t: 123_456 }
     }
 
+    fn frame() -> MirrorFrame {
+        let ped = MEnt { veh: false, id: 63, fixed: Fixed::Full(Statics { model: 0xabc, driver: NO_SEAT, colour: [0; 2] }), pos: [-32768, 0, 32767], heading: 255, vel: [-128, 0, 127] };
+        let car = MEnt { veh: true, id: 31, fixed: Fixed::Full(Statics { model: 2, driver: 63, colour: [0xff0000, 0x00ff00] }), pos: [1, 2, 3], heading: 64, vel: [9, 0, 0] };
+        let moved = MEnt { veh: true, id: 0, fixed: Fixed::Tag(0x7f), pos: [100, -100, 5], heading: 0, vel: [0; 3] };
+        MirrorFrame { t: 77, seq: 9, anchor: [500, -12, 15], peds: 1 << 63 | 1, vehs: 1 << 31 | 1, ents: vec![ped, car, moved] }
+    }
+
     fn all() -> Vec<Msg> {
         let r = Roster { slot: 3, name: "Zed ünï".into(), model: "jason".into() };
         vec![
@@ -660,15 +746,15 @@ mod tests {
             Msg::State(st()),
             Msg::States(vec![(0, st()), (5, st())]),
             Msg::World { hour: 23, minute: 59, second: 0, weather: 42 },
-            Msg::Peds(77, vec![EntPed { id: 9, model: 1, pos: [1.0; 3], heading: 0.0, vel: [0.0; 3], mv: Move::Run }]),
-            Msg::Vehs(78, vec![EntVeh { id: 4, model: 2, pos: [1.0; 3], heading: 180.0, vel: [9.0, 0.0, 0.0], driver: 9, colour: [0xff0000, 0x00ff00] }]),
+            Msg::Mirror(frame()),
+            Msg::Mirror(MirrorFrame { t: 1, seq: 2, anchor: [-25_000, 0, 25_000], ..MirrorFrame::default() }),
+            Msg::MirrorAck { seq: 65_535, bits: 0x8000_0001 },
             Msg::Request(Request::SpawnCar { model: 5, pos: [0.0; 3], heading: 1.0 }),
             Msg::Bye,
             Msg::Hit { target: 0, amount: 25, weapon: 7 },
             Msg::HitYou { by: 3, amount: 1000, weapon: 0 },
             Msg::Look { look: format!("S=7444/5555;K={}", vec!["1a:2"; 96].join(",")) },
             Msg::LookOf { slot: 2, look: "K=".into() },
-            Msg::Interest { peds: 1 << 63 | 5, vehs: 1 << 31 },
         ]
     }
 
@@ -717,12 +803,14 @@ mod tests {
         assert_eq!(grounded.msg, Msg::State(PlayerState { air: false, ..st() }));
         assert_eq!(with(Msg::World { hour: 1, minute: 2, second: 3, weather: 0 }, |b| b[H + 1] = 24), Err(Bad("clock")));
         assert_eq!(with(Msg::States(vec![]), |b| b[H + 1] = 17), Err(Bad("count")));
-        assert_eq!(with(Msg::Peds(0, vec![]), |b| b[H + 5] = 33), Err(Bad("count")));
-        let ped = EntPed { id: 1, ..EntPed::default() };
-        assert_eq!(with(Msg::Peds(0, vec![ped]), |b| b[H + 6..H + 8].copy_from_slice(&(MAX_PEDS as u16).to_le_bytes())), Err(Bad("id")), "ids stay in the budget");
-        let veh = EntVeh { id: 1, driver: NO_DRIVER, ..EntVeh::default() };
-        assert_eq!(with(Msg::Vehs(0, vec![veh]), |b| b[H + 6..H + 8].copy_from_slice(&(MAX_VEHS as u16).to_le_bytes())), Err(Bad("id")));
-        assert_eq!(with(Msg::Vehs(0, vec![veh]), |b| b[H + 6 + 2 + 8 + 28..H + 6 + 2 + 8 + 30].copy_from_slice(&(MAX_PEDS as u16).to_le_bytes())), Err(Bad("id")), "a driver out of the budget");
+        // a mirror frame: t, seq, anchor, masks, count, then the entities (the person first)
+        const M: usize = H + 1 + 4 + 2 + 6 + 8 + 4;
+        assert_eq!(with(Msg::Mirror(frame()), |b| b[M] = 65), Err(Bad("count")));
+        assert_eq!(with(Msg::Mirror(frame()), |b| b[H + 7..H + 9].copy_from_slice(&30_000i16.to_le_bytes())), Err(Bad("anchor")));
+        assert_eq!(with(Msg::Mirror(frame()), |b| b[M + 1] = 0x80 | 62), Err(Bad("id")), "outside the interest it gives");
+        assert_eq!(with(Msg::Mirror(frame()), |b| b[M + 1] = 0x80 | 64 | 32), Err(Bad("id")), "a car id out of the budget");
+        assert_eq!(with(Msg::Mirror(frame()), |b| b[M + 20 + 28] = 64 | 31), Err(Bad("id")), "the same car twice");
+        assert_eq!(with(Msg::Mirror(frame()), |b| b[M + 20 + 9] = 64), Err(Bad("id")), "a driver out of the budget");
         assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0x07), Err(Bad("characters")), "control char");
         assert_eq!(with(Msg::Chat { text: "a".into() }, |b| b[H + 2] = 0xff), Err(Bad("utf8")));
         assert_eq!(with(Msg::Chat { text: " ".into() }, |_| {}), Err(Bad("characters")), "blank chat");
@@ -779,12 +867,16 @@ mod tests {
         }
     }
 
+    /// The host fills a mirror frame up to MIRROR_BYTES of entities, plus at most one more.
+    fn full_cars(n: usize) -> MirrorFrame {
+        let car = |id: u8| MEnt { veh: true, id, fixed: Fixed::Full(Statics::default()), pos: [0; 3], heading: 0, vel: [0; 3] };
+        MirrorFrame { vehs: u32::MAX, ents: (0..n as u8).map(car).collect(), ..MirrorFrame::default() }
+    }
+
     #[test]
     fn frames_sent_as_datagrams_fit_one() {
-        let peds = (0..PEDS_PER_FRAME as u16).map(|id| EntPed { id, ..EntPed::default() }).collect();
-        let vehs = (0..VEHS_PER_FRAME as u16).map(|id| EntVeh { id, ..EntVeh::default() }).collect();
         let states = (0..PARTY_CAP as u8).map(|s| (s, st())).collect();
-        for msg in [Msg::Peds(1, peds), Msg::Vehs(1, vehs), Msg::States(states)] {
+        for msg in [Msg::Mirror(full_cars(MIRROR_BYTES / 29 + 1)), Msg::States(states)] {
             let n = encode(&Envelope { session: 1, counter: 1, msg }).len() + crate::crypto::OVERHEAD + 1;
             assert!(n <= 1100, "{n} bytes");
         }
@@ -811,10 +903,8 @@ mod tests {
 
     #[test]
     fn full_frames_fit() {
-        let peds = (0..MAX_ENTS_PER_FRAME as u16).map(|id| EntPed { id, ..EntPed::default() }).collect();
-        let vehs = (0..MAX_ENTS_PER_FRAME as u16).map(|id| EntVeh { id, ..EntVeh::default() }).collect();
         let states = (0..MAX_PLAYERS as u8).map(|s| (s, st())).collect();
-        for msg in [Msg::Peds(1, peds), Msg::Vehs(1, vehs), Msg::States(states)] {
+        for msg in [Msg::Mirror(full_cars(32)), Msg::States(states)] {
             let n = encode(&Envelope { session: 1, counter: 1, msg }).len();
             assert!(n + crate::crypto::OVERHEAD + 1 < 4200, "{n} bytes");
         }

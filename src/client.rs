@@ -33,8 +33,8 @@ impl Client {
     pub fn host(pass: &str, name: &str, model: &str, cfg: &NetConfig, lan_port: u16) -> Result<Client, String> {
         let keys = Keys::derive(pass)?;
         let link = Link::host(&keys, cfg)?;
-        let lan = lan::Responder::start(keys.clone(), lan_port, link.local_port, cfg.loopback).ok();
-        let sess = Session::new(keys, Role::Host, name, model, Instant::now());
+        let sess = Session::new(keys.clone(), Role::Host, name, model, Instant::now());
+        let lan = cfg.lan.then(|| lan::Responder::start(keys, lan_port, link.local_port, sess.instance(), cfg.loopback).ok()).flatten();
         Ok(Client { sess, link: Some(link), _lan: lan, found_by: "host" })
     }
 
@@ -44,7 +44,14 @@ impl Client {
         let found_by = if let Some(a) = manual {
             cfg.direct.insert(0, a);
             "typed address"
-        } else if let Some(a) = cfg.lan.then(|| lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2), cfg.loopback)).flatten() {
+        } else if let Some(a) = match cfg.lan.then(|| lan::find(&keys, lan_port, &[Ipv4Addr::LOCALHOST], Duration::from_secs(2), cfg.loopback)) {
+            Some(lan::Found::One(a)) => Some(a),
+            Some(lan::Found::Several(v)) => {
+                let list = v.iter().map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", ");
+                return Err(format!("{} parties on your network use this pass ({list}): /join <pass> <ip> picks one. A longer, unusual pass avoids this", v.len()));
+            }
+            _ => None,
+        } {
             cfg.direct.insert(0, SocketAddr::V4(a));
             "LAN / VPN"
         } else if cfg.lan_only() && cfg.direct.is_empty() {

@@ -159,6 +159,8 @@ pub struct Session {
     pub refused: u32,
     /// Host: a hello of another version was already reported.
     told_old: bool,
+    /// The hosting's instance number: ours (host), the host's from its hello (joiner, 0 before).
+    instance: u64,
     /// Frames for the link: (reliable, `[to][sealed]`).
     out: Vec<(bool, Vec<u8>)>,
     events: Vec<Event>,
@@ -209,6 +211,7 @@ impl Session {
             last_states: now,
             refused: 0,
             told_old: false,
+            instance: if role == Role::Host { crate::crypto::random_u64() } else { 0 },
             out: Vec::new(),
             events: Vec::new(),
             gone: Vec::new(),
@@ -222,6 +225,10 @@ impl Session {
     #[doc(hidden)]
     pub fn pretend_version(&mut self, v: u8) {
         self.version = v;
+    }
+    /// The instance number of the hosting we are in (0: no host heard yet).
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
     pub fn me(&self) -> Option<u8> {
         self.me
@@ -487,7 +494,8 @@ impl Session {
                 if self.last_hello.is_none_or(|t| now.duration_since(t) >= self.timing.hello_every) {
                     self.last_hello = Some(now);
                     let (name, model) = (self.name.clone(), self.model.clone());
-                    self.send(BROADCAST, Msg::HostHello { name, model });
+                    let instance = self.instance;
+                    self.send(BROADCAST, Msg::HostHello { name, model, instance });
                 }
                 if now.duration_since(self.last_states) >= self.timing.state_every {
                     self.last_states = now;
@@ -785,10 +793,11 @@ impl Session {
     }
 
     fn joiner_msg(&mut self, from: u8, msg: Msg) {
-        if let Msg::HostHello { .. } = msg {
+        if let Msg::HostHello { instance, .. } = msg {
             if self.host.is_none() {
                 self.host = Some(from);
                 self.last_hello = None;
+                self.instance = instance;
             }
             return;
         }
@@ -913,6 +922,8 @@ mod tests {
         assert!(ev.contains(&Event::Ready { slot: 1 }), "{ev:?}");
         assert!(ev.contains(&Event::Joined(Roster { slot: 0, name: "Hosty".into(), model: "jason".into() })));
         assert!(room.s[0].take_events().iter().any(|e| matches!(e, Event::Joined(r) if r.name == "Joe")));
+        assert!(room.s[0].instance() != 0 && room.s[1].instance() == room.s[0].instance(), "the joiner knows which hosting it is in");
+        assert_ne!(Session::new(keys(), Role::Host, "Other", "jason", t).instance(), room.s[0].instance(), "another hosting on the same pass");
         room.s[1].chat("hello").unwrap();
         room.s[1].set_state(PlayerState { health: 150, ..PlayerState::default() });
         room.s[0].set_state(PlayerState { health: 99, ..PlayerState::default() });
@@ -1039,7 +1050,7 @@ mod tests {
         let t = Instant::now();
         let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
         // the host's hello in a newer version reaches the joiner: it gives up at once and says why
-        let f = frame_in_version(&room.s[0], 0, VERSION + 1, Msg::HostHello { name: "H".into(), model: "jason".into() });
+        let f = frame_in_version(&room.s[0], 0, VERSION + 1, Msg::HostHello { name: "H".into(), model: "jason".into(), instance: 1 });
         room.s[1].take_out();
         room.s[1].on_frame(&f, t);
         assert!(room.s[1].is_closed());
@@ -1059,7 +1070,7 @@ mod tests {
         let mut j = Session::new(keys(), Role::Joiner, "J", "jason", t);
         j.on_frame(&[CONTROL, C_YOU, 1], t);
         j.on_frame(&[CONTROL, C_PRESENT, 0], t);
-        j.on_frame(&frame_in_version(&room.s[0], 0, VERSION - 1, Msg::HostHello { name: "H".into(), model: "jason".into() }), t);
+        j.on_frame(&frame_in_version(&room.s[0], 0, VERSION - 1, Msg::HostHello { name: "H".into(), model: "jason".into(), instance: 1 }), t);
         assert!(matches!(j.take_events().last(), Some(Event::Closed(w)) if w.contains("the host needs to update")));
         // the link refused a hello of another version: the host's player is told once
         let mut h = Session::new(keys(), Role::Host, "H", "jason", t);

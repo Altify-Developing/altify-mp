@@ -148,8 +148,9 @@ pub enum Request {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
-    /// Host, broadcast every 2 s: here is the world.
-    HostHello { name: String, model: String },
+    /// Host, broadcast every 2 s: here is the world. `instance` is random per hosting: two
+    /// parties on one pass, or a host that restarted, are told apart by it.
+    HostHello { name: String, model: String, instance: u64 },
     /// Joiner to host.
     Join { name: String, model: String },
     /// Host to a joiner: everyone in the world, the host first.
@@ -277,10 +278,11 @@ pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
     w.u32(e.session);
     w.u64(e.counter);
     match &e.msg {
-        Msg::HostHello { name, model } => {
+        Msg::HostHello { name, model, instance } => {
             w.u8(1);
             w.str(name, MAX_NAME);
             w.str(model, MAX_MODEL);
+            w.u64(*instance);
         }
         Msg::Join { name, model } => {
             w.u8(2);
@@ -552,7 +554,7 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
     let (session, counter) = (r.u32()?, r.u64()?);
     let t = r.u8()?;
     let msg = match t {
-        1 => Msg::HostHello { name: r.name()?, model: r.model()? },
+        1 => Msg::HostHello { name: r.name()?, model: r.model()?, instance: r.u64()? },
         2 => Msg::Join { name: r.name()?, model: r.model()? },
         3 => {
             let n = r.count(MAX_PLAYERS)?;
@@ -622,7 +624,7 @@ mod tests {
     fn all() -> Vec<Msg> {
         let r = Roster { slot: 3, name: "Zed ünï".into(), model: "jason".into() };
         vec![
-            Msg::HostHello { name: "Host".into(), model: "jason".into() },
+            Msg::HostHello { name: "Host".into(), model: "jason".into(), instance: 0x0123_4567_89ab_cdef },
             Msg::Join { name: "Joe".into(), model: "a_m_y_x".into() },
             Msg::Welcome { roster: vec![r.clone(), Roster { slot: 0, ..r.clone() }] },
             Msg::Refused { why: "full".into() },

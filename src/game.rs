@@ -1557,6 +1557,8 @@ pub struct Worker {
     joined_with: Option<(String, Option<std::net::SocketAddr>)>,
     was_ready: bool,
     rejoin: Option<(Instant, u8)>,
+    /// Joiner: the instance number of the hosting we were in (0: none yet).
+    party: u64,
 }
 
 fn say(h: &Host, text: &str) {
@@ -1573,7 +1575,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0 }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -1599,6 +1601,12 @@ impl Worker {
             }
             if matches!(e, Event::Ready { .. }) {
                 self.was_ready = true;
+                // back in after the host dropped: the same hosting, or another one on this pass
+                let instance = self.client.as_ref().map_or(0, |c| c.session().instance());
+                if role == Role::Joiner && self.rejoin.is_some() && self.party != 0 && instance != self.party {
+                    say(h, "note: this is a new world on this pass (the host restarted it, or another party uses the same pass)");
+                }
+                self.party = instance;
                 self.rejoin = None;
             }
             self.event(h, e);
@@ -1690,6 +1698,7 @@ impl Worker {
             Cmd::Join(pass, addr) => {
                 say(h, "looking for the host...");
                 self.rejoin = None;
+                self.party = 0;
                 self.join(h, &pass, addr);
             }
             Cmd::Leave => {

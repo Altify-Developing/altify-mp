@@ -215,6 +215,13 @@ impl Keys {
     }
 }
 
+/// A random u64 (host instance numbers).
+pub fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("no OS randomness");
+    u64::from_le_bytes(b)
+}
+
 /// A random u32 (session ids).
 pub fn random_u32() -> u32 {
     let mut b = [0u8; 4];

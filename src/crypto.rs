@@ -23,11 +23,13 @@ pub struct Keys {
     aead: XChaCha20Poly1305,
 }
 
-/// Whether a pass is acceptable: 8..=128 characters, no control characters.
+/// Whether a pass is acceptable: 8..=128 characters, no control characters, and not one of the
+/// passes everybody picks. The pass is also the host's address: two unrelated parties on the same
+/// pass find each other's host, and a common pass is the first thing anyone guesses.
 pub fn check_pass(pass: &str) -> Result<(), String> {
     let n = pass.chars().count();
     if n < MIN_PASS {
-        return Err(format!("the pass needs at least {MIN_PASS} characters"));
+        return Err(format!("the pass needs at least {MIN_PASS} characters (type /host alone for a strong one)"));
     }
     if pass.len() > MAX_PASS {
         return Err(format!("the pass is longer than {MAX_PASS} bytes"));
@@ -35,7 +37,93 @@ pub fn check_pass(pass: &str) -> Result<(), String> {
     if pass.chars().any(char::is_control) {
         return Err("the pass has control characters".into());
     }
+    if is_common(pass) {
+        return Err("that pass is too common: other parties pick it too and would land in your world, and it is guessed first. Pick a longer unusual one, or type /host alone for a strong one".into());
+    }
     Ok(())
+}
+
+/// Letters left once digits and symbols are taken out, that make a pass common on their own.
+const COMMON_WORDS: &[&str] = &[
+    "", "password", "passwrd", "pasword", "passwort", "pass", "passcode", "mypass", "mypassword", "qwerty", "qwertz", "azerty", "asdf", "zxcv", "qazwsx", "zaq", "letmein", "iloveyou", "love", "welcome",
+    "monkey", "dragon", "football", "baseball", "soccer", "sunshine", "princess", "shadow", "master", "superman", "batman", "trustno", "admin", "login", "abc", "hello", "freedom", "whatever", "starwars",
+    "pokemon", "minecraft", "fortnite", "gta", "gtavi", "gtav", "gtasix", "gtaonline", "grandtheftauto", "grandtheft", "vicecity", "leonida", "lucia", "jason", "rockstar", "altify", "worldsmith",
+    "multiplayer", "party", "friends", "friend", "secret", "changeme", "test", "testing", "lol", "lmao", "game", "gamer", "games", "player", "host", "join", "server", "letsplay", "letsgo", "default",
+];
+
+/// The pass everyone types first: one letter or two over and over, a row of the keyboard, a run
+/// like 12345678, a short unit repeated, a short number, or a well known word with digits around it.
+pub fn is_common(pass: &str) -> bool {
+    let p = pass.to_lowercase();
+    let chars: Vec<char> = p.chars().collect();
+    let mut distinct = chars.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() <= 2 {
+        return true;
+    }
+    // a unit repeated: "gta6gta6", "abcabcabc"
+    let n = chars.len();
+    if (1..=n / 2).any(|u| n % u == 0 && chars.chunks(u).all(|c| c == &chars[..u])) {
+        return true;
+    }
+    let alnum: String = p.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let b = alnum.as_bytes();
+    // runs: "12345678", "abcdefgh", "87654321"
+    if b.len() >= 4 && (b.windows(2).all(|w| w[1] == w[0].wrapping_add(1)) || b.windows(2).all(|w| w[0] == w[1].wrapping_add(1))) {
+        return true;
+    }
+    // keyboard rows and columns, either way round
+    const ROWS: [&str; 4] = ["1234567890qwertyuiopasdfghjklzxcvbnm", "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik9ol0p", "qwertzuiopasdfghjklyxcvbnm", "azertyuiopqsdfghjklmwxcvbn"];
+    let rev: String = alnum.chars().rev().collect();
+    if alnum.len() >= 6 && ROWS.iter().any(|r| r.contains(alnum.as_str()) || r.contains(rev.as_str())) {
+        return true;
+    }
+    // no letters at all (dates, pins, phone numbers) or a well known word with digits around it
+    let letters: String = p.chars().filter(|c| c.is_alphabetic()).collect();
+    COMMON_WORDS.contains(&letters.as_str())
+}
+
+/// A pass that is accepted but easy to guess for someone who learns the host's address (it is
+/// public while hosting): a word for the player, or None.
+pub fn weak_pass_note(pass: &str) -> Option<&'static str> {
+    let pool: u32 = [
+        (pass.chars().any(|c| c.is_ascii_lowercase()), 26),
+        (pass.chars().any(|c| c.is_ascii_uppercase()), 26),
+        (pass.chars().any(|c| c.is_ascii_digit()), 10),
+        (pass.chars().any(|c| !c.is_ascii_alphanumeric()), 33),
+    ]
+    .iter()
+    .filter(|c| c.0)
+    .map(|c| c.1)
+    .sum();
+    let bits = pass.chars().count() as f64 * f64::from(pool.max(2)).log2();
+    (pass.chars().count() < 12 || bits < 60.0).then_some("this pass is short: anyone who sees your host's address can try to guess it, and other parties may pick it too. Four or more random words are safer (/host alone makes some)")
+}
+
+/// Words for passes made by `/host` with no pass: short, plain and easy to say out loud.
+const WORDS: [&str; 256] = [
+    "able", "arch", "area", "army", "atom", "aunt", "baby", "back", "bake", "ball", "band", "bank", "barn", "base", "bath", "beam", "bean", "bear", "bell", "belt", "bend",
+    "bike", "bird", "bite", "blue", "boat", "body", "bold", "bolt", "bone", "book", "boot", "born", "bowl", "brave", "bread", "brick", "brush", "cake", "calm", "camp", "cane", "cape", "card",
+    "cart", "cash", "cave", "chef", "chip", "city", "clay", "cliff", "clock", "cloud", "coal", "coat", "code", "coin", "cold", "cook", "cool", "copy", "corn", "cove", "crab", "crow", "cube",
+    "cup", "dark", "dawn", "deer", "desk", "dish", "dock", "door", "dove", "draw", "dream", "drum", "duck", "dune", "dust", "eagle", "earth", "east", "echo", "edge", "elk", "elm", "ember",
+    "epic", "fair", "fall", "farm", "fern", "film", "fire", "fish", "flag", "flame", "flute", "foam", "fog", "folk", "fork", "fort", "fox", "frog", "fruit", "gale", "gate", "gem", "gift", "glow",
+    "goat", "gold", "golf", "grape", "grass", "gull", "hail", "hall", "hand", "harp", "hat", "hawk", "heart", "hill", "hive", "home", "honey", "hook", "horn", "horse", "house", "ice", "idea", "inch",
+    "iron", "ivy", "jade", "jam", "jar", "jazz", "jeep", "jelly", "jet", "juice", "jump", "kite", "kiwi", "knee", "knot", "lake", "lamp", "lava", "leaf", "lemon", "lily", "lime", "lion",
+    "lock", "loft", "lunar", "mango", "maple", "marsh", "mask", "meadow", "melon", "mesa", "mint", "mist", "moon", "moss", "moth", "nest", "net", "noon", "nut", "oak", "oasis", "ocean", "olive",
+    "onion", "opal", "orbit", "otter", "owl", "palm", "panda", "paper", "park", "peach", "pearl", "pepper", "piano", "pier", "pine", "pizza", "plum", "pond", "pony", "pool", "port", "quail", "queen", "quiet",
+    "quilt", "radio", "rain", "ranch", "raven", "reef", "rice", "ring", "river", "road", "robin", "rock", "roof", "rope", "rose", "ruby", "sail", "salt", "sand", "scarf", "seal", "shell", "ship", "silk",
+    "sky", "snow", "sock", "soup", "spark", "star", "stone", "storm", "sugar", "sun", "swan", "table", "taco", "tiger", "toast", "tulip", "tuna", "vase", "wave", "whale", "wind", "wolf", "yard", "zebra",
+];
+
+/// Words in a made pass: 5 of 256 is 40 bits, years of guessing at the Argon2 cost per guess.
+pub const MADE_WORDS: usize = 5;
+
+/// A strong pass that is easy to read out: random words joined by dashes.
+pub fn make_pass() -> String {
+    let mut b = [0u8; MADE_WORDS];
+    getrandom::fill(&mut b).expect("no OS randomness");
+    b.iter().map(|&i| WORDS[usize::from(i)]).collect::<Vec<_>>().join("-")
 }
 
 impl Keys {
@@ -132,5 +220,37 @@ mod tests {
         assert!(check_pass("tab\there!").is_err());
         assert!(check_pass(&"x".repeat(129)).is_err());
         assert!(Keys::derive("1234567").is_err());
+    }
+
+    #[test]
+    fn common_passes_are_refused_with_a_reason() {
+        for p in ["12345678", "123456789", "87654321", "password", "Password1!", "passw0rd", "qwertyuiop", "asdfghjkl", "1qaz2wsx3edc", "aaaaaaaa", "abababab", "gta6gta6", "abcabcabc", "abcdefgh", "GTA6 2026", "vicecity2026", "letmein123", "20261231", "!!!!!!!!", "0612345678", "iloveyou", "Grand Theft Auto"] {
+            let e = check_pass(p).expect_err(p);
+            assert!(e.contains("too common"), "{p}: {e}");
+        }
+        for p in ["eight ch", "correct horse battery", "test pass 123", "my long pass", "bad network pass", "lan pass 123", "Bobs Party Bus 77", "otter-moon-cliff-salt-ruby"] {
+            assert!(check_pass(p).is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn short_passes_get_a_note_and_made_passes_do_not() {
+        assert!(weak_pass_note("gta6party").is_some());
+        assert!(weak_pass_note("eight ch").is_some());
+        assert!(weak_pass_note("correct horse battery staple").is_none());
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let p = make_pass();
+            assert_eq!(p.split('-').count(), MADE_WORDS, "{p}");
+            assert!(check_pass(&p).is_ok(), "{p}");
+            assert!(weak_pass_note(&p).is_none(), "{p}");
+            seen.insert(p);
+        }
+        assert!(seen.len() > 195, "random: {}", seen.len());
+        let mut w = WORDS.to_vec();
+        w.sort_unstable();
+        w.dedup();
+        assert_eq!(w.len(), 256, "256 different words, one per byte");
+        assert!(WORDS.iter().all(|w| w.len() >= 3 && w.bytes().all(|b| b.is_ascii_lowercase())));
     }
 }

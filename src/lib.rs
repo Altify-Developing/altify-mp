@@ -53,7 +53,7 @@ static INFO: Info = Info(PluginInfo {
     size: std::mem::size_of::<PluginInfo>() as u32,
     name: cstr!("Altify MP"),
     version: cstr!(env!("CARGO_PKG_VERSION")),
-    description: cstr!("Multiplayer: /host <pass>, /join <pass> [ip[:port]], /leave, /players, /say, /skin, /anim, /mpname"),
+    description: cstr!("Multiplayer: /host [pass], /join <pass> [ip[:port]], /leave, /players, /say, /skin, /anim, /mpname"),
     shutdown: Some(shutdown),
     unloading: Some(unloading),
 });
@@ -145,12 +145,21 @@ pub fn verb(line: &str) -> Option<String> {
             let what = game::with(|s| if s.role == Some(session::Role::Host) { "you are hosting a world" } else { "you are in a world" });
             format!("{what}: /leave first, then /{verb} again")
         }
+        // no pass: a strong one is made, said here only (never logged)
+        "host" if rest.is_empty() => {
+            let pass = crypto::make_pass();
+            game::queue(game::Cmd::Host(pass.clone()));
+            format!("opening your world with the pass {pass}\nfriends type: /join {pass}")
+        }
         "host" => {
             if let Err(e) = crypto::check_pass(rest) {
                 return Some(format!("/host <pass>: {e}"));
             }
             game::queue(game::Cmd::Host(rest.to_string()));
-            "opening your world...".into()
+            match crypto::weak_pass_note(rest) {
+                Some(n) => format!("opening your world... (note: {n})"),
+                None => "opening your world...".into(),
+            }
         }
         "join" => {
             // the pass may have spaces; a last word that reads as an address is the address
@@ -250,7 +259,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     h.on_overlay(on_draw, std::ptr::null_mut());
     h.on_key(on_key, std::ptr::null_mut());
     for (v, help) in [
-        ("host", "<pass>: open your world to friends with the pass"),
+        ("host", "[pass]: open your world to friends with the pass (none: a strong one is made)"),
         ("join", "<pass> [ip[:port]]: join the world with that pass"),
         ("leave", "leave the world"),
         ("players", "who is in the world, direct or relay"),
@@ -322,6 +331,8 @@ mod tests {
     #[test]
     fn verbs_check_their_arguments() {
         assert!(verb("/host short").unwrap().contains("at least 8"));
+        assert!(verb("/host 12345678").unwrap().contains("too common"));
+        assert!(verb("/join password123").unwrap().contains("too common"));
         assert!(verb("join").unwrap().contains("at least 8"));
         assert_eq!(verb("/nothing here"), None);
         assert!(verb("/players").unwrap().contains("not in a world"));
@@ -333,6 +344,14 @@ mod tests {
             *game::CMDS.lock().unwrap(),
             [game::Cmd::Join("my long pass".into(), Some("10.0.0.5:27015".parse().unwrap())), game::Cmd::Join("my long pass".into(), None), game::Cmd::Host("my long pass".into())]
         );
+        game::CMDS.lock().unwrap().clear();
+        // /host alone: a made pass, told to the player and queued
+        let r = verb("/host").unwrap();
+        let made = match game::CMDS.lock().unwrap().as_slice() {
+            [game::Cmd::Host(p)] => p.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(r.contains(&format!("/join {made}")) && crypto::check_pass(&made).is_ok(), "{r}");
         game::CMDS.lock().unwrap().clear();
     }
 }

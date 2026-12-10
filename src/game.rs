@@ -804,6 +804,11 @@ pub fn tick(h: &Host) {
                 // getting out of a car: the game's leave task runs, not ours
             } else {
                 r.leaving = None;
+                // back from the dead: it gets up only once the worker has given the game the stop
+                // of the dead pose (one action per step, and several may wait); the grace runs from then
+                if r.walk.revived.is_some() && r.anim != r.anim_applied {
+                    r.walk.revived = Some(now);
+                }
                 // the shots first: the aim below is not given again under a shot that waits
                 count_shots(r, now);
                 aim_puppet(h, e, r, now);

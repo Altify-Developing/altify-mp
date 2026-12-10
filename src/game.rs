@@ -262,6 +262,9 @@ pub struct Walk {
     rate: f32,
     /// Since when it has been past its room (it is snapped only after OVER_FOR of that).
     over: Option<Instant>,
+    /// Its own ground speed against its player's, summed while the player walks (index 0) or runs
+    /// (1) steadily: (own m, player's m). `/mpdebug` shows the ratio.
+    pub paced_by: [(f32, f32); 2],
 }
 
 #[derive(Default)]
@@ -784,7 +787,7 @@ pub fn tick(h: &Host) {
             } else if driving {
                 // while driving the person waits out of sight under the car
                 h.place_entity(e, [p.pos[0], p.pos[1], p.pos[2] - 40.0], p.heading, Some([0.0; 3]));
-                r.walk = Walk { at: r.walk.at, snaps: r.walk.snaps, lifts: r.walk.lifts, ..Walk::default() };
+                r.walk = Walk { at: r.walk.at, snaps: r.walk.snaps, lifts: r.walk.lifts, paced_by: r.walk.paced_by, ..Walk::default() };
             } else if r.last.is_some_and(|l| l.health == 0) {
                 // the player is dead in their world: our puppet lies down (the worker plays the
                 // trainer's play_dead action on it; health 0 set from here would not take)
@@ -1221,10 +1224,19 @@ pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aimin
     let dt = w.ticked.map_or(0.01, |at| now.duration_since(at).as_secs_f32()).clamp(0.001, 0.1);
     w.ticked = Some(now);
     let err = (cur[0] - p.pos[0]).hypot(cur[1] - p.pos[1]);
+    let speed = p.vel[0].hypot(p.vel[1]);
+    // how fast the game really walks it: only in steady going, near its player, over flat steps
+    let k = if (1.0..2.5).contains(&speed) { Some(0) } else if (3.5..5.5).contains(&speed) { Some(1) } else { None };
+    if let Some(k) = k.filter(|_| err < 3.0 && w.ticked.is_some() && w.paced.is_some_and(|at| now.duration_since(at) > Duration::from_secs(1))) {
+        let moved = (cur[0] - w.at[0]).hypot(cur[1] - w.at[1]);
+        if moved < 0.3 {
+            w.paced_by[k].0 += moved;
+            w.paced_by[k].1 += speed * dt;
+        }
+    }
     w.at = cur;
     w.error = err;
     w.worst = w.worst.max(err);
-    let speed = p.vel[0].hypot(p.vel[1]);
     if speed >= w.peak || w.peak_at.is_none_or(|at| now.duration_since(at) > PEAK_FOR) {
         w.peak = speed;
         w.peak_at = Some(now);
@@ -2039,7 +2051,7 @@ impl Worker {
                     r.leaving = None;
                     r.health_base = None;
                     r.killed = false;
-                    r.walk = Walk { snaps: r.walk.snaps, lifts: r.walk.lifts, worst: r.walk.worst, ..Walk::default() };
+                    r.walk = Walk { snaps: r.walk.snaps, lifts: r.walk.lifts, worst: r.walk.worst, paced_by: r.walk.paced_by, ..Walk::default() };
                     None
                 }
                 None => got.ok(), // left meanwhile
@@ -2332,12 +2344,17 @@ pub fn hurt_verb(rest: &str) -> String {
 }
 
 /// `/mpdebug`: puppets and placement.
+/// Own distance over the player's, 0 with nothing measured.
+fn ratio(m: (f32, f32)) -> f32 {
+    if m.1 > 1.0 { m.0 / m.1 } else { 0.0 }
+}
+
 pub fn debug_text() -> String {
     with(|s| {
         let mut out = format!("own {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} pace kept walk {:.2} run {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, ratio(r.walk.paced_by[0]), ratio(r.walk.paced_by[1]), r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
         }
         s.players.values_mut().for_each(|r| r.car_lurch = 0.0);
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();

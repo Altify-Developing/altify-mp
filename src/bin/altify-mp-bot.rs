@@ -320,7 +320,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     peds.extend(v.iter().map(|p| p.id));
                     let me = c.session().own().map(|s| s.pos);
                     for p in &v {
-                        if let Some(ch) = presence.seen(altify_mp::mirror::Key { veh: false, id: p.id }, p.pos, now)
+                        if let Some(ch) = presence.seen(altify_mp::mirror::Key { veh: false, id: p.id }, p.model, p.pos, now)
                             && mirror_log
                         {
                             log(&o.name, t0, &show(ch, me));
@@ -339,7 +339,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                     vehs.extend(v.iter().map(|p| p.id));
                     let me = c.session().own().map(|s| s.pos);
                     for p in &v {
-                        if let Some(ch) = presence.seen(altify_mp::mirror::Key { veh: true, id: p.id }, p.pos, now)
+                        if let Some(ch) = presence.seen(altify_mp::mirror::Key { veh: true, id: p.id }, p.model, p.pos, now)
                             && mirror_log
                         {
                             log(&o.name, t0, &show(ch, me));
@@ -378,13 +378,34 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 _ => {}
             }
         }
+        // a joiner's game drops what it heard nothing of for GONE_AFTER: the counts follow it
+        for ch in presence.stale(now, altify_mp::mirror::GONE_AFTER) {
+            if mirror_log {
+                log(&o.name, t0, &format!("{} (silent for {} s)", show(ch, c.session().own().map(|s| s.pos)), altify_mp::mirror::GONE_AFTER.as_secs()));
+            }
+        }
         if now.duration_since(last_ents) >= Duration::from_secs(30) && (k <= 1) {
             last_ents = now;
             log(&o.name, t0, &format!("path {:?} rtt {:?} ms", c.paths(), c.rtts()));
             for (slot, r) in c.session().bandwidth() {
                 log(&o.name, t0, &format!("bandwidth {}", r.line(*slot, c.paths().get(slot).copied().unwrap_or("connecting"))));
             }
-            log(&o.name, t0, &format!("mirrored now {}, appeared {}, removed {}, churn {} (back within 10 s)", presence.len(), presence.added, presence.removed, presence.churn));
+            // what a joiner's game would spawn and delete for the mirror, a minute since joining
+            let mins = joined_at.map_or(0.0, |at| now.duration_since(at).as_secs_f64() / 60.0).max(1.0 / 60.0);
+            log(
+                &o.name,
+                t0,
+                &format!(
+                    "mirrored now {}, appeared {}, removed {}, churn {} (back within 10 s), replaced {}; spawns {:.1} and deletes {:.1} a minute",
+                    presence.len(),
+                    presence.added,
+                    presence.removed,
+                    presence.churn,
+                    presence.replaced,
+                    f64::from(presence.added) / mins,
+                    f64::from(presence.removed) / mins
+                ),
+            );
             log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen ({} with a driver, {} with a paint {:x?}), sample vehicle {veh_model:016x}", peds.len(), vehs.len(), drivers.len(), paints.len(), paints.values().take(3).collect::<Vec<_>>()));
         }
         let Some(at) = joined_at else {

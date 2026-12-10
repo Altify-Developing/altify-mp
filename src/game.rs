@@ -10,7 +10,7 @@ use crate::interp::{Pose, Smooth, Track};
 use crate::net::NetConfig;
 use crate::proto::{EntPed, EntVeh, MAX_PEDS, MAX_VEHS, Move, NO_DRIVER, PlayerState};
 use crate::session::{Event, Role};
-use crate::world::{Candidate, Ids, RADIUS, pick};
+use crate::world::{Candidate, RADIUS, Selector};
 use crate::ws_api::*;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
@@ -55,7 +55,8 @@ const TICK_EVERY: Duration = Duration::from_millis(9);
 const MERGE_SCAN: f32 = 60.0;
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
 const WORLD_EVERY: Duration = Duration::from_secs(1);
-const MIRROR_GONE: Duration = Duration::from_millis(1500);
+/// A mirrored entity heard nothing of (no sample, no interest naming it) this long is dropped.
+const MIRROR_GONE: Duration = crate::mirror::GONE_AFTER;
 const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CHAT_KEEP: usize = 8;
 /// Shared cars (/mpcar) the host keeps at once.
@@ -267,8 +268,43 @@ pub struct Walk {
     pub paced_by: [(f32, f32); 2],
 }
 
+/// What the mirrored world costs this game's script thread since the last `/mpdebug`: as host,
+/// the natives of the snapshots (the clock and weather, a heading and a velocity per entity, a
+/// driver per car) and what the last one streamed; as joiner, the mirrored people and cars it
+/// spawned and deleted.
+#[derive(Debug, Default)]
+pub struct MirrorCost {
+    pub host_natives: u64,
+    pub streamed: (u32, u32),
+    pub spawns: u64,
+    pub deletes: u64,
+    pub since: Option<Instant>,
+}
+
+impl MirrorCost {
+    /// The `/mpdebug` line, rates over the time since `since` (or the totals, the first time).
+    pub fn line(&self, now: Instant) -> String {
+        let Some(secs) = self.since.map(|t| now.duration_since(t).as_secs_f64()).filter(|s| *s >= 0.5) else {
+            return format!("mirror cost so far: host {} natives, streaming {} people and {} cars; joiner {} spawns, {} deletes", self.host_natives, self.streamed.0, self.streamed.1, self.spawns, self.deletes);
+        };
+        let per = |n: u64| n as f64 / secs;
+        format!(
+            "mirror cost over {secs:.0} s: host {:.0} natives/s, streaming {} people and {} cars; joiner {:.2} spawns/s, {:.2} deletes/s ({:.0} and {:.0} a minute)",
+            per(self.host_natives),
+            self.streamed.0,
+            self.streamed.1,
+            per(self.spawns),
+            per(self.deletes),
+            per(self.spawns) * 60.0,
+            per(self.deletes) * 60.0
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Shared {
+    /// /mpdebug: what the mirrored world costs the script thread.
+    pub mirror_cost: MirrorCost,
     pub role: Option<Role>,
     pub me: Option<u8>,
     pub status: String,
@@ -1472,7 +1508,7 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
 /// Host: the clock, the weather and the ambient entities near any player.
 fn host_world(h: &Host, s: &mut Shared, now: Instant) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    static IDS: Mutex<Option<(Ids, Ids)>> = Mutex::new(None);
+    static PICK: Mutex<Option<Selector>> = Mutex::new(None);
     {
         let mut l = LAST.lock().unwrap_or_else(|p| p.into_inner());
         if l.is_some_and(|t| now.duration_since(t) < SNAPSHOT_EVERY) {
@@ -1502,26 +1538,29 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
             centres.push(*p);
         }
     }
-    let scan = |kind: u32, max: usize| -> Vec<Nearby> {
+    let t = secs(epoch(), now);
+    let mut pick = PICK.lock().unwrap_or_else(|p| p.into_inner());
+    let pick = pick.get_or_insert_with(Selector::default);
+    // twice the budget per scan: what is streamed keeps its place even when nearer ones crowd it
+    // (world::pick), so it must be in the scan
+    let mut scan = |kind: u32, max: usize| -> Vec<(Nearby, u16)> {
         let mut all: Vec<Nearby> = Vec::new();
         for p in &centres {
-            for e in h.nearby(kind, *p, RADIUS + MERGE_SCAN, max) {
+            for e in h.nearby(kind, *p, RADIUS + MERGE_SCAN, 2 * max) {
                 if !ours.contains(&e.handle) && e.handle != s.own_ped && !all.iter().any(|a| a.handle == e.handle) {
                     all.push(e);
                 }
             }
         }
         let cands: Vec<Candidate> = all.iter().map(|e| Candidate { key: e.handle, pos: e.pos }).collect();
-        pick(&cands, &players, RADIUS, max).into_iter().map(|i| all[i]).collect()
+        pick.choose(kind == NEARBY_VEHICLES, &cands, &players, t).into_iter().map(|(i, id)| (all[i], id)).collect()
     };
     let peds = scan(NEARBY_PEDS, MAX_PEDS);
     let vehs = scan(NEARBY_VEHICLES, MAX_VEHS);
-    let t = secs(epoch(), now);
-    let mut ids = IDS.lock().unwrap_or_else(|p| p.into_inner());
-    let (pid, vid) = ids.get_or_insert_with(|| (Ids::new(MAX_PEDS as u16), Ids::new(MAX_VEHS as u16)));
-    let pk: Vec<[u64; 2]> = peds.iter().map(|e| e.handle).collect();
-    let vk: Vec<[u64; 2]> = vehs.iter().map(|e| e.handle).collect();
-    let (pi, vi) = (pid.assign(&pk, t), vid.assign(&vk, t));
+    let pid = &pick.peds;
+    // natives this snapshot: the clock and weather, a heading and a velocity each, a driver a car
+    s.mirror_cost.host_natives += 3 + 2 * (peds.len() + vehs.len()) as u64 + vehs.len() as u64;
+    s.mirror_cost.streamed = (peds.len() as u32, vehs.len() as u32);
     let hv = |e: &Nearby| {
         let hd = n(GET_ENTITY_HEADING, &e.handle).map_or(0.0, |r| f32::from_bits(r[0] as u32)).rem_euclid(360.0);
         let v = n(GET_ENTITY_VELOCITY, &[e.handle[0], e.handle[1], 0]).map_or([0.0; 3], |r| to_v3(&r));
@@ -1532,22 +1571,19 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
     let paints = s.paints.clone();
     let ped_out: Vec<EntPed> = peds
         .iter()
-        .zip(pi)
-        .filter_map(|(e, id)| {
-            let (heading, vel) = hv(e);
-            Some(EntPed { id: id?, model: e.model, pos: e.pos, heading, vel, mv: Move::from_speed((vel[0] * vel[0] + vel[1] * vel[1]).sqrt()) })
+        .map(|&(e, id)| {
+            let (heading, vel) = hv(&e);
+            EntPed { id, model: e.model, pos: e.pos, heading, vel, mv: Move::from_speed((vel[0] * vel[0] + vel[1] * vel[1]).sqrt()) }
         })
         .collect();
     let veh_out: Vec<EntVeh> = vehs
         .iter()
-        .zip(vi)
-        .filter_map(|(e, id)| {
-            let (heading, vel) = hv(e);
-            let id = id?;
+        .map(|&(e, id)| {
+            let (heading, vel) = hv(&e);
             veh_handles.insert(id, e.handle);
             // the driver, if it is one of the peds we stream
             let driver = n(GET_PED_IN_VEHICLE_SEAT, &[e.handle[0], e.handle[1], (-1i64) as u64]).map(|r| [r[0], r[1]]).filter(|d| d[0] != 0).and_then(|d| pid.id_of(d)).unwrap_or(NO_DRIVER);
-            Some(EntVeh { id, model: e.model, pos: e.pos, heading, vel, driver, colour: [paints.get(&e.handle).copied().unwrap_or(0), 0] })
+            EntVeh { id, model: e.model, pos: e.pos, heading, vel, driver, colour: [paints.get(&e.handle).copied().unwrap_or(0), 0] }
         })
         .collect();
     s.paints.retain(|h, _| veh_handles.values().any(|v| v == h));
@@ -2003,13 +2039,13 @@ impl Worker {
             Event::Peds(sent, v) => {
                 for p in v.into_iter().filter(|p| mirror_ped_ok(p.model)) {
                     let m = s.mirrors.entry((false, p.id)).or_insert_with(|| Mirror::new(false, p.model, now));
-                    mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                    s.mirror_cost.deletes += u64::from(mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete));
                 }
             }
             Event::Vehs(sent, v) => {
                 for p in v {
                     let m = s.mirrors.entry((true, p.id)).or_insert_with(|| Mirror::new(true, p.model, now));
-                    mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete);
+                    s.mirror_cost.deletes += u64::from(mirror_update(m, p.model, t, sent, Pose { pos: p.pos, heading: p.heading, vel: p.vel }, now, &mut s.to_delete));
                     if m.paint != p.colour[0] {
                         m.paint = p.colour[0];
                         m.painted = false;
@@ -2025,6 +2061,7 @@ impl Worker {
                 for k in out {
                     if let Some(Mirror { puppet: Puppet::Live(e), .. }) = s.mirrors.remove(&k) {
                         s.to_delete.push(e);
+                        s.mirror_cost.deletes += 1;
                     }
                 }
                 s.mirrors.values_mut().for_each(|m| m.seen = now);
@@ -2256,6 +2293,7 @@ impl Worker {
                     stale.push(e);
                 }
             }
+            s.mirror_cost.deletes += stale.len() as u64;
             // one that did not spawn, or that the game took away, is tried again after a while
             let due = |p: Puppet| match p {
                 Puppet::None => true,
@@ -2270,12 +2308,15 @@ impl Worker {
         }
         if let Some((k, vehicle, model, p)) = make {
             let got = if vehicle { h.spawn_vehicle(model, p.pos, p.heading) } else { h.spawn_ped(&format!("{model:016x}"), p.pos, p.heading) };
-            let spare = with(|s| match s.mirrors.get_mut(&k) {
-                Some(m) => {
-                    m.puppet = got.map_or(Puppet::Failed(now), Puppet::Live);
-                    None
+            let spare = with(|s| {
+                s.mirror_cost.spawns += 1;
+                match s.mirrors.get_mut(&k) {
+                    Some(m) => {
+                        m.puppet = got.map_or(Puppet::Failed(now), Puppet::Live);
+                        None
+                    }
+                    None => got.ok(),
                 }
-                None => got.ok(),
             });
             if let Some(e) = spare {
                 h.delete_entity(e);
@@ -2375,16 +2416,20 @@ impl Worker {
     }
 }
 
-fn mirror_update(m: &mut Mirror, model: u64, t: f64, sent: u32, p: Pose, now: Instant, del: &mut Vec<[u64; 2]>) {
+/// A sample for a mirror; whether it deleted the puppet (another model came under the id).
+fn mirror_update(m: &mut Mirror, model: u64, t: f64, sent: u32, p: Pose, now: Instant, del: &mut Vec<[u64; 2]>) -> bool {
+    let mut deleted = false;
     if m.model != model {
         // the host reused the id for another entity
         if let Puppet::Live(e) = m.puppet {
             del.push(e);
+            deleted = true;
         }
         *m = Mirror::new(m.vehicle, model, now);
     }
     m.track.push(t, sent, p);
     m.seen = now;
+    deleted
 }
 
 pub fn push_chat(s: &mut Shared, name: &str, text: &str) {
@@ -2449,6 +2494,9 @@ pub fn debug_text() -> String {
         let painted: Vec<String> = s.mirrors.values().filter(|m| m.vehicle && m.painted).map(|m| format!("{:08x}", m.paint)).collect();
         out.push_str(&format!("\n  seated drivers {seated}, painted cars {painted:?}"));
         out.push_str(&format!("\n  mirrors {} (peds live {}, vehicles live {}, failed {}) world from host {:?} applied {:?}", s.mirrors.len(), live(false), live(true), failed, s.world, s.world_applied));
+        let now = Instant::now();
+        out.push_str(&format!("\n  {}", s.mirror_cost.line(now)));
+        s.mirror_cost = MirrorCost { streamed: s.mirror_cost.streamed, since: Some(now), ..MirrorCost::default() };
         for line in &s.traffic {
             out.push_str(&format!("\n  bandwidth {line}"));
         }

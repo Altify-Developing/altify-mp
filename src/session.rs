@@ -1905,6 +1905,303 @@ mod tests {
         assert_eq!(mp >> peds[gone].id & 1, 0);
     }
 
+    // ---- churn: what a joiner's game spawns and deletes for the mirror ----
+
+    /// One person or car of a fake world: a handle of its own (not the id it goes out under),
+    /// its model, where it is and how it moves.
+    #[derive(Clone, Copy, Debug)]
+    struct Thing {
+        key: u64,
+        veh: bool,
+        model: u64,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        heading: f32,
+    }
+
+    /// How the host picks what it streams and the ids it goes out under: (thing index, id).
+    type Select<'a> = &'a mut dyn FnMut(&[Thing], &[[f32; 3]], f64) -> Vec<(usize, u16)>;
+
+    /// What every joiner's game did with the mirror over a run.
+    #[derive(Debug, Default)]
+    struct Churn {
+        /// Per joiner (index 0 unused): spawns, deletes, churn (back within 10 s), deletes
+        /// for another model under the id.
+        added: Vec<u32>,
+        removed: Vec<u32>,
+        churn: Vec<u32>,
+        replaced: Vec<u32>,
+        /// Deletes of an entity that had not left that joiner's rings (with the hold margin)
+        /// in the second before: what flickers.
+        wrong: Vec<String>,
+        /// What came back within CHURN_WINDOW, and where.
+        back: Vec<String>,
+        /// Mirror bytes a second to each joiner.
+        bps: Vec<f64>,
+        /// Natives a second the host's scan costs (clock, weather, a heading and a velocity per
+        /// streamed entity, a driver per car), and the entities streamed on average.
+        host_natives: f64,
+        streamed: f64,
+        secs: f64,
+    }
+
+    impl Churn {
+        fn line(&self, what: &str) -> String {
+            let sum = |v: &[u32]| v.iter().sum::<u32>();
+            let n = (self.added.len() - 1) as f64;
+            format!(
+                "{what}: per joiner a minute {:.1} spawns, {:.1} deletes, churn {}, replaced {}, wrong deletes {}; mirror {:.0} B/s a joiner; host {:.0} natives/s for {:.1} streamed",
+                f64::from(sum(&self.added)) / n / self.secs * 60.0,
+                f64::from(sum(&self.removed)) / n / self.secs * 60.0,
+                sum(&self.churn),
+                sum(&self.replaced),
+                self.wrong.len(),
+                self.bps.iter().skip(1).sum::<f64>() / n,
+                self.host_natives,
+                self.streamed
+            )
+        }
+    }
+
+    /// `secs` of the party in `world` (players, things at a time), the host streaming what
+    /// `select` picks ten times a second, mirror frames lost at `loss`. Each joiner's game is
+    /// followed as game.rs does it (`Presence`, with its timeout `gone_after`), and every delete
+    /// is checked against where the thing really was.
+    fn churn_run(secs: u64, loss: f64, world: &dyn Fn(f64) -> (Vec<[f32; 3]>, Vec<Thing>), select: Select, gone_after: Duration) -> Churn {
+        use crate::mirror::{Change, Key as MKey, Presence};
+        let t = Instant::now();
+        let mut s = vec![Session::new(keys(), Role::Host, "H", "jason", t)];
+        s.extend((1..PARTY_CAP).map(|i| Session::new(keys(), Role::Joiner, &format!("J{i}"), "jason", t)));
+        let mut room = Room::new(s, t);
+        room.pump(t);
+        let k = keys();
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut seen: Vec<Presence> = (0..PARTY_CAP).map(|_| Presence::default()).collect();
+        // the thing behind each id, as the host last named it
+        let mut owner: std::collections::HashMap<MKey, usize> = std::collections::HashMap::new();
+        let mut out = Churn { bps: vec![0.0; PARTY_CAP], secs: secs as f64, ..Churn::default() };
+        let (mut natives, mut streamed, mut snaps) = (0u64, 0u64, 0u64);
+        let left = |j: usize, idx: usize, at: f64| {
+            // it left joiner j's rings (and the hold) at some point in the 1.5 s before `at`
+            (0..=30).any(|i| {
+                let s = (at - f64::from(i) * 0.05).max(0.0);
+                let (p, th) = world(s);
+                let far = if th[idx].veh { crate::mirror::VEH_FAR } else { crate::mirror::PED_FAR };
+                dist(p[j], th[idx].pos) >= far + crate::mirror::HOLD - 0.5
+            })
+        };
+        for step in 0..secs * 20 {
+            let now = t + Duration::from_millis(50 * step);
+            let at = step as f64 * 0.05;
+            let (players, things) = world(at);
+            for (i, p) in players.iter().enumerate() {
+                room.s[i].set_state_at(PlayerState { pos: *p, t: (step * 50) as u32, health: 200, outfit: 7, ..PlayerState::default() }, now);
+            }
+            if step % 2 == 0 {
+                let chosen = select(&things, &players, at);
+                let (mut peds, mut vehs) = (Vec::new(), Vec::new());
+                for (i, id) in chosen {
+                    let th = things[i];
+                    owner.insert(MKey { veh: th.veh, id }, i);
+                    if th.veh {
+                        vehs.push(EntVeh { id, model: th.model, pos: th.pos, heading: th.heading, vel: th.vel, driver: NO_DRIVER, colour: [0, 0] });
+                    } else {
+                        peds.push(EntPed { id, model: th.model, pos: th.pos, heading: th.heading, vel: th.vel, mv: Move::from_speed(th.vel[0].hypot(th.vel[1])) });
+                    }
+                }
+                natives += 3 + 2 * (peds.len() + vehs.len()) as u64 + vehs.len() as u64;
+                streamed += (peds.len() + vehs.len()) as u64;
+                snaps += 1;
+                room.s[0].send_entities((step * 50) as u32, &peds, &vehs);
+            }
+            for _ in 0..4 {
+                let mut moved = false;
+                for i in 0..room.s.len() {
+                    room.s[i].tick(now);
+                    for (_, f) in room.s[i].take_out() {
+                        moved = true;
+                        let mirror = matches!(k.open(&f[1..]).and_then(|p| decode(&p).ok()).map(|e| e.msg), Some(Msg::Mirror(_)));
+                        for j in 0..room.s.len() {
+                            if j == i || !(f[0] == BROADCAST || f[0] as usize == j) {
+                                continue;
+                            }
+                            if mirror {
+                                out.bps[j] += (f.len() - 1) as f64;
+                                rng ^= rng << 13;
+                                rng ^= rng >> 7;
+                                rng ^= rng << 17;
+                                if (rng % 10_000) as f64 / 10_000.0 < loss {
+                                    continue;
+                                }
+                            }
+                            let mut g = vec![i as u8];
+                            g.extend_from_slice(&f[1..]);
+                            room.s[j].on_frame(&g, now);
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            for j in 1..PARTY_CAP {
+                let mut gone = Vec::new();
+                for e in room.s[j].take_events() {
+                    match e {
+                        Event::Peds(..) | Event::Vehs(..) => {
+                            let got: Vec<(MKey, u64, [f32; 3])> = match e {
+                                Event::Peds(_, v) => v.iter().map(|p| (MKey { veh: false, id: p.id }, p.model, p.pos)).collect(),
+                                Event::Vehs(_, v) => v.iter().map(|c| (MKey { veh: true, id: c.id }, c.model, c.pos)).collect(),
+                                _ => Vec::new(),
+                            };
+                            for (key, model, pos) in got {
+                                if let Some(Change::Added { gone_for: Some(d), .. }) = seen[j].seen(key, model, pos, now)
+                                    && d <= crate::mirror::CHURN_WINDOW
+                                {
+                                    out.back.push(format!("joiner {j} at {at:.2} s: {key:?} back after {:.1} s at {:.1} m", d.as_secs_f32(), dist(players[j], pos)));
+                                }
+                            }
+                        }
+                        Event::Interest { peds, vehs } => gone.extend(seen[j].mask(crate::mirror::Mask { peds, vehs }, now)),
+                        _ => {}
+                    }
+                }
+                gone.extend(seen[j].stale(now, gone_after));
+                for ch in gone {
+                    let Change::Removed { key, pos } = ch else { continue };
+                    let idx = owner[&key];
+                    if !left(j, idx, at) {
+                        out.wrong.push(format!("joiner {j} at {at:.2} s: {} {} ({:.1} m from it, really {:.1} m)", if key.veh { "car" } else { "person" }, key.id, dist(players[j], pos), dist(players[j], things[idx].pos)));
+                    }
+                }
+            }
+        }
+        for p in &seen {
+            out.added.push(p.added);
+            out.removed.push(p.removed);
+            out.churn.push(p.churn);
+            out.replaced.push(p.replaced);
+        }
+        out.bps.iter_mut().for_each(|b| *b /= secs as f64);
+        out.host_natives = natives as f64 / secs as f64;
+        out.streamed = streamed as f64 / snaps.max(1) as f64;
+        out
+    }
+
+    /// The car lot of round 26: the host and joiner 1 stand in it, joiners 2 to 7 walk legs of
+    /// 6 to 14 m around it as the bots did, and more people (90) and cars (45) stand around than
+    /// the host may stream, out to 95 m.
+    fn lot(secs: f64) -> (Vec<[f32; 3]>, Vec<Thing>) {
+        let mut players = vec![[0.0, 0.0, 30.0], [3.0, 0.0, 30.0]];
+        for i in 2..PARTY_CAP {
+            let (r, w) = (6.0 + (i as f32 * 1.7) % 8.0, if i % 2 == 0 { 1.5 } else { 4.5 });
+            let a = (secs as f32) * w / r + i as f32;
+            players.push([r * a.cos(), r * a.sin(), 30.0]);
+        }
+        let mut things = Vec::new();
+        for i in 0..90u64 {
+            let (r, a) = (2.0 + i as f32 * 1.03, i as f32 * 2.399_963);
+            things.push(Thing { key: 0x100 + i, veh: false, model: 0x1000 + i % 23, pos: [r * a.cos(), r * a.sin(), 30.0], vel: [0.0; 3], heading: (i * 37 % 360) as f32 });
+        }
+        for i in 0..45u64 {
+            let (r, a) = (4.0 + i as f32 * 1.3, i as f32 * 2.399_963 + 1.0);
+            things.push(Thing { key: 0x900 + i, veh: true, model: 0x2000 + i % 7, pos: [r * a.cos(), r * a.sin(), 30.0], vel: [0.0; 3], heading: 90.0 });
+        }
+        (players, things)
+    }
+
+    /// `town` as things whose ids never change (the host's pick is not in it).
+    fn town_things(secs: f64, dense: bool) -> (Vec<[f32; 3]>, Vec<Thing>) {
+        let (players, peds, vehs) = town(secs, dense);
+        let mut th: Vec<Thing> = peds.iter().map(|p| Thing { key: u64::from(p.id), veh: false, model: p.model, pos: p.pos, vel: p.vel, heading: p.heading }).collect();
+        th.extend(vehs.iter().map(|v| Thing { key: 0x100 + u64::from(v.id), veh: true, model: v.model, pos: v.pos, vel: v.vel, heading: v.heading }));
+        (players, th)
+    }
+
+    type Pick = Box<dyn FnMut(&[Thing], &[[f32; 3]], f64) -> Vec<(usize, u16)>>;
+
+    fn fixed_ids() -> Pick {
+        Box::new(|th: &[Thing], _: &[[f32; 3]], _| th.iter().enumerate().map(|(i, t)| (i, (t.key & 0xff) as u16)).collect())
+    }
+
+    /// The host's pick and ids as the game does them (world::Selector).
+    fn selector() -> Pick {
+        let mut sel = crate::world::Selector::default();
+        Box::new(move |th: &[Thing], players: &[[f32; 3]], now: f64| {
+            let mut out = Vec::new();
+            for veh in [false, true] {
+                let idx: Vec<usize> = (0..th.len()).filter(|&i| th[i].veh == veh).collect();
+                let cands: Vec<crate::world::Candidate> = idx.iter().map(|&i| crate::world::Candidate { key: [th[i].key, 0], pos: th[i].pos }).collect();
+                out.extend(sel.choose(veh, &cands, players, now).into_iter().map(|(p, id)| (idx[p], id)));
+            }
+            out
+        })
+    }
+
+    /// Round 26: a standing crowd next to a standing joiner, more of it than the host may stream,
+    /// while the other joiners walk about. The host's pick (nearest to any player, no memory) and
+    /// the interest (an entity a snapshot left out was removed at once) made every joiner delete
+    /// and make again 68 people and cars a minute, 476 deletes of things that never moved. Now:
+    /// not one delete, at no loss, 4 % and 20 %.
+    #[test]
+    fn a_standing_crowd_next_to_a_standing_joiner_never_flickers() {
+        for loss in [0.0, 0.04, 0.2] {
+            let c = churn_run(60, loss, &lot, &mut selector(), crate::mirror::GONE_AFTER);
+            assert!(c.wrong.is_empty(), "{loss}: {:?}", &c.wrong[..c.wrong.len().min(5)]);
+            assert!(c.removed.iter().all(|r| *r == 0) && c.churn.iter().all(|r| *r == 0), "{loss}: {c:?}");
+            // everyone sees the whole stream (the lot is within everyone's rings)
+            assert!(c.added.iter().skip(1).all(|a| f64::from(*a) == c.streamed.round()), "{loss}: {c:?}");
+        }
+    }
+
+    /// The churn budget: the crowd of seven joiners and the town, under loss, delete only what
+    /// really left a joiner's rings (and the 10 m past them), and nothing comes back within 10 s
+    /// of being deleted.
+    #[test]
+    fn churn_budget_crowd_and_town_under_loss() {
+        for (dense, loss) in [(true, 0.04), (true, 0.2), (false, 0.04), (false, 0.2)] {
+            let c = churn_run(60, loss, &|s| town_things(s, dense), &mut fixed_ids(), crate::mirror::GONE_AFTER);
+            assert!(c.wrong.is_empty(), "dense {dense} loss {loss}: {:?}", &c.wrong[..c.wrong.len().min(5)]);
+            assert!(c.churn.iter().all(|r| *r == 0), "dense {dense} loss {loss}: {:?}", c.back);
+            assert!(c.replaced.iter().all(|r| *r == 0));
+            if dense {
+                assert!(c.removed.iter().all(|r| *r == 0), "nothing leaves the crowd: {c:?}");
+            }
+        }
+        // and with the host's own pick over the town: more cars (32) than it streams (28), so a
+        // far one gives its place to a much nearer one now and then, never one near a joiner,
+        // and none comes back within 10 s
+        let c = churn_run(60, 0.2, &|s| town_things(s, false), &mut selector(), crate::mirror::GONE_AFTER);
+        assert!(c.churn.iter().all(|r| *r == 0), "{:?}", c.back);
+        assert!(c.wrong.len() <= 10, "{:?}", c.wrong);
+        for w in &c.wrong {
+            let really: f32 = w.rsplit("really ").next().and_then(|r| r.trim_end_matches(" m)").parse().ok()).unwrap();
+            assert!(really > if w.contains(": car") { crate::mirror::VEH_NEAR } else { crate::mirror::PED_NEAR }, "{w}");
+        }
+    }
+
+    /// `cargo test --release --lib session::tests::churn_report -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn churn_report() {
+        for loss in [0.0, 0.04, 0.2] {
+            let c = churn_run(60, loss, &lot, &mut selector(), crate::mirror::GONE_AFTER);
+            println!("{}", c.line(&format!("lot, host pick, {:.0} % lost", loss * 100.0)));
+            for w in c.wrong.iter().take(3) {
+                println!("    {w}");
+            }
+        }
+        for (what, dense) in [("town", false), ("crowd", true)] {
+            for loss in [0.0, 0.04, 0.2] {
+                let c = churn_run(60, loss, &|s| town_things(s, dense), &mut fixed_ids(), crate::mirror::GONE_AFTER);
+                println!("{}", c.line(&format!("{what}, fixed ids, {:.0} % lost", loss * 100.0)));
+                for w in c.wrong.iter().take(3) {
+                    println!("    {w}");
+                }
+            }
+        }
+    }
+
     /// Thousands of messages of every kind with odd values, sealed with the pass, from a joiner to
     /// the host and from a host to a joiner: no panic, and nothing that comes out is about anyone
     /// but the sender (host side), or more than the budgets (joiner side).

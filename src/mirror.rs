@@ -2,7 +2,10 @@
 //!
 //! Interest: every mirrored entity sits in a ring around the joiner it would go to. Near, it is
 //! sent at the link's full mirror rate; in the middle ring at a third of it; far, not at all (the
-//! joiner is told it left, and removes it). What is due goes out most relevant first (the longest
+//! joiner is told it left, and removes it). The interest names everything in it in every frame,
+//! sent or not. It loses an entity only when a snapshot has it past the far edge and HOLD, or when
+//! snapshots have left it out for GRACE (round 26: one snapshot without it removed it, and the
+//! joiner deleted it and made it again); what left comes back within BACK_AFTER only near. What is due goes out most relevant first (the longest
 //! overdue, the nearest, cars before people at the same distance) until the joiner's byte budget
 //! for the second is spent; what did not fit is overdue the next time and so comes first then.
 //!
@@ -40,6 +43,15 @@ pub const KEEP_EVERY: u32 = 400;
 const SAVE: f64 = 0.25;
 /// Every entity in a joiner's interest goes in full at least this often (ms).
 pub const FULL_EVERY: u32 = 2000;
+/// An entity in a joiner's interest that a snapshot leaves out (the host's pick dropped it, a
+/// scan failed, the game took it away) stays in the interest this long (ms), unsent, before it is
+/// said to have left: one snapshot does not delete and make it again on the joiner (round 26).
+/// Shorter than world::ID_HOLD, so its id is never another's while a joiner still shows it.
+pub const GRACE: u32 = 3000;
+/// An entity that left a joiner's interest comes back into it within this long (ms) only into
+/// the near ring: a car grazing the far edge is not deleted and made again on the joiner. A
+/// little longer than CHURN_WINDOW, what the bot and the tests count as churn.
+pub const BACK_AFTER: u32 = 12_000;
 /// Frames the host remembers per joiner until they are acknowledged or given up.
 const HISTORY: usize = 64;
 /// What a frame costs besides its entities: the slot byte, sealing, the envelope, the type and the
@@ -225,22 +237,40 @@ pub enum Change {
     Removed { key: Key, pos: [f32; 3] },
 }
 
-/// What a joiner has of the mirrored world, followed from the frames it gets: counts what
-/// appeared, what was removed, and what was removed and came back within CHURN_WINDOW.
+/// A joiner's game drops a mirrored entity it has heard nothing of (no sample, no interest
+/// naming it) for this long. The host names the interest at least every KEEP_EVERY, so only a
+/// host that went quiet gets there (round 26: 1.5 s, which 20 % loss of the keep frames reached).
+pub const GONE_AFTER: Duration = Duration::from_secs(5);
+
+/// What a joiner has of the mirrored world, followed from the frames it gets as its game follows
+/// them (game.rs): an entity appears with its first sample, is removed when an interest leaves it
+/// out or after GONE_AFTER of silence, and a sample with another model under its id removes it
+/// and makes the new one. `added` and `removed` are the spawns and deletes a joiner's game does
+/// for the mirror; `churn` what was removed and came back within CHURN_WINDOW.
 #[derive(Debug, Default)]
 pub struct Presence {
-    there: HashMap<Key, [f32; 3]>,
+    there: HashMap<Key, ([f32; 3], u64, Instant)>,
     gone: HashMap<Key, Instant>,
     pub added: u32,
     pub removed: u32,
     pub churn: u32,
+    /// Removed and made again at once because another model came under its id.
+    pub replaced: u32,
 }
 
 impl Presence {
-    /// An entity in a frame at `pos`: a change when it was not there.
-    pub fn seen(&mut self, key: Key, pos: [f32; 3], now: Instant) -> Option<Change> {
-        if self.there.insert(key, pos).is_some() {
-            return None;
+    /// An entity of `model` in a frame at `pos`: a change when it was not there.
+    pub fn seen(&mut self, key: Key, model: u64, pos: [f32; 3], now: Instant) -> Option<Change> {
+        match self.there.insert(key, (pos, model, now)) {
+            Some((_, m, _)) if m == model => return None,
+            Some(_) => {
+                // the host gave the id to another entity: the game deletes one and makes the other
+                self.removed += 1;
+                self.replaced += 1;
+                self.added += 1;
+                return Some(Change::Added { key, pos, gone_for: None });
+            }
+            None => {}
         }
         self.added += 1;
         let gone_for = self.gone.remove(&key).map(|at| now.duration_since(at));
@@ -250,18 +280,35 @@ impl Presence {
         Some(Change::Added { key, pos, gone_for })
     }
 
-    /// A frame's interest mask: what is not in it was removed.
+    /// A frame's interest mask: what is not in it was removed, what is in it is still there.
     pub fn mask(&mut self, mask: Mask, now: Instant) -> Vec<Change> {
-        let out: Vec<(Key, [f32; 3])> = self.there.iter().filter(|(k, _)| !mask.has(**k)).map(|(k, p)| (*k, *p)).collect();
+        let out: Vec<Key> = self.there.keys().filter(|k| !mask.has(**k)).copied().collect();
+        let gone = self.drop_all(out, now);
+        self.there.values_mut().for_each(|e| e.2 = now);
+        gone
+    }
+
+    /// What was heard of last more than `after` ago is removed (the game's own timeout).
+    pub fn stale(&mut self, now: Instant, after: Duration) -> Vec<Change> {
+        let out: Vec<Key> = self.there.iter().filter(|(_, e)| now.duration_since(e.2) > after).map(|(k, _)| *k).collect();
+        self.drop_all(out, now)
+    }
+
+    fn drop_all(&mut self, out: Vec<Key>, now: Instant) -> Vec<Change> {
         self.gone.retain(|_, at| now.duration_since(*at) <= CHURN_WINDOW);
         out.into_iter()
-            .map(|(key, pos)| {
-                self.there.remove(&key);
+            .filter_map(|key| {
+                let (pos, _, _) = self.there.remove(&key)?;
                 self.gone.insert(key, now);
                 self.removed += 1;
-                Change::Removed { key, pos }
+                Some(Change::Removed { key, pos })
             })
             .collect()
+    }
+
+    /// Whether it is there now.
+    pub fn has(&self, key: Key) -> bool {
+        self.there.contains_key(&key)
     }
 
     /// How many are there now.
@@ -331,6 +378,8 @@ pub struct Ent {
     /// Host clock (ms) of the last sample sent, and of the last one in full.
     pub last_sent: Option<u32>,
     pub last_full: Option<u32>,
+    /// Host clock (ms) of the last snapshot it was in.
+    pub in_snapshot: u32,
     /// Which coming into the interest this is: an acknowledgement of a frame from before it
     /// left is not about this one.
     epoch: u32,
@@ -353,6 +402,8 @@ pub struct View {
     seq: u16,
     epoch: u32,
     history: VecDeque<(u16, Sent)>,
+    /// When each entity last left the interest (host clock, ms), for BACK_AFTER.
+    left: HashMap<Key, u32>,
 }
 
 impl View {
@@ -366,16 +417,26 @@ impl View {
         let every = (1000.0 / rate.clamp(0.5, 30.0)) as u32;
         let anchor = anchor_of(me);
         let base = anchor_q(anchor);
-        let mut mask = Mask::default();
+        // the interest, and what the snapshot has at all (in the interest or out of the rings)
+        let (mut mask, mut listed) = (Mask::default(), Mask::default());
         // (priority, key, entry, full)
         let mut due: Vec<(f32, Key, MEnt, Q, Option<Statics>)> = Vec::new();
         let all = peds.iter().map(|p| (Key { veh: false, id: p.id }, p.pos, p.heading, p.vel, ped_statics(p))).chain(vehs.iter().map(|v| (Key { veh: true, id: v.id }, v.pos, v.heading, v.vel, veh_statics(v))));
         for (k, pos, heading, vel, st) in all {
+            if usize::from(k.id) >= if k.veh { MAX_VEHS } else { MAX_PEDS } || listed.has(k) {
+                continue;
+            }
+            listed.set(k);
             let d = dist(me, pos);
             let r = ring(k.veh, if self.ents.contains_key(&k) { (d - HOLD).max(0.0) } else { d });
             let q = quantise(k.veh, pos, heading, vel);
             let off = [0, 1, 2].map(|i| i16::try_from(q.pos[i] - base[i]).ok());
-            if r == Ring::Far || mask.has(k) || usize::from(k.id) >= if k.veh { MAX_VEHS } else { MAX_PEDS } || off.iter().any(Option::is_none) {
+            if r == Ring::Far || off.iter().any(Option::is_none) {
+                // out of the rings: it leaves the interest now (the host says so)
+                continue;
+            }
+            if r != Ring::Near && !self.ents.contains_key(&k) && self.left.get(&k).is_some_and(|&at| t.wrapping_sub(at) < BACK_AFTER) {
+                // it left lately: back only when it comes near
                 continue;
             }
             mask.set(k);
@@ -385,6 +446,7 @@ impl View {
                 *epoch += 1;
                 Ent { epoch: *epoch, ..Ent::default() }
             });
+            e.in_snapshot = t;
             // a sample is due a little early rather than a whole snapshot late
             let since = e.last_sent.map_or(u32::MAX / 2, |s| t.wrapping_sub(s));
             if since.saturating_add(ival / 4) < ival {
@@ -400,8 +462,22 @@ impl View {
             let ent = MEnt { veh: k.veh, id: k.id as u8, fixed, pos: off.map(|o| o.unwrap_or(0)), heading: q.heading, vel: q.vel };
             due.push((over * relevance(k.veh, d), k, ent, q, full.then_some(st)));
         }
-        // what left the interest is forgotten: back in, it is new again
-        self.ents.retain(|k, _| mask.has(*k));
+        // what the snapshot left out stays in the interest for GRACE, unsent (it is where the
+        // joiner last had it); what left the interest is forgotten: back in, it is new again
+        for (k, e) in &self.ents {
+            if !listed.has(*k) && t.wrapping_sub(e.in_snapshot) <= GRACE {
+                mask.set(*k);
+            }
+        }
+        self.left.retain(|_, at| t.wrapping_sub(*at) < BACK_AFTER);
+        let left = &mut self.left;
+        self.ents.retain(|k, _| {
+            let keep = mask.has(*k);
+            if !keep {
+                left.insert(*k, t);
+            }
+            keep
+        });
         due.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut frames: Vec<(MirrorFrame, Sent, usize)> = Vec::new();
         for (_, k, ent, q, full) in due {
@@ -491,34 +567,49 @@ pub struct Inbound {
     latest: Option<u16>,
     bits: u32,
     fresh: bool,
+    /// The interest of the newest frame: an older one that comes late does not take it back.
+    mask: Mask,
     /// Entities dropped because their fixed part was not here (a full sample was lost).
     pub unknown: u32,
 }
 
 impl Inbound {
-    /// A frame from the host: the interest, and the people and cars it carried, rebuilt.
+    /// A frame from the host: the interest, and the people and cars it carried, rebuilt. A frame
+    /// older than one already taken gives the newer interest, and only what is still in it.
     pub fn take(&mut self, f: &MirrorFrame) -> (Mask, Vec<EntPed>, Vec<EntVeh>) {
-        match self.latest {
+        let newest = match self.latest {
             Some(l) if f.seq.wrapping_sub(l) == 0 || f.seq.wrapping_sub(l) >= 0x8000 => {
                 let d = l.wrapping_sub(f.seq);
                 if (1..=32).contains(&d) {
                     self.bits |= 1 << (d - 1);
                 }
+                d == 0
             }
             Some(l) => {
                 let d = u32::from(f.seq.wrapping_sub(l));
                 self.bits = if d > 32 { 0 } else { ((u64::from(self.bits) << d) as u32) | 1 << (d - 1) };
                 self.latest = Some(f.seq);
+                true
             }
-            None => self.latest = Some(f.seq),
-        }
+            None => {
+                self.latest = Some(f.seq);
+                true
+            }
+        };
         self.fresh = true;
-        let mask = Mask { peds: f.peds, vehs: f.vehs };
-        self.statics.retain(|k, _| mask.has(*k));
+        if newest {
+            self.mask = Mask { peds: f.peds, vehs: f.vehs };
+            let mask = self.mask;
+            self.statics.retain(|k, _| mask.has(*k));
+        }
+        let mask = self.mask;
         let base = anchor_q(f.anchor);
         let (mut peds, mut vehs) = (Vec::new(), Vec::new());
         for e in &f.ents {
             let k = Key { veh: e.veh, id: u16::from(e.id) };
+            if !mask.has(k) {
+                continue;
+            }
             let st = match e.fixed {
                 Fixed::Full(st) => {
                     self.statics.insert(k, st);
@@ -641,18 +732,28 @@ mod tests {
         let at = |s: u64| t + Duration::from_secs(s);
         let mut p = Presence::default();
         let (ped, car) = (Key { veh: false, id: 3 }, Key { veh: true, id: 5 });
-        assert_eq!(p.seen(ped, [1.0, 0.0, 0.0], at(0)), Some(Change::Added { key: ped, pos: [1.0, 0.0, 0.0], gone_for: None }));
-        assert_eq!(p.seen(ped, [2.0, 0.0, 0.0], at(1)), None, "already there");
-        assert!(p.seen(car, [9.0, 0.0, 0.0], at(1)).is_some());
+        assert_eq!(p.seen(ped, 1, [1.0, 0.0, 0.0], at(0)), Some(Change::Added { key: ped, pos: [1.0, 0.0, 0.0], gone_for: None }));
+        assert_eq!(p.seen(ped, 1, [2.0, 0.0, 0.0], at(1)), None, "already there");
+        assert!(p.seen(car, 2, [9.0, 0.0, 0.0], at(1)).is_some());
         let mut only_car = Mask::default();
         only_car.set(car);
         assert_eq!(p.mask(only_car, at(2)), vec![Change::Removed { key: ped, pos: [2.0, 0.0, 0.0] }]);
         assert!(p.mask(only_car, at(3)).is_empty(), "removed once");
         // back after 5 s: churn; the car goes and comes back after 12 s: not churn
-        assert_eq!(p.seen(ped, [0.0; 3], at(7)), Some(Change::Added { key: ped, pos: [0.0; 3], gone_for: Some(Duration::from_secs(5)) }));
+        assert_eq!(p.seen(ped, 1, [0.0; 3], at(7)), Some(Change::Added { key: ped, pos: [0.0; 3], gone_for: Some(Duration::from_secs(5)) }));
         assert_eq!(p.mask(Mask::default(), at(8)).len(), 2);
-        assert!(p.seen(car, [0.0; 3], at(20)).is_some());
+        assert!(p.seen(car, 2, [0.0; 3], at(20)).is_some());
         assert_eq!((p.added, p.removed, p.churn, p.len()), (4, 3, 1, 1));
+        // another model under the car's id: one delete and one spawn, not churn
+        assert!(p.seen(car, 3, [0.0; 3], at(21)).is_some());
+        assert_eq!((p.added, p.removed, p.churn, p.replaced), (5, 4, 1, 1));
+        // heard of within GONE_AFTER (a sample or an interest naming it): kept; silent past it: gone
+        let mut only_car = Mask::default();
+        only_car.set(car);
+        assert!(p.mask(only_car, at(24)).is_empty());
+        assert!(p.stale(at(24) + GONE_AFTER, GONE_AFTER).is_empty());
+        assert_eq!(p.stale(at(30), GONE_AFTER).len(), 1);
+        assert!(p.is_empty());
     }
 
     #[test]
@@ -717,6 +818,50 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_that_leaves_an_entity_out_does_not_remove_it() {
+        let mut v = View::default();
+        let both = [ped(1, 5.0), ped(2, 8.0)];
+        plan_acked(&mut v, 0, &both, &[], 10.0, 100_000);
+        // person 2 missing from snapshots (the pick dropped it, a scan failed) for under GRACE:
+        // still named in every interest, never sent
+        for t in (100..=GRACE).step_by(100) {
+            let f = plan_acked(&mut v, t, &[moving(ped(1, 5.0), t)], &[], 10.0, 100_000);
+            assert!(f.iter().all(|f| f.peds == 0b110), "{t}: {f:?}");
+            assert!(f.iter().all(|f| f.ents.iter().all(|e| e.id == 1)));
+        }
+        // past GRACE it has left
+        let f = plan_acked(&mut v, GRACE + 100, &[moving(ped(1, 5.0), GRACE + 100)], &[], 10.0, 100_000);
+        assert!(f.iter().all(|f| f.peds == 0b010), "{f:?}");
+        // back in a snapshot within GRACE: as if it never went, no new full sample
+        let mut v = View::default();
+        plan_acked(&mut v, 0, &both, &[], 10.0, 100_000);
+        plan_acked(&mut v, 100, &both[..1], &[], 10.0, 100_000);
+        let f = plan_acked(&mut v, 200, &both, &[], 10.0, 100_000);
+        assert!(f.iter().all(|f| f.peds == 0b110 && f.ents.is_empty()), "{f:?}");
+        // a snapshot that has it out of the rings removes it at once (the host says so)
+        let f = plan_acked(&mut v, 300, &[ped(1, 5.0), ped(2, PED_FAR + HOLD + 1.0)], &[], 10.0, 100_000);
+        assert!(f.iter().all(|f| f.peds == 0b010), "{f:?}");
+        // and an empty snapshot (a failed scan) removes nothing
+        let f = plan_acked(&mut v, 400, &[], &[], 10.0, 100_000);
+        assert!(f.iter().all(|f| f.peds == 0b010), "{f:?}");
+    }
+
+    #[test]
+    fn a_late_frame_does_not_take_the_interest_back() {
+        let mut inb = Inbound::default();
+        let st = Statics { model: 7, driver: NO_SEAT, colour: [0; 2] };
+        let e = |id: u8| MEnt { veh: false, id, fixed: Fixed::Full(st), pos: [0; 3], heading: 0, vel: [0; 3] };
+        let (m, p, _) = inb.take(&MirrorFrame { seq: 5, peds: 0b11, ents: vec![e(0), e(1)], ..MirrorFrame::default() });
+        assert_eq!((m.peds, p.len()), (0b11, 2));
+        let (m, _, _) = inb.take(&MirrorFrame { seq: 7, peds: 0b01, ..MirrorFrame::default() });
+        assert_eq!(m.peds, 0b01);
+        // frame 6 comes after 7: the interest stays 7's, and what 7 left out is not shown again
+        let (m, p, _) = inb.take(&MirrorFrame { seq: 6, peds: 0b11, ents: vec![e(0), e(1)], ..MirrorFrame::default() });
+        assert_eq!((m.peds, p.iter().map(|p| p.id).collect::<Vec<_>>()), (0b01, vec![0]));
+        assert_eq!(inb.ack(), Some((7, 0b11)), "still acknowledged");
+    }
+
+    #[test]
     fn an_entity_on_the_edge_is_not_dropped_and_made_again() {
         let mut v = View::default();
         let mut masks = Vec::new();
@@ -732,6 +877,14 @@ mod tests {
         // and from outside, it comes in only at the edge itself
         let f = plan_acked(&mut v, 5100, &[ped(1, PED_FAR + 5.0)], &[], 10.0, 100_000);
         assert!(f.iter().all(|f| f.peds == 0));
+        // having just left, it comes back within BACK_AFTER only into the near ring
+        let f = plan_acked(&mut v, 5200, &[ped(1, PED_FAR - 5.0)], &[], 10.0, 100_000);
+        assert!(f.iter().all(|f| f.peds == 0), "{f:?}");
+        let f = plan_acked(&mut v, 5000 + BACK_AFTER, &[ped(1, PED_FAR - 5.0)], &[], 10.0, 100_000);
+        assert_eq!(f[0].peds, 0b10, "after BACK_AFTER, in the middle ring again");
+        plan_acked(&mut v, 20_000, &[ped(1, PED_FAR + HOLD + 1.0)], &[], 10.0, 100_000);
+        let f = plan_acked(&mut v, 20_100, &[ped(1, PED_NEAR - 1.0)], &[], 10.0, 100_000);
+        assert_eq!(f[0].peds, 0b10, "near at once");
     }
 
     #[test]

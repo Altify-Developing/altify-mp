@@ -592,6 +592,10 @@ impl Session {
             // only the host talks to a joiner: its version is not ours, so this world is closed to us
             Role::Joiner => {
                 let fix = who(v > VERSION, "update your Altify MP", "the host needs to update Altify MP");
+                // our hello goes out once all the same: live, the joiner gave up on the host's
+                // first frame before it had said anything, so the host was never told
+                let (name, model) = (self.name.clone(), self.model.clone());
+                self.send(from, Msg::Join { name, model });
                 self.close(&format!("version mismatch: the host runs protocol {v}, you run {VERSION} ({fix})"));
             }
             Role::Host => {
@@ -986,8 +990,10 @@ mod tests {
         let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
         // the host's hello in a newer version reaches the joiner: it gives up at once and says why
         let f = frame_in_version(&room.s[0], 0, VERSION + 1, Msg::HostHello { name: "H".into(), model: "jason".into() });
+        room.s[1].take_out();
         room.s[1].on_frame(&f, t);
         assert!(room.s[1].is_closed());
+        assert_eq!(room.s[1].take_out().len(), 1, "its own hello still goes out, so the host hears of the other version");
         let ev = room.s[1].take_events();
         assert!(matches!(ev.last(), Some(Event::Closed(w)) if w.contains("version mismatch") && w.contains(&format!("protocol {}", VERSION + 1)) && w.contains("update your Altify MP")), "{ev:?}");
         // an older joiner's Join reaches the host: the host is told once, nobody joins, nothing breaks

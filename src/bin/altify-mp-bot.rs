@@ -235,6 +235,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let mut host_pos: Option<[f32; 3]> = None;
     let mut host_air: Option<bool> = None;
     let mut centre: Option<[f32; 3]> = None;
+    let mut centre_default = false;
     let (mut last_state, mut last_chat, mut last_skin) = (Instant::now(), Instant::now(), Instant::now());
     let mut joined_at: Option<Instant> = None;
     let mut person: Option<Person> = None;
@@ -345,7 +346,16 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
             c.request(altify_mp::proto::Request::SpawnCar { model: m, pos: [hp[0] + 6.0, hp[1], hp[2] + 0.5], heading: 90.0 });
             log(&o.name, t0, &format!("asked the host for a car {m:016x}"));
         }
+        // a host whose first state came late (a crowded join over a bad link): around the host
+        // after all, not around the default spot
+        if centre_default && let Some(p) = host_pos {
+            centre_default = false;
+            centre = Some([p[0] + 3.0, p[1] + 3.0, p[2]]);
+            person = None;
+            log(&o.name, t0, "host state came late: moved to the host");
+        }
         if centre.is_none() {
+            centre_default = host_pos.is_none();
             // near the host, or (a host that waits for us, like the bot host) a default spot
             centre = host_pos.map(|p| [p[0] + 3.0, p[1] + 3.0, p[2]]).or_else(|| (alive > 2.0).then(|| std::env::var("BOT_AT").ok().and_then(|v| {
                 let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();

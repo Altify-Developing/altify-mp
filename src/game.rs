@@ -115,6 +115,7 @@ const CHASE_IN: f32 = 1.2;
 const CHASE_MAX: f32 = 6.5;
 const IS_BULLET_IN_AREA: u64 = 0x788D_2861_39AD_02CF;
 const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
+const EXPLODE_VEHICLE: u64 = 0xBA71_116A_DF5B_514C;
 /// How long a puppet is left to get out of a car before it is steered again.
 const LEAVE_FOR: Duration = Duration::from_millis(2500);
 /// Name tags follow the players: the HUD is redrawn this often while in a world.
@@ -310,6 +311,8 @@ pub struct Shared {
     outfit_read: Option<Instant>,
     /// `/mphurt`: damage to give a puppet on the next tick (testing).
     test_hurt: Option<(u8, u32)>,
+    /// `mpboom <slot>`: blow up that player's car puppet (0: our own car), for testing.
+    test_boom: Option<u8>,
     /// Damage others did to us, still to take from our own health (script thread).
     pending_hurt: u32,
     /// Hits on remote players' puppets seen by the tick: (slot, amount), sent by the worker.
@@ -692,6 +695,11 @@ pub fn tick(h: &Host) {
         *key = n(GET_ENTITY_MODEL, probe).map(|r| r[0]).filter(|&k| k != 0);
     }
     cam_tick(h, s);
+    if let Some(slot) = s.test_boom.take() {
+        let car = if slot == 0 { Some(s.own_vehicle).filter(|v| v[0] != 0) } else if let Some(Puppet::Live(c)) = s.players.get(&slot).map(|r| r.car) { Some(c) } else { None };
+        let res = car.map(|c| n(EXPLODE_VEHICLE, &[c[0], c[1], 1, 0]).is_some());
+        h.log(&format!("mpboom #{slot}: car {car:?}, exploded {res:?}"));
+    }
     if let Some((slot, amount)) = s.test_hurt.take()
         && let Some(Puppet::Live(e)) = s.players.get(&slot).map(|r| r.puppet)
     {
@@ -1831,6 +1839,7 @@ impl Worker {
             s.car_requests.clear();
             s.pending_hurt = 0;
             s.test_hurt = None;
+            s.test_boom = None;
             s.list_until = None;
             if let Some(c) = s.cam.as_mut() {
                 c.off = true;
@@ -2296,6 +2305,14 @@ pub fn push_chat(s: &mut Shared, name: &str, text: &str) {
 }
 
 /// `/mphurt <slot> <amount>` (testing): damages a remote player's puppet, as a shot would.
+pub fn boom_verb(rest: &str) -> String {
+    let Some(slot) = rest.trim().parse::<u8>().ok() else { return "mpboom <slot> (0: your own car)".into() };
+    with(|s| {
+        s.test_boom = Some(slot);
+        format!("blowing up the car of #{slot}")
+    })
+}
+
 pub fn hurt_verb(rest: &str) -> String {
     let w: Vec<&str> = rest.split_whitespace().collect();
     let (Some(slot), Some(amount)) = (w.first().and_then(|v| v.parse::<u8>().ok()), w.get(1).and_then(|v| v.parse::<u32>().ok())) else { return "mphurt <slot> <amount>".into() };

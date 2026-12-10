@@ -172,6 +172,7 @@ pub fn verb(line: &str) -> Option<String> {
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),
         "mphurt" if !rest.is_empty() => game::hurt_verb(rest),
+        "mpboom" if !rest.is_empty() => game::boom_verb(rest),
         "mpcar" => {
             let model = if rest.is_empty() { None } else { match u64::from_str_radix(rest.trim().trim_start_matches("0x"), 16) {
                 Ok(k) if k != 0 => Some(k),
@@ -264,6 +265,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("mpcar", "[model key]: a car for everyone, from the host's world"),
         ("mpdebug", "puppets and placement, for testing"),
         ("mphurt", "<slot> <amount>: damage a puppet, for testing"),
+        ("mpboom", "<slot>: blow up a player's car puppet (0: yours), for testing"),
         ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),
         ("mpshot", "<file.bmp>: the HUD as a picture, for screenshots"),
     ] {

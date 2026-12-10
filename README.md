@@ -27,9 +27,11 @@ There's nothing to set up: no port forwarding, no VPN, no server. `/host` and
 
 1. You need worldsmith-expanded with plugin API **1.9** or newer. Menu > Plugins lists the
    plugins it loaded, with their versions. Every player needs the same plugin version: a
-   player with another one is told "version mismatch" and who has to update. Protocol 5 turns
-   the pass into keys differently from protocol 4, so a protocol 4 player and a protocol 5 host
-   don't find each other at all ("no host found"): everyone updates together.
+   player with another one is told "version mismatch" and who has to update. This version
+   speaks protocol 6 (smaller movement and world messages): a protocol 5 player and a protocol 6
+   host are told "version mismatch". Protocol 5 turned the pass into keys differently from
+   protocol 4, so a protocol 4 player doesn't find a newer host at all ("no host found"):
+   everyone updates together.
 2. Get `altify_mp.dll` from the Releases page and check its SHA-256 (see
    [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build)), or build it yourself.
 3. Put it in `mods\worldsmith\plugins\`.
@@ -185,6 +187,9 @@ chat_key=59          # the chat key (hex virtual key, 59 = Y)
 jason_key=           # a model key (16 hex digits) to show for "jason"; unset, Jason's story model
 story_puppets=3      # Jason or Lucia puppets at once (more get a neutral person; they are heavy)
 skin.<world id>=...  # your skin per world (set by /skin)
+mirror_rate_direct=10  # host: people and traffic updates a second to a joiner on a direct link
+mirror_rate_relay=5    # host: the same on a relayed, lossy (over 3 %) or slow (over 250 ms) link
+mirror_budget_kb=16    # host: at most this many KB a second of people and traffic per joiner
 ```
 
 ## Troubleshooting
@@ -215,7 +220,11 @@ skin.<world id>=...  # your skin per world (set by /skin)
   datagrams, so a lost packet is skipped instead of holding the newer ones back. A puppet on
   foot is put on the spot only when it is more than 4 m off, a vehicle only past 15 m; smaller
   corrections are spread over a few frames.
-- The host streams at most 64 people and 32 cars within 150 m of any player.
+- The host streams at most 64 people and 32 cars within 150 m of any player. Each joiner gets
+  the people within 120 m of it and the cars within 150 m, the nearest 40 m (cars 70 m) at the
+  full rate and the rest a third as often, within its budget (`mirror_budget_kb`).
+- `/mpdebug` ends with a `bandwidth` line per link: bytes a second out and in, split into
+  player states, the world (people and traffic) and the rest.
 - At most 3 Jason or Lucia puppets at once (`story_puppets`); more use a neutral person.
 
 ## Security and privacy

@@ -93,13 +93,23 @@ release finds a new host's relay through it either way.
 
 ## How big
 
-From the rates in NETWORKING.md ("Scale"): a joiner whose link to the host is relayed costs about
-60 KB/s from the host and 3 KB/s back, through the relay twice (in and out). A party whose 7
-joiners are all relayed is about 0.9 MB/s at the relay. For 1,000 parties with a fifth of the
-links relayed that is about 85 MB/s in and as much out, roughly 220 TB a month each way: plan for
-bandwidth, not CPU. A 1 vCPU VPS forwards a few hundred Mbit/s; several relays behind one list
+Measured in the unit harness (NETWORKING.md, "Bandwidth, measured"), on the wire with QUIC, UDP
+and IP, a joiner whose link to the host is relayed costs, through the relay twice (in and out):
+
+| | Protocol 5 | Protocol 6, town | Protocol 6, crowd (worst case) |
+|---|---|---|---|
+| Host to one relayed joiner | 60 KB/s | 10 KB/s (players 7, world 3) | 15 KB/s (players 7, world 8) |
+| One relayed joiner to the host | 3.5 KB/s | 3.2 KB/s | 3.2 KB/s |
+| A party of 7 relayed joiners, at the relay, in and out each | 0.44 MB/s | 0.09 MB/s | 0.13 MB/s |
+| 1,000 parties, a fifth of links relayed (1,400 joiners), each way | 88 MB/s | 18 MB/s | 26 MB/s |
+| The same over a month, each way | 230 TB | 48 TB | 67 TB |
+
+"Town": players spread over two places with ordinary people and traffic around them. "Crowd":
+everyone in one spot with every person and car moving near them. Plan for bandwidth, not CPU. A 1 vCPU VPS forwards a few hundred Mbit/s; several relays behind one list
 share the load, as each player picks the nearest. The DNS server's load is small (a publish per
 host every 5 minutes, a lookup per join).
 
-Most of a relayed link is the mirrored world (people and traffic, 50 of the 60 KB/s); lowering
-its rate on relayed links is the first saving if relay bandwidth becomes the limit.
+Since protocol 6 the host sends each joiner only the world near it, quantised, and sends a
+relayed joiner the world half as often (`mirror_rate_relay=5`). If relay bandwidth becomes the
+limit again, the next savings are a lower `mirror_rate_relay` or `mirror_budget_kb` on the hosts,
+and fewer player states a second on relayed links.

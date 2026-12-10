@@ -83,10 +83,11 @@ DHT make up most of that size.
 
 - **Reliable** (one ordered QUIC stream): joins, the roster, chat, skins, looks, emotes, hits,
   kicks, goodbyes.
-- **Datagrams** (QUIC datagrams, unreliable): player states (20 a second) and the mirrored world
-  (10 a second, in frames of at most 24 people or 20 cars so each fits one datagram). A lost one
-  is replaced by the next; nothing waits for a retransmit. If the path carries no datagrams, or
-  a frame is too big for one, it goes down the stream instead.
+- **Datagrams** (QUIC datagrams, unreliable): player states (20 a second), the mirrored world
+  (up to 10 a second near each joiner, see "The mirrored world per joiner") and the joiner's
+  acknowledgements of it. Every datagram reads on its own. A lost one is replaced by the next;
+  nothing waits for a retransmit. If the path carries no datagrams, or a frame is too big for
+  one, it goes down the stream instead.
 - The two lanes count apart (protocol 3): a frame's counter must rise within its own lane, so a
   late datagram is dropped and never blocks a chat line, and the other way round.
 - Every state carries the sender's own clock. Receivers play states back spaced as they were
@@ -97,7 +98,7 @@ DHT make up most of that size.
   before they reach the session; at most 32 connections may be waiting to say hello, 4 from one
   source (an IP address, or an endpoint id through a relay), each for 15 s at most (5 s for the
   hello once the stream is open); a source whose hellos failed 5 times is shut out for a minute.
-  Seven joiners at the rate limit cost the host about 340 frames and 170 KB a second of relaying
+  Seven joiners at the rate limit cost the host about 340 frames and 120 KB a second of relaying
   (`session::tests::a_full_party_at_the_rate_limit_costs_the_host_a_bounded_amount`).
 - Per player and kind (`src/session.rs`): states 40 a second; chat 1 a second (burst 5); looks
   and actions 2 a second; skins (a respawn in every game) one per 5 s (burst 3); a change of car,
@@ -105,10 +106,115 @@ DHT make up most of that size.
   per 5 s, within 30 m of the player asking; hits only between players within 1 km of each other;
   aim points within 80 m of the player. Mirrored entity ids stay within the budgets (64 people,
   32 cars), and a host can't have a joiner make story leads as its people.
-- **Versions:** the protocol version (5 now: the stronger pass keys, the hello that proves the
-  pass, the host's instance number) is in every sealed frame. A frame of another version is
+- **Versions:** the protocol version is in every sealed frame and in the joiner's hello. It is
+  **6 now** (this release): quantised player states, the mirrored world per joiner with its
+  interest mask and acknowledgements. 5 brought the stronger pass keys, the hello that proves
+  the pass and the host's instance number. A protocol 5 player and a protocol 6 player are told
+  "version mismatch" with both numbers. A frame of another version is
   never parsed; the joiner is told "version mismatch" with both numbers and who must update, and
   the host is told once that someone with another version tried to join.
+
+### Wire format of movement (protocol 6)
+
+Plaintext of every frame, little endian: `"AM"`, version (6), sender session (u32), counter (u64,
+top bit set for datagrams), type (u8), body. The body is checked field by field and trailing bytes
+are refused (`src/proto.rs`).
+
+**Player state** (`State` type 13 from a joiner, `States` type 14 from the host: a count, then
+slot and state each), about 30 bytes for a player walking, 72 in protocol 5:
+
+| Field | Bytes | Encoding |
+|---|---|---|
+| position | 3 x 3 | signed 24 bit, 1/128 m (up to 65 km; refused past 50 km) |
+| heading | 2 | 65536ths of a turn |
+| velocity | 3 x 2 | signed 16 bit, 1/64 m/s (refused past 500 m/s) |
+| move | 1 | move kind, top bit "in the air" |
+| flags | 1 | which of anim, weapon, vehicle, outfit, ride, aim follow (others are zero) |
+| health | 2 | |
+| anim, weapon, vehicle, outfit | 4, 4, 8, 4 | each only when its flag is set, and then never zero |
+| ride, seat | 2 + 1 | only when either is set |
+| aim, aim point | 1 + 3 x 2 | only when aiming: 1 or 2, then the point from the position in 1/64 m (an aim point past 512 m is not sent; the host drops one past 80 m anyway) |
+| shots, sender clock | 1 + 4 | |
+
+Errors from quantising: under 0.4 cm in position, 0.008 m/s in velocity, 0.003 degrees in heading.
+The walker simulations (slope, slow puppet, other ground, jumps, floors) and the car simulation
+at 100 ms one way, 40 ms jitter and 4 % loss feed on quantised states and still give 0 snaps
+(`game::tests`, `interp::tests`).
+
+**Mirror frame** (`Mirror`, type 25, host to one joiner): replaces protocol 5's `Peds` and `Vehs`
+(16, 17), which went to every joiner alike.
+
+| Field | Bytes | Encoding |
+|---|---|---|
+| t | 4 | host clock (ms) of the snapshot |
+| seq | 2 | the joiner's own frame number, for acknowledgements |
+| anchor | 3 x 2 | signed, 2 m units, near the joiner |
+| people mask, cars mask | 8 + 4 | a bit per stream id: the joiner's whole interest. A mirror not in it goes at once |
+| count | 1 | up to 64 entities, filled to about 900 bytes |
+| per entity | 12 to 29 | see below |
+
+Per entity: one byte (id in 6 bits, car, full), then either the full fixed part (model u64; for a
+car the mirrored driver u8, 0xff none, and the paint 2 x u32) or a check byte of the model; then
+the position from the anchor (3 x i16, 1/64 m), heading (u8, 256ths of a turn) and velocity (3 x
+i8, 1/8 m/s for people, 1/2 m/s for cars). A person moving costs 12 bytes (39 in protocol 5), a
+car 12 (48). The parser refuses an id out of the budgets, an entity outside the frame's mask or
+twice in one frame, a driver out of the budget and an anchor past the world.
+
+**Mirror acknowledgement** (`MirrorAck`, type 26, joiner to host, a datagram at most 5 times a
+second): the newest frame number got and a 32 bit mask of the 32 before it.
+
+Every mirror frame reads on its own: it carries its anchor and the whole interest, and an entity
+whose fixed part the joiner has not acknowledged goes in full. What is acknowledged is the base
+of the next frames: the model, driver and paint go only until the joiner has them, and an
+entity whose quantised state equals the last one the joiner acknowledged is left out. Every
+entity in the interest goes in full at least every 2 s, so a lost frame or a joiner that lost
+track can never keep a stale or wrong mirror for long (`mirror::tests::loss_never_leaves_a_stale_or_wrong_mirror`:
+never another entity's model or a wrong position at 4 % and 20 % loss, and at 4 % never a moving
+mirror more than 1.5 s old).
+
+### The mirrored world per joiner
+
+The host streams up to 64 people and 32 cars within 150 m of any player (as before). Each joiner
+gets only those near it (`src/mirror.rs`):
+
+| Ring | People | Cars | Rate |
+|---|---|---|---|
+| near | under 40 m | under 70 m | the link's mirror rate |
+| middle | 40 to 120 m | 70 to 150 m | a third of it |
+| far | beyond | beyond | none: out of the interest, removed on the joiner |
+
+What is due goes most relevant first (longest overdue, then nearest, cars before people at the
+same distance) until the joiner's byte budget is spent (`mirror_budget_kb`, 16 KB/s by default);
+what did not fit is more overdue next time, so nothing starves. The mirror rate is
+`mirror_rate_direct` (10 a second) on a direct link and `mirror_rate_relay` (5) on a relayed one,
+or a direct one that lost more than 3 % of its packets lately or whose round trip is over 250 ms
+(measured once a second from QUIC's own counts). `/players` shows each joiner's path, round trip,
+loss and world rate on the host.
+
+`/mpdebug` and the bot's log have a line per link: bytes a second out and in over the last second,
+split into player states, the world (mirror frames and acknowledgements) and the rest, as sealed
+frames and with an estimate of 48 bytes per frame for QUIC, UDP and IP.
+
+### Bandwidth, measured
+
+From the unit harness (`session::tests::bandwidth_report`, `party_traffic`): a party of 8, 20 s.
+"Town": the host and 3 joiners in one place, 4 joiners a kilometre away, 64 people (a quarter
+standing) and 32 cars (a fifth parked) over both places. "Crowd": all 8 within 10 m of one spot,
+every person and car moving within 35 m of it (the worst case). Sealed frame bytes a second per
+joiner, and about that plus 48 bytes a frame on the wire:
+
+| Case | Host to one joiner | of which players / world | Joiner to host |
+|---|---|---|---|
+| Protocol 5, any link, town or crowd | 56.2 KB/s (about 59.5 on the wire) | 12.8 / 43.4 | 2.6 KB/s (about 3.5) |
+| Protocol 6, direct, town | 7.9 to 9.6 KB/s (9.6 to 11.7) | 6.1 / 1.8 to 3.5 | 2.0 KB/s (3.2) |
+| Protocol 6, relayed, town | 7.4 to 8.4 KB/s (9.2 to 10.6) | 6.1 / 1.4 to 2.3 | 2.0 KB/s (3.2) |
+| Protocol 6, direct, crowd | 19.7 KB/s (22.4) | 6.1 / 13.6 | 2.0 KB/s (3.2) |
+| Protocol 6, relayed, crowd | 13.2 KB/s (15.3) | 6.1 / 7.1 | 2.0 KB/s (3.2) |
+
+The protocol 5 row going back is the joiner's 20 states a second of 128 sealed bytes; the harness
+counted each twice then (its clock ran ahead of the state timer), so it is given from the frame
+size. A crowd of 7 joiners stays within each joiner's world budget at 16, 6 and 4 KB/s, direct
+or relayed (`session::tests::seven_joiners_in_a_crowd_stay_within_the_budget`).
 
 ### The relays
 
@@ -128,6 +234,9 @@ relay_only=0         # 1: relay only, no IP socket at all (hides the IP from oth
 mdns=on              # mDNS on the LAN
 port=27015           # the host's UDP port (a free one is used if taken)
 lan_port=27016       # the LAN probe port
+mirror_rate_direct=10  # host: mirror samples a second near a joiner on a direct link (1 to 20)
+mirror_rate_relay=5    # host: the same on a relayed, lossy or slow link (1 to 20)
+mirror_budget_kb=16    # host: mirrored world per joiner, KB a second (2 to 200)
 ```
 
 With `relay=off`, `dns=off` and `dht=off`, the plugin runs in LAN / VPN only mode and says so.
@@ -249,7 +358,7 @@ What each party puts on shared infrastructure, from the code's rates (a party of
 
 | Service | Per party | 1,000 parties | What breaks first |
 |---|---|---|---|
-| Relay (n0's by default) | Only links that can't punch through: per relayed joiner about 60 KB/s from the host (states 13 KB/s, mirrored world 50 KB/s) and 3 KB/s back | If a fifth of links need the relay (a guess: CGNAT and symmetric NATs do): about 1,400 relayed joiners, 85 MB/s in and out | **This.** n0's public relays are free, rate limited per client and best effort. A host whose 7 joiners are all relayed pushes 420 KB/s through one relay connection, and is the first to stutter |
+| Relay (n0's by default) | Only links that can't punch through: per relayed joiner about 10 KB/s on the wire from the host in town (15 KB/s in a crowd; protocol 5: 60 KB/s) and 3 KB/s back | If a fifth of links need the relay (a guess: CGNAT and symmetric NATs do): about 1,400 relayed joiners, about 18 MB/s in and out in town, 26 MB/s if everyone stood in crowds (protocol 5: 85 MB/s) | **Still this, later.** n0's public relays are free, rate limited per client and best effort. A host whose 7 joiners are all relayed pushes about 70 KB/s through one relay connection in town and 110 KB/s in a crowd (protocol 5: 420 KB/s) |
 | n0 DNS (pkarr) | The host republishes its relay URL every 5 minutes (iroh's default) and when its relay changes; each join is one lookup. Joiners publish nothing | About 3 publishes a second | Not soon; n0 may still ask heavy users to run their own (`dns_server=`) |
 | Mainline DHT | The host puts its record about once an hour (iroh's default); each join is one lookup | About 0.3 puts a second, spread over millions of DHT nodes | Not soon. Every player with `dht=on` runs a small DHT client while in a world |
 | mDNS, LAN probe | Local network only | None | Nothing shared |

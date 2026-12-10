@@ -149,7 +149,7 @@ at 100 ms one way, 40 ms jitter and 4 % loss feed on quantised states and still 
 | t | 4 | host clock (ms) of the snapshot |
 | seq | 2 | the joiner's own frame number, for acknowledgements |
 | anchor | 3 x 2 | signed, 2 m units, near the joiner |
-| people mask, cars mask | 8 + 4 | a bit per stream id: the joiner's whole interest. A mirror not in it goes at once |
+| people mask, cars mask | 8 + 4 | a bit per stream id: the joiner's whole interest, sent or not. A mirror not in it goes at once |
 | count | 1 | up to 64 entities, filled to about 900 bytes |
 | per entity | 12 to 29 | see below |
 
@@ -174,8 +174,15 @@ mirror more than 1.5 s old).
 
 ### The mirrored world per joiner
 
-The host streams up to 64 people and 32 cars within 150 m of any player (as before). Each joiner
-gets only those near it (`src/mirror.rs`):
+The host streams up to 56 people and 28 cars within 150 m of any player (`src/world.rs`; the
+other 8 and 4 ids are for those that just dropped out). What it streams stays streamed: an
+entity already streamed ranks as if it were half as far and 10 m nearer, and stays to 160 m, so
+it gives its place only to a newcomer much nearer than it. Ids are kept 5 s after an entity drops
+out, then go to whoever waits, the id given up longest ago first. Round 26 showed why: the pick
+was the nearest 64 and 32 to any player afresh each snapshot, so as the bots walked, people at
+about 80 m and parked cars at about 40 m (the cut point on a car lot) dropped out and came back,
+an id came back after exactly its 2 s hold under another entity, and every joiner deleted and
+made about 230 entities a minute. Each joiner gets only those near it (`src/mirror.rs`):
 
 | Ring | People | Cars | Rate |
 |---|---|---|---|
@@ -184,7 +191,13 @@ gets only those near it (`src/mirror.rs`):
 | far | beyond | beyond | none: out of the interest, removed on the joiner |
 
 An entity already in the interest keeps its ring until it is 10 m past the edge, so one walking
-along an edge is not removed and made again on the joiner over and over.
+along an edge is not removed and made again on the joiner over and over. It leaves the interest
+only when a snapshot has it past that, or when snapshots have left it out for 3 s (the pick
+dropped it, a scan failed, the game took it away); meanwhile it is named in every frame and not
+sent. What left comes back within 12 s only into the near ring, so a car grazing the far edge is
+not made again. A joiner's game drops a mirror only when an interest leaves it out, or after 5 s
+of hearing nothing of it at all (1.5 s before, which 20 % loss of the keep frames could reach). A
+frame that arrives after a newer one does not take the newer interest back.
 
 What is due goes most relevant first (longest overdue, then nearest, cars before people at the
 same distance) until the joiner's byte budget is spent (`mirror_budget_kb`, 16 KB/s by default);
@@ -204,8 +217,14 @@ world 5/s`. They are for tests only.
 
 The bot with `BOT_MIRROR_LOG=1` logs each mirrored person or car appearing and being removed
 (id, kind, distance from the bot), and every 30 s and at the end how many appeared, were removed,
-and came back within 10 s of being removed (churn): a live round checks interest management by
-it.
+and came back within 10 s of being removed (churn), how many came back as another model under
+the same id (replaced), and the spawns and deletes a minute a joiner's game would do for them
+(it follows the game's rules, its 5 s timeout included): a live round checks interest
+management by it.
+
+`/mpdebug` has a mirror cost line since the last `/mpdebug`: on the host the natives a second of
+its snapshots and what the last one streamed, on a joiner the mirrored people and cars spawned
+and deleted a second and a minute.
 
 `/mpdebug` and the bot's log have a line per link: bytes a second out and in over the last second,
 split into player states, the world (mirror frames and acknowledgements) and the rest, as sealed
@@ -222,10 +241,31 @@ joiner, and about that plus 48 bytes a frame on the wire:
 | Case | Host to one joiner | of which players / world | Joiner to host |
 |---|---|---|---|
 | Protocol 5, any link, town or crowd | 56.2 KB/s (about 59.5 on the wire) | 12.8 / 43.4 | 2.6 KB/s (about 3.5) |
-| Protocol 6, direct, town | 7.9 to 9.6 KB/s (9.6 to 11.7) | 6.1 / 1.8 to 3.5 | 2.0 KB/s (3.2) |
-| Protocol 6, relayed, town | 7.4 to 8.4 KB/s (9.2 to 10.6) | 6.1 / 1.4 to 2.3 | 2.0 KB/s (3.2) |
+| Protocol 6, direct, town | 8.1 to 10.1 KB/s (9.8 to 12.2) | 6.1 / 2.0 to 4.0 | 2.0 KB/s (3.2) |
+| Protocol 6, relayed, town | 7.5 to 8.7 KB/s (9.3 to 10.8) | 6.1 / 1.4 to 2.7 | 2.0 KB/s (3.2) |
 | Protocol 6, direct, crowd | 19.7 KB/s (22.4) | 6.1 / 13.6 | 2.0 KB/s (3.2) |
 | Protocol 6, relayed, crowd | 13.2 KB/s (15.3) | 6.1 / 7.1 | 2.0 KB/s (3.2) |
+
+Measured again on mp9 (the round 26 churn fix) and on mp8 before it: the same bytes in every row
+(the town rows above were from an older build; mp8 and mp9 both give these). The harness feeds
+the town and the crowd with fixed ids, so it never had the churn. The churn harness
+(`session::tests::churn_run`, report: `churn_report`) puts the host's own pick in the loop, 60 s,
+mirror frames lost at 0, 4 and 20 %:
+
+| Case | Spawns / deletes a joiner a minute | Churn (all joiners) | Deletes of something that never left | World to a joiner |
+|---|---|---|---|---|
+| Lot of round 26, mp8 pick | 162 / 68 | 448 to 462 | 460 to 476 | 1.5 KB/s |
+| Lot of round 26, mp9 pick | 84 / 0 (the first minute's 84 are joining) | 0 | 0 | 1.2 KB/s |
+| Town, fixed ids, mp8 | 40.7 / 3.7 | 3 (cars grazing the far edge) | 0 | 2.9 KB/s |
+| Town, fixed ids, mp9 | 40.6 / 3.7 | 0 | 0 | 2.9 KB/s |
+| Crowd, fixed ids, both | 96 / 0 | 0 | 0 | 13.6 KB/s |
+
+"Lot": the host and joiner 1 stand, joiners 2 to 7 walk legs of 6 to 14 m as the bots did, 90
+people and 45 cars stand within 95 m (more than the host streams). The host's scan costs about
+2,000 natives a second there (the clock and weather, a heading and a velocity per entity, a
+driver per car, 10 snapshots a second), 2,231 with the mp8 pick that streamed 94 entities and
+1,990 now with 84; a joiner's game spawned and deleted 230 entities a minute before and none
+after joining now.
 
 The protocol 5 row going back is the joiner's 20 states a second of 128 sealed bytes; the harness
 counted each twice then (its clock ran ahead of the state timer), so it is given from the frame

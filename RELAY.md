@@ -105,7 +105,11 @@ and IP, a joiner whose link to the host is relayed costs, through the relay twic
 | The same over a month, each way | 230 TB | 48 TB | 67 TB |
 
 "Town": players spread over two places with ordinary people and traffic around them. "Crowd":
-everyone in one spot with every person and car moving near them. Plan for bandwidth, not CPU. A 1 vCPU VPS forwards a few hundred Mbit/s; several relays behind one list
+everyone in one spot with every person and car moving near them. Re-measured after the round 26
+churn fix (mp9): the same bytes to the byte, since the fix changes what the host picks and when
+an entity leaves, not how it is sent; where the host's own pick is in the loop (the lot of round
+26, more people and cars than it streams) the world to a joiner fell from 1.5 to 1.2 KB/s, as
+nothing is deleted and sent again in full. Plan for bandwidth, not CPU. A 1 vCPU VPS forwards a few hundred Mbit/s; several relays behind one list
 share the load, as each player picks the nearest. The DNS server's load is small (a publish per
 host every 5 minutes, a lookup per join).
 

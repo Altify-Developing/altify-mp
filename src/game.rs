@@ -309,6 +309,8 @@ pub struct Shared {
     pub list_until: Option<Instant>,
     /// Per peer: "direct 3 ms", "relay 40 ms" or "connecting".
     pub paths: BTreeMap<u8, String>,
+    /// /mpdebug: bytes a second per link and kind, a line each.
+    pub traffic: Vec<String>,
     to_delete: Vec<[u64; 2]>,
     /// place_entity results since the last /mpdebug: (ok, last error).
     pub placed: (u32, i32),
@@ -1619,6 +1621,7 @@ impl Worker {
                 (s, if p == "connecting" { p.to_string() } else { format!("{p} {} ms{lost}{world}", l.rtt_ms) })
             })
             .collect();
+        let traffic: Vec<String> = c.session().bandwidth().iter().map(|(slot, r)| r.line(*slot, paths.get(slot).map_or("connecting", String::as_str))).collect();
         for e in events {
             if let Event::Closed(why) = &e {
                 self.closed(h, why, role, now);
@@ -1639,6 +1642,7 @@ impl Worker {
         let Some(c) = self.client.as_mut() else { return };
         let in_vehicle = h.player().is_some_and(|p| p.vehicle != 0);
         let (own, snap, world) = with(|s| {
+            s.traffic = traffic;
             s.paths = paths;
             s.in_vehicle = in_vehicle;
             (s.own, if role == Role::Host { s.snapshot.take() } else { None }, s.world_now)
@@ -2429,6 +2433,9 @@ pub fn debug_text() -> String {
         let painted: Vec<String> = s.mirrors.values().filter(|m| m.vehicle && m.painted).map(|m| format!("{:08x}", m.paint)).collect();
         out.push_str(&format!("\n  seated drivers {seated}, painted cars {painted:?}"));
         out.push_str(&format!("\n  mirrors {} (peds live {}, vehicles live {}, failed {}) world from host {:?} applied {:?}", s.mirrors.len(), live(false), live(true), failed, s.world, s.world_applied));
+        for line in &s.traffic {
+            out.push_str(&format!("\n  bandwidth {line}"));
+        }
         out
     })
 }

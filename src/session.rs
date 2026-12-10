@@ -34,6 +34,70 @@ pub const HIT_RANGE: f32 = 1000.0;
 /// A car is asked for at most this far (m) from the player asking.
 pub const CAR_REACH: f32 = 30.0;
 
+/// What QUIC, UDP and IP add to a frame on the wire, about (bytes): for the estimate only.
+pub const WIRE_EXTRA: f32 = 48.0;
+
+/// Bytes a second on one link over the last second, by kind: player states, the mirrored world
+/// (frames and acknowledgements), everything else. Sealed frame bytes; `wire_*` adds an estimate
+/// of what QUIC, UDP and IP put around each frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rates {
+    pub out: [f32; 3],
+    pub inn: [f32; 3],
+    pub frames_out: f32,
+    pub frames_in: f32,
+}
+
+impl Rates {
+    pub fn out_total(&self) -> f32 {
+        self.out.iter().sum()
+    }
+    pub fn in_total(&self) -> f32 {
+        self.inn.iter().sum()
+    }
+    pub fn wire_out(&self) -> f32 {
+        self.out_total() + self.frames_out * WIRE_EXTRA
+    }
+    pub fn wire_in(&self) -> f32 {
+        self.in_total() + self.frames_in * WIRE_EXTRA
+    }
+    /// One line for /mpdebug and the bot's log.
+    pub fn line(&self, slot: u8, path: &str) -> String {
+        let k = |b: f32| b / 1000.0;
+        format!(
+            "#{slot} {path}: out {:.1} KB/s (player {:.1}, world {:.1}, other {:.1}; about {:.1} on the wire), in {:.1} KB/s (player {:.1}, world {:.1}, other {:.1}; about {:.1})",
+            k(self.out_total()),
+            k(self.out[0]),
+            k(self.out[1]),
+            k(self.out[2]),
+            k(self.wire_out()),
+            k(self.in_total()),
+            k(self.inn[0]),
+            k(self.inn[1]),
+            k(self.inn[2]),
+            k(self.wire_in())
+        )
+    }
+}
+
+/// Which count a message goes to: player states, the mirrored world, the rest.
+fn kind(msg: &Msg) -> usize {
+    match msg {
+        Msg::State(_) | Msg::States(_) => 0,
+        Msg::Mirror(_) | Msg::MirrorAck { .. } => 1,
+        _ => 2,
+    }
+}
+
+/// Bytes and frames counted per link since the last reading.
+#[derive(Debug, Default)]
+struct Counts {
+    out: [u64; 3],
+    inn: [u64; 3],
+    frames_out: u64,
+    frames_in: u64,
+}
+
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
 }
@@ -217,6 +281,10 @@ pub struct Session {
     /// Host: mirror rates and budget, and what the link says of each joiner.
     pub mirror: MirrorConfig,
     links: BTreeMap<u8, LinkInfo>,
+    /// Bytes per link and kind: counted since `counted_at`, and the rates of the last second.
+    counts: BTreeMap<u8, Counts>,
+    counted_at: Instant,
+    rates: BTreeMap<u8, Rates>,
     /// Joiner: the mirrored world between frames, and when we last acknowledged frames.
     inbound: Inbound,
     last_ack: Option<Instant>,
@@ -276,6 +344,9 @@ impl Session {
             views: BTreeMap::new(),
             mirror: MirrorConfig::default(),
             links: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            counted_at: now,
+            rates: BTreeMap::new(),
             inbound: Inbound::default(),
             last_ack: None,
         }
@@ -337,6 +408,7 @@ impl Session {
             return;
         }
         let rel = reliable(&msg);
+        let k = kind(&msg);
         let counter = if rel {
             self.counter += 1;
             self.counter
@@ -348,6 +420,14 @@ impl Session {
         let mut f = Vec::with_capacity(plain.len() + 64);
         f.push(to);
         f.extend_from_slice(&self.keys.seal(&plain));
+        // counted per link it goes down: a broadcast goes to every connection
+        let n = (f.len() - 1) as u64;
+        let to_whom: Vec<u8> = if to == BROADCAST { self.peers.keys().copied().collect() } else { vec![to] };
+        for s in to_whom {
+            let c = self.counts.entry(s).or_default();
+            c.out[k] += n;
+            c.frames_out += 1;
+        }
         self.out.push((rel, f));
     }
 
@@ -393,9 +473,14 @@ impl Session {
 
     /// Our latest state; the joiner sends it at once, the host batches it.
     pub fn set_state(&mut self, s: PlayerState) {
+        self.set_state_at(s, Instant::now());
+    }
+
+    /// `set_state` on a clock of the caller's (tests that run faster than real time).
+    pub fn set_state_at(&mut self, s: PlayerState, now: Instant) {
         self.own = Some(s);
         if self.role == Role::Joiner {
-            self.last_states = Instant::now();
+            self.last_states = now;
         }
         if self.role == Role::Joiner
             && self.ready
@@ -488,6 +573,17 @@ impl Session {
         self.links = links;
     }
 
+    /// Bytes a second per link over the last second (sealed frames, by kind).
+    pub fn bandwidth(&self) -> &BTreeMap<u8, Rates> {
+        &self.rates
+    }
+
+    fn count_in(&mut self, from: u8, k: usize, n: usize) {
+        let c = self.counts.entry(from).or_default();
+        c.inn[k] += n as u64;
+        c.frames_in += 1;
+    }
+
     /// The mirror rate a joiner gets now (samples a second near it).
     pub fn mirror_rate_of(&self, slot: u8) -> f32 {
         self.mirror.rate(self.links.get(&slot))
@@ -562,6 +658,20 @@ impl Session {
 
     /// Timers: hellos, join retries, state batches, timeouts.
     pub fn tick(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.counted_at).as_secs_f32();
+        if dt >= 1.0 {
+            self.counted_at = now;
+            let peers: Vec<u8> = self.peers.keys().copied().collect();
+            self.rates = peers
+                .into_iter()
+                .map(|s| {
+                    let c = self.counts.remove(&s).unwrap_or_default();
+                    let r = |v: u64| v as f32 / dt;
+                    (s, Rates { out: c.out.map(r), inn: c.inn.map(r), frames_out: r(c.frames_out), frames_in: r(c.frames_in) })
+                })
+                .collect();
+            self.counts.clear();
+        }
         if self.closed || self.me.is_none() {
             if !self.closed && now.duration_since(self.started) > self.timing.no_host {
                 self.close("could not reach a host with that pass");
@@ -698,12 +808,14 @@ impl Session {
         }
         let Some(plain) = self.keys.open(body) else {
             self.refused += 1;
+            self.count_in(from, 2, body.len());
             return;
         };
         let env = match decode_as(&plain, self.version) {
             Ok(e) => e,
             Err(Bad(why)) => {
                 self.refused += 1;
+                self.count_in(from, 2, body.len());
                 match version_of(&plain) {
                     Some(v) if v != self.version => self.other_version(from, v),
                     _ => {
@@ -715,6 +827,7 @@ impl Session {
                 return;
             }
         };
+        self.count_in(from, kind(&env.msg), body.len());
         let Some(p) = self.peers.get_mut(&from) else { return };
         // reliable and unreliable frames count separately: each must rise within its own space
         let (unrel, n) = (env.counter & UNRELIABLE != 0, env.counter & !UNRELIABLE);
@@ -1531,8 +1644,25 @@ mod tests {
 
     /// The party of the bandwidth numbers: the host and three joiners in one part of town, four
     /// joiners a kilometre away, 64 people (a quarter of them standing) and 32 cars (a fifth parked)
-    /// spread over both places. Where everything is at `secs`.
-    fn town(secs: f64) -> (Vec<[f32; 3]>, Vec<EntPed>, Vec<EntVeh>) {
+    /// spread over both places. Where everything is at `secs`. `dense`: the worst case instead,
+    /// everyone within 10 m of one spot and every person and car moving within 35 m of it.
+    fn town(secs: f64, dense: bool) -> (Vec<[f32; 3]>, Vec<EntPed>, Vec<EntVeh>) {
+        if dense {
+            let players = (0..PARTY_CAP).map(|i| [(i as f32 * 1.3).cos() * 8.0, (i as f32 * 1.3).sin() * 8.0, 30.0]).collect();
+            let peds = (0..MAX_PEDS)
+                .map(|i| {
+                    let (r, a) = (3.0 + (i * 37 % 30) as f32, (secs as f32) * 0.3 + i as f32);
+                    EntPed { id: i as u16, model: 0x1000 + i as u64, pos: [r * a.cos(), r * a.sin(), 30.0], heading: (a.to_degrees() + 90.0).rem_euclid(360.0), vel: [-0.3 * r * a.sin(), 0.3 * r * a.cos(), 0.0], mv: Move::Walk }
+                })
+                .collect();
+            let vehs = (0..MAX_VEHS)
+                .map(|j| {
+                    let (r, a) = (10.0 + (j % 25) as f32, (secs as f32) * 0.8 + j as f32);
+                    EntVeh { id: j as u16, model: 0x2000 + j as u64, pos: [r * a.cos(), r * a.sin(), 30.0], heading: (a.to_degrees() + 90.0).rem_euclid(360.0), vel: [-0.8 * r * a.sin(), 0.8 * r * a.cos(), 0.0], driver: NO_DRIVER, colour: [1, 0] }
+                })
+                .collect();
+            return (players, peds, vehs);
+        }
         let players = vec![[0.0, 0.0, 30.0], [5.0, 0.0, 30.0], [60.0, 20.0, 30.0], [-90.0, 40.0, 30.0], [1000.0, 0.0, 30.0], [1010.0, 5.0, 30.0], [960.0, -30.0, 30.0], [1080.0, 60.0, 30.0]];
         let around = |r: f32, a: f32, cx: f32| [cx + r * a.cos(), r * a.sin(), 30.0];
         let peds = (0..MAX_PEDS)
@@ -1568,12 +1698,13 @@ mod tests {
     /// What the host sends each joiner and hears back over `secs` of play in `town`, in bytes a
     /// second of sealed frames: per joiner (player states to it, mirrored world to it, everything
     /// from it). Mirror frames from the host are lost at `loss` (0..1).
-    fn party_traffic(secs: u64, loss: f64, links: &[LinkInfo]) -> (Vec<[f64; 3]>, Room) {
+    fn party_traffic(secs: u64, loss: f64, links: &[LinkInfo], dense: bool, budget: u32) -> (Vec<[f64; 3]>, Room) {
         let t = Instant::now();
         let mut s = vec![Session::new(keys(), Role::Host, "H", "jason", t)];
         s.extend((1..PARTY_CAP).map(|i| Session::new(keys(), Role::Joiner, &format!("J{i}"), "jason", t)));
         let mut room = Room::new(s, t);
         room.s[0].set_links(links.iter().enumerate().map(|(i, l)| (i as u8 + 1, *l)).collect());
+        room.s[0].mirror.budget = budget;
         room.pump(t);
         let k = keys();
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
@@ -1581,9 +1712,9 @@ mod tests {
         let steps = secs * 20;
         for step in 0..steps {
             let now = t + Duration::from_millis(50 * step);
-            let (players, peds, vehs) = town(step as f64 * 0.05);
+            let (players, peds, vehs) = town(step as f64 * 0.05, dense);
             for (i, p) in players.iter().enumerate() {
-                room.s[i].set_state(PlayerState { pos: *p, t: (step * 50) as u32, health: 200, outfit: 7, ..PlayerState::default() });
+                room.s[i].set_state_at(PlayerState { pos: *p, t: (step * 50) as u32, health: 200, outfit: 7, ..PlayerState::default() }, now);
             }
             if step % 2 == 0 {
                 room.s[0].send_entities((step * 50) as u32, &peds, &vehs);
@@ -1633,9 +1764,41 @@ mod tests {
     #[test]
     #[ignore]
     fn bandwidth_report() {
-        let (per, _) = party_traffic(20, 0.0, &[]);
-        for (j, p) in per.iter().enumerate().skip(1) {
-            println!("joiner {j}: host to it {:.0} B/s (player {:.0}, mirror {:.0}), from it {:.0} B/s", p[0] + p[1], p[0], p[1], p[2]);
+        let direct = LinkInfo { relay: false, rtt_ms: 30, loss: 0.0 };
+        let relay = LinkInfo { relay: true, rtt_ms: 90, loss: 0.0 };
+        for (what, link, dense) in [("town, direct", direct, false), ("town, relayed", relay, false), ("crowd, direct", direct, true), ("crowd, relayed", relay, true)] {
+            let (per, room) = party_traffic(20, 0.0, &[link; PARTY_CAP - 1], dense, crate::mirror::BUDGET);
+            println!("{what}:");
+            for (j, p) in per.iter().enumerate().skip(1) {
+                println!("  joiner {j}: host to it {:.0} B/s (player {:.0}, mirror {:.0}), from it {:.0} B/s", p[0] + p[1], p[0], p[1], p[2]);
+            }
+            for (slot, r) in room.s[0].bandwidth() {
+                println!("  {}", r.line(*slot, if link.relay { "relay" } else { "direct" }));
+            }
+        }
+    }
+
+    /// The load case: seven joiners in one crowd, every person and car moving near all of them.
+    /// Each joiner's mirrored world stays within its budget, relayed or not, and what the host
+    /// counts per link (for /mpdebug) is what went out.
+    #[test]
+    fn seven_joiners_in_a_crowd_stay_within_the_budget() {
+        let direct = LinkInfo { relay: false, rtt_ms: 30, loss: 0.0 };
+        let relay = LinkInfo { relay: true, rtt_ms: 90, loss: 0.0 };
+        for (link, budget) in [(direct, crate::mirror::BUDGET), (relay, crate::mirror::BUDGET), (direct, 6_000), (relay, 4_000)] {
+            let (per, room) = party_traffic(12, 0.0, &[link; PARTY_CAP - 1], true, budget);
+            for (j, p) in per.iter().enumerate().skip(1) {
+                assert!(p[1] <= f64::from(budget) * 1.02, "joiner {j} {link:?} budget {budget}: mirror {:.0} B/s", p[1]);
+                // the whole of it, states of eight players included: under 20 KB/s a joiner
+                assert!(p[0] + p[1] < 20_000.0, "joiner {j}: {p:?}");
+                let r = room.s[0].bandwidth()[&(j as u8)];
+                assert!((f64::from(r.out[0]) - p[0]).abs() < p[0] * 0.1, "joiner {j}: counted {r:?}, sent {p:?}");
+                assert!(r.out[1] > 0.0 && f64::from(r.out[1]) <= f64::from(budget) * 1.3, "{r:?}");
+                assert!(r.inn[0] > 0.0 && r.inn[1] > 0.0, "states and acknowledgements came back: {r:?}");
+                assert!(r.line(j as u8, "relay").contains("world"));
+            }
+            let total: f64 = per.iter().skip(1).map(|p| p[0] + p[1]).sum();
+            eprintln!("crowd of 7 joiners, {} link, budget {budget}: host sends {total:.0} B/s in all", if link.relay { "relayed" } else { "direct" });
         }
     }
 
@@ -1643,9 +1806,9 @@ mod tests {
     fn relayed_and_poor_links_get_the_world_less_often() {
         let direct = LinkInfo { relay: false, rtt_ms: 30, loss: 0.0 };
         let relay = LinkInfo { relay: true, rtt_ms: 90, loss: 0.0 };
-        let (d, _) = party_traffic(10, 0.0, &[direct; PARTY_CAP - 1]);
-        let (r, _) = party_traffic(10, 0.0, &[relay; PARTY_CAP - 1]);
-        let (poor, room) = party_traffic(10, 0.0, &[LinkInfo { loss: 6.0, ..direct }, LinkInfo { rtt_ms: 400, ..direct }, direct, direct, direct, direct, direct]);
+        let (d, _) = party_traffic(10, 0.0, &[direct; PARTY_CAP - 1], false, crate::mirror::BUDGET);
+        let (r, _) = party_traffic(10, 0.0, &[relay; PARTY_CAP - 1], false, crate::mirror::BUDGET);
+        let (poor, room) = party_traffic(10, 0.0, &[LinkInfo { loss: 6.0, ..direct }, LinkInfo { rtt_ms: 400, ..direct }, direct, direct, direct, direct, direct], false, crate::mirror::BUDGET);
         for j in 1..PARTY_CAP {
             assert!(r[j][1] < d[j][1] * 0.75, "joiner {j}: relayed {:.0} B/s, direct {:.0} B/s", r[j][1], d[j][1]);
             assert_eq!(r[j][0], d[j][0], "player states are not touched");
@@ -1657,15 +1820,15 @@ mod tests {
 
     #[test]
     fn each_joiner_gets_only_its_interest_and_hears_what_left_it() {
-        let (per, mut room) = party_traffic(4, 0.0, &[]);
-        let (players, peds, vehs) = town(3.95);
+        let (per, mut room) = party_traffic(4, 0.0, &[], false, crate::mirror::BUDGET);
+        let (players, peds, vehs) = town(3.95, false);
         let mut last = Vec::new();
         for j in 1..PARTY_CAP {
             let ev = room.s[j].take_events();
             let near = |pos: [f32; 3], far: f32| dist(players[j], pos) < far;
             for e in &ev {
                 match e {
-                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0).1[usize::from(p.id)].pos) < crate::mirror::PED_FAR + 15.0), "joiner {j}: {v:?}"),
+                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0, false).1[usize::from(p.id)].pos) < crate::mirror::PED_FAR + 15.0), "joiner {j}: {v:?}"),
                     Event::Vehs(_, v) => assert!(v.iter().all(|p| dist(players[j], p.pos) < crate::mirror::VEH_FAR)),
                     _ => {}
                 }

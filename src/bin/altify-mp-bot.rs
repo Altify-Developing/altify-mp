@@ -330,6 +330,9 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
         if now.duration_since(last_ents) >= Duration::from_secs(30) && (k <= 1) {
             last_ents = now;
             log(&o.name, t0, &format!("path {:?} rtt {:?} ms", c.paths(), c.rtts()));
+            for (slot, r) in c.session().bandwidth() {
+                log(&o.name, t0, &format!("bandwidth {}", r.line(*slot, c.paths().get(slot).copied().unwrap_or("connecting"))));
+            }
             log(&o.name, t0, &format!("host world: {} ped ids, {} vehicle ids seen ({} with a driver, {} with a paint {:x?}), sample vehicle {veh_model:016x}", peds.len(), vehs.len(), drivers.len(), paints.len(), paints.values().take(3).collect::<Vec<_>>()));
         }
         let Some(at) = joined_at else {
@@ -538,6 +541,11 @@ fn host(o: Opts, t0: Instant) {
         }
         if now.duration_since(last_world) >= Duration::from_secs(1) {
             last_world = now;
+            if t as u64 % 10 == 0 {
+                for (slot, r) in c.session().bandwidth() {
+                    log(&o.name, t0, &format!("bandwidth {}", r.line(*slot, c.paths().get(slot).copied().unwrap_or("connecting"))));
+                }
+            }
             // a game hour every 30 s, the weather every 2 minutes
             let mins = (t * 2.0) as u32 + 12 * 60;
             c.send_world(((mins / 60) % 24) as u8, (mins % 60) as u8, 0, weathers[(t as usize / 120) % weathers.len()]);

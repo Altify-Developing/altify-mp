@@ -71,7 +71,8 @@ DHT make up most of that size.
 - Limits: a joiner that stops reading its reliable lane (1,024 frames waiting) is dropped; frames
   from one joiner beyond 300 a second are discarded before they reach the session; at most 32
   connections may be waiting to say hello.
-- **Versions:** the protocol version is in every sealed frame. A frame of another version is
+- **Versions:** the protocol version (4 now: a state says whether its player is in the air) is
+  in every sealed frame. A frame of another version is
   never parsed; the joiner is told "version mismatch" with both numbers and who must update, and
   the host is told once that someone with another version tried to join.
 

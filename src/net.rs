@@ -38,7 +38,11 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, ch
 pub const ALPN: &[u8] = b"altify-mp/1";
 pub const DEFAULT_PORT: u16 = 27015;
 const MAX_FRAME: usize = 8192;
-const MAX_JOINERS: u8 = crate::proto::PARTY_CAP as u8 - 1;
+/// Connections the host holds at once: more than a party has places. Who is in the party is
+/// the session's business (it refuses a join when the party is full). With exactly as many
+/// connections as places, a player dialing while another was on the way out (its connection
+/// not closed yet) was told "the party is full".
+const MAX_JOINERS: u8 = crate::proto::MAX_PLAYERS as u8 - 1;
 /// The joiner's first frame: a QUIC stream reaches the other side only once data is written.
 const HELLO: &[u8] = b"altify-mp hello";
 /// Reliable frames waiting for one joiner: more than this and it is not reading (dropped).
@@ -50,6 +54,9 @@ const PEER_RATE: f64 = 300.0;
 const PEER_BURST: f64 = 600.0;
 /// Connections that have not said hello yet, at most.
 const MAX_PENDING: usize = 32;
+/// A joiner's write to the host that makes no progress for this long ends the connection: the
+/// host has stopped reading, and waiting on would stall everything else on the link behind it.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 /// A bad network on purpose, for tests: every frame this link sends or receives is held for
 /// `lag_ms` (plus up to `jitter_ms`), and `loss` percent are lost. A lost datagram is gone; a
@@ -581,18 +588,21 @@ async fn host_conn(conn: Connection, mut send: SendStream, recv: RecvStream, out
                     o.reliable(vec![CONTROL, C_PRESENT, slot]);
                 }
                 w.insert(slot, me);
+                // told under the lock, as the others are: whoever had this slot before was
+                // reported gone under the same lock (below), so "gone" never comes after
+                // "present" for a slot that was taken again
+                let _ = out.send((true, vec![CONTROL, C_PRESENT, slot]));
                 Some(slot)
             }
         }
     };
     let Some(slot) = slot else {
-        let _ = write_frame(&mut send, &[CONTROL, C_FULL, 0]).await;
+        let _ = tokio::time::timeout(WRITE_LIMIT, write_frame(&mut send, &[CONTROL, C_FULL, 0])).await;
         let _ = send.finish();
         tokio::time::sleep(Duration::from_millis(300)).await;
         conn.close(1u32.into(), b"full");
         return;
     };
-    let _ = out.send((true, vec![CONTROL, C_PRESENT, slot]));
     lock(&paths).insert(slot, path_of(&conn));
     let mut writer = tokio::spawn(async move {
         while let Some(f) = wrx.recv().await {
@@ -634,15 +644,18 @@ async fn host_conn(conn: Connection, mut send: SendStream, recv: RecvStream, out
     writer.abort();
     read_task.abort();
     lock(&paths).remove(&slot);
-    let others: Vec<Writer> = {
+    {
+        // the slot is given back and reported gone in one step. Were it reported after the lock
+        // is let go, a connection that takes the slot in between would be reported present
+        // first and gone second: the session and the other joiners would forget the newcomer,
+        // and its join would never be answered.
         let mut w = lock(&writers);
         w.remove(&slot);
-        w.values().cloned().collect()
-    };
-    for o in others {
-        o.reliable(vec![CONTROL, C_GONE, slot]);
+        for o in w.values() {
+            o.reliable(vec![CONTROL, C_GONE, slot]);
+        }
+        let _ = out.send((true, vec![CONTROL, C_GONE, slot]));
     }
-    let _ = out.send((true, vec![CONTROL, C_GONE, slot]));
     conn.close(0u32.into(), b"bye");
 }
 
@@ -651,7 +664,7 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inb
         let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     };
-    if !write_frame(&mut send, HELLO).await {
+    if !tokio::time::timeout(WRITE_LIMIT, write_frame(&mut send, HELLO)).await.unwrap_or(false) {
         let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     }
@@ -682,7 +695,20 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inb
             c = cmd.recv() => match c {
                 // to the host: the payload only
                 Some(Cmd::Send(reliable, f)) => {
-                    if f.len() > 1 && (reliable || !datagram(&conn, &f[1..])) && !write_frame(&mut send, &f[1..]).await { break; }
+                    if f.len() > 1 && (reliable || !datagram(&conn, &f[1..])) {
+                        // with a limit: nothing is read from the host while this waits
+                        match tokio::time::timeout(WRITE_LIMIT, write_frame(&mut send, &f[1..])).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let _ = out.send((true, gone(&conn)));
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = out.send((true, close_frame("the host went quiet (it stopped reading)")));
+                                break;
+                            }
+                        }
+                    }
                 }
                 Some(Cmd::Drop(_)) => {}
                 None => break,
@@ -715,6 +741,47 @@ mod tests {
         assert!(relay_mode(&c).is_err());
         assert!(NetConfig::local_only().lan_only());
         assert!(NetConfig::local_only().loopback && !NetConfig::default().loopback, "tests and bots never listen on the network");
+    }
+
+    /// A host that takes the connection and the hello and then reads nothing: the joiner's
+    /// writes stop at the flow control limit. The link gives up after WRITE_LIMIT with a reason,
+    /// and goes on reporting to its owner meanwhile.
+    #[test]
+    fn a_host_that_stops_reading_ends_the_link_with_a_reason() {
+        let keys = Keys::derive("deaf host pass 1").unwrap();
+        let cfg = NetConfig::local_only();
+        let rt = runtime().unwrap();
+        let ep = rt.block_on(bind(&cfg, SecretKey::from_bytes(&keys.host_secret()), true)).unwrap();
+        let port = port_of(&ep);
+        let deaf = ep.clone();
+        rt.spawn(async move {
+            let Some(inc) = deaf.accept().await else { return };
+            let Ok(conn) = inc.await else { return };
+            let Ok((_send, mut recv)) = conn.accept_bi().await else { return };
+            let _ = read_frame(&mut recv).await;
+            // everything stays open, nothing more is read
+            std::future::pending::<()>().await;
+        });
+        let mut jc = cfg.clone();
+        jc.direct = vec![SocketAddr::from(([127, 0, 0, 1], port))];
+        let link = Link::join(&keys, &jc).unwrap();
+        let frame = vec![7u8; 8000];
+        let (t0, mut sent, mut why) = (Instant::now(), 0, None);
+        while why.is_none() && t0.elapsed() < Duration::from_secs(40) {
+            // up to 32 MB: far more than goes through unread
+            if sent < 4000 {
+                (0..20).for_each(|_| link.send(true, frame.clone()));
+                sent += 20;
+            }
+            why = link.poll().iter().find_map(|f| closed_reason(f));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(why.as_deref(), Some("the host went quiet (it stopped reading)"), "after {:?}, {sent} frames", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(25), "{:?}", t0.elapsed());
+        let t1 = Instant::now();
+        link.close();
+        assert!(t1.elapsed() < Duration::from_secs(5), "closing is bounded: {:?}", t1.elapsed());
+        rt.shutdown_timeout(Duration::from_secs(1));
     }
 
     fn sim(cfg: Sim) -> SimState {

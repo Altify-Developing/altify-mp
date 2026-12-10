@@ -8,7 +8,10 @@
 pub const MAGIC: [u8; 2] = *b"AM";
 /// 3: a sender clock in every state and entity frame, movement frames may travel unreliably
 /// (their own counter space), and a version mismatch is told apart from a broken frame.
-pub const VERSION: u8 = 3;
+/// 4: a state says whether its player is in the air (the top bit of the move byte).
+pub const VERSION: u8 = 4;
+/// The bit of a state's move byte that says "in the air".
+const AIR: u8 = 0x80;
 /// Counters of frames sent unreliably (states, the mirrored world) have this bit set: they are
 /// checked against their own last counter, so a late or lost datagram never blocks the reliable
 /// messages, and the other way round.
@@ -76,6 +79,10 @@ pub struct PlayerState {
     pub heading: f32,
     pub vel: [f32; 3],
     pub mv: Move,
+    /// On foot and off the ground (a jump, a fall, a climb, flying). When this is not set the
+    /// player stands on ground, so a puppet of it stands on the ground of the world it is in and
+    /// the height in `pos` is not forced on it.
+    pub air: bool,
     /// joaat of the action or scenario playing, 0 for none.
     pub anim: u32,
     pub health: u16,
@@ -234,7 +241,7 @@ impl W {
         self.v3(s.pos);
         self.f32(s.heading);
         self.v3(s.vel);
-        self.u8(s.mv as u8);
+        self.u8(s.mv as u8 | if s.air { AIR } else { 0 });
         self.u32(s.anim);
         self.u16(s.health);
         self.u32(s.weapon);
@@ -255,9 +262,15 @@ impl W {
 }
 
 pub fn encode(e: &Envelope) -> Vec<u8> {
+    encode_as(e, VERSION)
+}
+
+/// `encode` under another version number (a session that plays a player with another build, for
+/// the version mismatch tests; the body is ours whatever the number says).
+pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
     let mut w = W::default();
     w.0.extend_from_slice(&MAGIC);
-    w.u8(VERSION);
+    w.u8(version);
     w.u32(e.session);
     w.u64(e.counter);
     match &e.msg {
@@ -499,7 +512,8 @@ impl<'a> R<'a> {
         self.str(MAX_MODEL, Text::Ident, false)
     }
     fn state(&mut self) -> Result<PlayerState, Bad> {
-        Ok(PlayerState { pos: self.v3(WORLD)?, heading: self.heading()?, vel: self.v3(MAX_SPEED)?, mv: self.mv()?, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()?, outfit: self.u32()?, ride: self.u16()?, seat: {
+        let (pos, heading, vel, m) = (self.v3(WORLD)?, self.heading()?, self.v3(MAX_SPEED)?, self.u8()?);
+        Ok(PlayerState { pos, heading, vel, mv: Move::from_u8(m & !AIR).ok_or(Bad("move"))?, air: m & AIR != 0, anim: self.u32()?, health: self.u16()?, weapon: self.u32()?, vehicle: self.u64()?, outfit: self.u32()?, ride: self.u16()?, seat: {
             let s = self.u8()? as i8;
             if (-1..=8).contains(&s) { s } else { return Err(Bad("seat")) }
         }, aim: {
@@ -517,6 +531,11 @@ impl<'a> R<'a> {
 }
 
 pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
+    decode_as(b, VERSION)
+}
+
+/// `decode` for a session that runs `version` (see `encode_as`).
+pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
     if b.len() > MAX_PLAIN {
         return Err(Bad("too big"));
     }
@@ -524,7 +543,7 @@ pub fn decode(b: &[u8]) -> Result<Envelope, Bad> {
     if r.take(2)? != MAGIC {
         return Err(Bad("magic"));
     }
-    if r.u8()? != VERSION {
+    if r.u8()? != version {
         return Err(Bad("version"));
     }
     let (session, counter) = (r.u32()?, r.u64()?);
@@ -594,7 +613,7 @@ mod tests {
     use super::*;
 
     fn st() -> PlayerState {
-        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0, aim: 2, aim_at: [4.0, 5.0, 31.0], shots: 200, t: 123_456 }
+        PlayerState { pos: [1.0, -2.5, 30.0], heading: 90.0, vel: [0.5, 0.0, 0.0], mv: Move::Walk, air: true, anim: 7, health: 200, weapon: 0xdead_beef, vehicle: 0, outfit: 0x1234_5678, ride: 3, seat: 0, aim: 2, aim_at: [4.0, 5.0, 31.0], shots: 200, t: 123_456 }
     }
 
     fn all() -> Vec<Msg> {
@@ -665,6 +684,10 @@ mod tests {
         assert_eq!(with(Msg::State(st()), |b| b[H + 1..H + 5].copy_from_slice(&1e9f32.to_le_bytes())), Err(Bad("float")));
         // move state byte is after pos, heading, vel
         assert_eq!(with(Msg::State(st()), |b| b[H + 1 + 28] = 6), Err(Bad("move")));
+        assert_eq!(with(Msg::State(st()), |b| b[H + 1 + 28] = 0x86), Err(Bad("move")), "in the air, and no such move");
+        // the same byte carries "in the air" in its top bit
+        let grounded = with(Msg::State(st()), |b| b[H + 1 + 28] &= 0x7f).unwrap();
+        assert_eq!(grounded.msg, Msg::State(PlayerState { air: false, ..st() }));
         assert_eq!(with(Msg::World { hour: 1, minute: 2, second: 3, weather: 0 }, |b| b[H + 1] = 24), Err(Bad("clock")));
         assert_eq!(with(Msg::States(vec![]), |b| b[H + 1] = 17), Err(Bad("count")));
         assert_eq!(with(Msg::Peds(0, vec![]), |b| b[H + 5] = 33), Err(Bad("count")));

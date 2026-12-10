@@ -761,3 +761,94 @@ Round end (23:16): game closed unsaved (nosave on, saves blocked), settings.ini 
 (23:11 to 23:15) checked the launch tool with the minimize watch and the trainer's `perf` after a load. Installed: core =
 worldsmith `083395b`, `altify_mp.dll` = main (`f355ac2` code). Backups: mods-custom\worldsmith_core.dll.bak-9ffc8b9 and
 F:\gta6-work\altify_mp.dll.bak-48ee856. Plugin tests: 53 unit, 6 loopback, all pass.
+## 2026-12-09, offline work on branch `mp4` (no game run)
+
+Branch `mp4` from `f355ac2`, not merged, not installed. Tests: 64 unit and 8 loopback, all on 127.0.0.1.
+**Protocol 4**: every player of a party needs this build. The bot kept aside as `round14\altify-mp-bot-v4.exe`
+no longer mismatches; a mismatching bot is not needed any more (the loopback test below plays one).
+
+### Height snaps on slopes
+
+Cause (`steer`, game.rs): a puppet more than 4 m above or below the height its player reported was put on the
+spot, whatever its distance. A puppet on foot is walked by the game and stands on the ground of this world, so on
+a slope a puppet a few metres behind is rightly lower or higher, and with the round 14 bots (a flat plane over a
+slope) the two heights never agreed. The spot it was put on was the player's own height, so it fell or sank and
+snapped again.
+
+Now height is handled apart from distance (`plan`, game.rs, pure and tested; `steer` only carries it out):
+
+- A grounded player's puppet keeps the ground of our world. The reported height is not forced on it.
+- States carry "in the air" (`IS_ENTITY_IN_AIR`, the top bit of the move byte). A player in the air more than
+  1.5 m above or below its puppet has the puppet carried along the track, all axes blended (0.3 s, the part the
+  track's own velocity leaves at most 20 m/s), until it is on ground again. A jump is left to the puppet.
+- A grounded player's puppet that stays more than 2.5 m off for 1 s and is within 2.5 m of its spot may be on
+  another floor: only when our world has ground at the player's height under the puppet (`ground_z`) is it brought
+  there, at most 12 m/s. With no such ground it is left alone.
+- A height error alone is a snap only past 30 m (under the map, a teleport). A snapped puppet of a grounded player
+  is stood on our ground at that spot when there is some within 6 m below or 8 m above the reported height.
+- `Track::at` no longer travels the line between two samples that are a teleport apart (10 m plus 200 m/s): one
+  teleport was up to 6 snaps along the way, now 1.
+- Vehicles (`Smooth`): distance over the ground and height are judged apart, each against the 15 m limit.
+- `/mpdebug` shows `height blends`; `snap_log=1` logs them too. Bot: `BOT_FLY=height,period`.
+
+Simulated (a walker that strolls, runs and stands, 0 to 4.5 m/s, 120 s, 8 seeds, 100 ms one way, 40 ms jitter,
+4 % loss; the puppet a simulated body that walks to where it is sent and stands on its ground):
+
+| case | snaps | puppet put anywhere | the 4 m rule would have fired |
+|---|---|---|---|
+| the same hillside in both worlds (slopes to 70 %) | 0 | never | 0 ticks |
+| round 14: a flat plane against a slope 4.5 m up and down | 0 | never | over 1,000 ticks |
+| a 1.2 m hop every 3 s | 0 | never | |
+| 10 s off the ground to 8 m, every 20 s | 0 | carried once per flight, no step over 15 cm a tick | |
+| the puppet a floor below (3.5 m) | 0 | brought up after the 1 s wait, at most 12 cm a tick | |
+| a 300 m teleport | 1 | on our ground there | |
+
+### Version mismatch, end to end (loopback)
+
+`another_version_is_told_on_both_sides_and_takes_no_place`: a joiner one protocol number above and one below, each
+staying connected after it was told. The joiner gets its one message with both numbers and who has to update
+within 6 s, the host one notice per try, nobody joins or leaves, the third player sees nothing, the party then
+fills to 8 with players of our version and they chat. **Found:** the joiner's connection kept one of the host's 7
+connection places for as long as it stayed. Fixed: the host closes a connection that sent another version.
+
+### Things that could hang a join or a leave (session.rs, net.rs)
+
+1. **A place given back was reported gone after its next holder was reported present** (`host_conn`, net.rs): the
+   slot was freed under the lock and "gone" was sent after it. A connection that took the slot in between was
+   forgotten by the session and by the other joiners: its join was never answered (30 s, then "no host answered")
+   and nobody saw it. Now freed and reported in one step, and "present" under the same lock.
+2. **As many connections as party places.** A player dialing while others were on the way out was told "the party
+   is full (8 players)" by the link (found by the new test `places_change_hands_without_losing_a_newcomer`, 1 of 5
+   newcomers in most runs). The link now holds 15 connections; who is in the party is the session's business, and
+   it says the same words when the party really is full.
+3. **Connections that never join** held a place for ever (the session's silence rule covers only players in the
+   party): a build of another version, a client that said hello and nothing else, a player that left the party
+   and kept the connection. Seven of them and nobody could join. The host now closes a connection that is not in
+   the party 20 s after it came or left (`join_within`), and one of another version at once.
+4. **A joiner's write to the host had no time limit** and ran inside the loop that also reads (`joiner_conn`): a
+   host that stopped reading stalled everything on that link, and a failed write ended the link without a word to
+   the session (it waited out 8 or 30 s and named the wrong cause). Now 5 s, with a reason; test with a host that
+   takes the hello and reads nothing more.
+
+Read and found bounded: binding (10 s), dialing (25 s), the hello (15 s), no host (30 s), silence (8 s), the LAN
+probe (2 s), closing (about 3 s), the responder thread (100 ms). No lock is held across an await. Not changed: the
+inbox between the link and the session has no limit while the worker does not poll (memory, not a hang).
+
+### The crash with 7 story puppets
+
+Static analysis in `F:\gta6-work\mp-7jason-analysis.md`. The crash address (`larp-image+0x3bf4`) is the game's own
+free trapping on a pointer that none of its heaps owns: a bad free, not a full table. The game treats every ped
+with Jason's or Lucia's model as a lead in 99 functions, by model alone (talk between leads among them), but no
+table that 7 leads overflow was found. Cause still open; the plan there starts with logging the freed pointer and
+the stack at that address.
+
+### Live checks wanted
+
+1. Slope: the round 14 soak at the same spot (-7333, 1791) with `snap_log=1`: snaps per puppet against 295 to 573,
+   and no `dz` snaps at all.
+2. Does a puppet keep walking while it is brought to another floor, and after it was carried (a bot with
+   `BOT_FLY=6,20`)? `place_entity` on a walking ped was only ever used for snaps.
+3. `IS_ENTITY_IN_AIR` on the player: false while walking, running down stairs and swimming, true in a jump, a
+   fall and the trainer's flight.
+4. The height of a standing ped over its ground (taken as 1.0 m).
+5. Getting out of a car: the person puppet (it waits 40 m under the car) is on the spot at once.

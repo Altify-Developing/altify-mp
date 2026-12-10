@@ -13,6 +13,7 @@
 //                      (BOT_EMOTE=<action> plays an action now and then)
 //                      stand: stands 3 m from the host (BOT_EMOTES=a,b,c plays them in turn,
 //                      BOT_AIM=dx,dy,dz aims, BOT_FIRE=1 fires, BOT_RIDE_CYCLE=N gets in and out)
+//                      any script: BOT_FLY=height,period leaves the ground half of every period
 //   --secs N           stop after N seconds (default 600)
 //   --local            relay and internet lookups off (LAN / loopback only)
 //   --port P           host: the UDP port (default 27015)
@@ -355,7 +356,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 let lane = if k % 2 == 1 { 1.2 } else { -1.2 };
                 let pos = [cn[0] + x, cn[1] + lane, cn[2]];
                 let vel = [1.5 * dir, 0.0, 0.0];
-                c.set_state(aimed(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
+                c.set_state(aimed(PlayerState { pos, heading: heading_of(vel), vel, mv: Move::Walk, air: false, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -368,7 +369,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 if wave && !emote.is_empty() {
                     let _ = c.set_anim(&emote);
                 }
-                c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: if dead { 0 } else { 200 }, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
+                c.set_state(aimed(PlayerState { pos, heading, vel, mv, air: false, anim: 0, health: if dead { 0 } else { 200 }, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
                 // BOT_HIT=<amount>: hits the host's player every 5 s (damage tests)
                 if let Some(a) = std::env::var("BOT_HIT").ok().and_then(|v| v.parse::<u16>().ok())
                     && now.duration_since(last_hit) >= Duration::from_secs(5)
@@ -410,7 +411,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                 let _ = c.set_anim(&name);
                 log(&o.name, t0, &format!("emote {name}"));
             }
-            c.set_state(aimed(PlayerState { pos, heading, vel, mv, anim: 0, health: 200, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
+            c.set_state(aimed(PlayerState { pos, heading, vel, mv, air: false, anim: 0, health: 200, weapon: bot_weapon(), vehicle: o.drive, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
         }
         if matches!(o.script.as_str(), "chatty" | "all") && now.duration_since(last_chat) >= Duration::from_secs(15) {
             last_chat = now;
@@ -481,7 +482,7 @@ fn host(o: Opts, t0: Instant) {
                 last_state = now;
                 let a = t * 0.3;
                 let vel = [-1.5 * a.sin(), 1.5 * a.cos(), 0.0];
-                c.set_state(aimed(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
+                c.set_state(aimed(PlayerState { pos: [org[0] + 5.0 * a.cos(), org[1] + 5.0 * a.sin(), org[2]], heading: heading_of(vel), vel, mv: Move::Walk, air: false, anim: 0, health: 200, weapon: bot_weapon(), vehicle: 0, outfit: bot_outfit(), ride: bot_ride().0, seat: bot_ride().1, aim: 0, aim_at: [0.0; 3], shots: 0, t: clock() }));
             }
             if now.duration_since(last_ents) >= Duration::from_millis(100) {
                 last_ents = now;
@@ -547,7 +548,25 @@ fn since_start() -> f32 {
 
 /// BOT_AIM=dx,dy,dz: the bot aims at that point next to it (aiming tests); BOT_FIRE=1 fires for
 /// 1.5 s of every 4 s while aiming.
-fn aimed(mut s: PlayerState) -> PlayerState {
+fn aimed(s: PlayerState) -> PlayerState {
+    aim_of(fly(s))
+}
+
+/// BOT_FLY=height,period: the bot leaves the ground for the second half of every period (s), up
+/// to that height (m) and down again, and says it is in the air meanwhile (height blend tests).
+fn fly(mut s: PlayerState) -> PlayerState {
+    let Some(d) = std::env::var("BOT_FLY").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|d| d.len() == 2 && d[1] > 0.5) else { return s };
+    let phase = since_start() % d[1] / d[1];
+    if phase >= 0.5 {
+        let a = (phase - 0.5) * 2.0 * std::f32::consts::PI;
+        s.pos[2] += d[0] * a.sin();
+        s.vel[2] = d[0] * a.cos() * 2.0 * std::f32::consts::PI / d[1];
+        s.air = true;
+    }
+    s
+}
+
+fn aim_of(mut s: PlayerState) -> PlayerState {
     let Some(d) = std::env::var("BOT_AIM").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>()).filter(|d| d.len() == 3) else { return s };
     let firing = std::env::var("BOT_FIRE").is_ok() && since_start() % 4.0 < 1.5;
     s.aim = if firing { 2 } else { 1 };

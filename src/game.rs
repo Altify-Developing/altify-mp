@@ -253,6 +253,12 @@ pub struct Walk {
     held: Option<[f32; 3]>,
     /// Times it was carried or brought to another level (blended, not a snap).
     pub lifts: u32,
+    /// When its player came back from the dead, and when its pace last changed (snap log).
+    pub revived: Option<Instant>,
+    paced: Option<Instant>,
+    /// The distance behind last tick, and how fast it changes (m/s, smoothed; below 0 it closes).
+    err_prev: Option<f32>,
+    rate: f32,
 }
 
 #[derive(Default)]
@@ -780,6 +786,7 @@ pub fn tick(h: &Host) {
                 // back from the dead: up again
                 r.dead = false;
                 r.anim.clear();
+                r.walk.revived = Some(now);
             } else if r.leaving.is_some_and(|at| now.duration_since(at) < LEAVE_FOR) {
                 // getting out of a car: the game's leave task runs, not ours
             } else {
@@ -1081,6 +1088,35 @@ pub fn snap_room(rule: u8, peak: f32, aimed_lately: bool) -> f32 {
     if rule != 0 && aimed_lately { room.max(AIM_ROOM) } else { room }
 }
 
+/// A puppet past its room that is closing the gap at least this fast (m/s) is left to close it;
+/// only past `hard_room` is it put on the spot whatever it does. Most snaps of round 19's
+/// baseline were puppets already on their way back (a run that ended, a slope, a kerb).
+const CLOSING: f32 = 0.4;
+/// How quickly the closing rate follows (s).
+const RATE_TAU: f32 = 0.4;
+/// After its player came back from the dead a puppet gets up first: this long it has HARD_MIN.
+const REVIVE_GRACE: Duration = Duration::from_secs(4);
+const HARD_MIN: f32 = 10.0;
+
+/// The distance (m) past which a puppet on foot is put on the spot even while it closes the gap.
+pub fn hard_room(room: f32) -> f32 {
+    (room * 1.75).clamp(HARD_MIN, 14.0)
+}
+
+/// The pace and blend for a moving player (`speed` m/s) whose puppet is `err` m from it, `along`
+/// m of that ahead (+) or behind (-) along the player's way. Behind: `chase`. Ahead (it ran on
+/// past a stop or a turn): a little slower than its player until it is back beside it, never a
+/// sprint away from it.
+pub fn follow(speed: f32, err: f32, along: f32) -> (u8, f32) {
+    if along > AHEAD_FROM {
+        let v = (speed - (along - AHEAD_FROM) / CHASE_IN).max(speed * 0.5);
+        (pace_of(v).0.max(1), blend_for(v))
+    } else {
+        chase(speed, err)
+    }
+}
+const AHEAD_FROM: f32 = 0.8;
+
 /// The blend with the catch-up for being `err` m behind (soft correction).
 pub fn catch_up(blend: f32, err: f32) -> f32 {
     // far behind: a sprint, whatever the player's own pace
@@ -1184,18 +1220,26 @@ pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aimin
         w.aimed = Some(now);
     }
     let room = snap_room(rule, w.peak, w.aimed.is_some_and(|at| now.duration_since(at) < AIM_ROOM_FOR));
+    // getting up after its player came back from the dead: room for that
+    let room = if w.revived.is_some_and(|at| now.duration_since(at) < REVIVE_GRACE) { room.max(HARD_MIN) } else { room };
+    if let Some(prev) = w.err_prev {
+        w.rate += ((err - prev) / dt - w.rate) * (1.0 - (-dt / RATE_TAU).exp());
+    }
+    w.err_prev = Some(err);
     let mut out = Plan { err, room, ..Plan::default() };
     let snap = |w: &mut Walk, mut out: Plan| {
         w.snaps += 1;
         w.tasked = None;
         w.idle_heading = None;
+        (w.err_prev, w.rate) = (None, 0.0);
         (w.carried, w.lifting, w.off_level, w.held) = (false, false, None, None);
         out.snapped = true;
         out.place = Some((spot(&p, air, ground), Some(p.heading), p.vel));
         out
     };
-    // far behind on the ground plane (a teleport, a lag spike): on the spot
-    if err > room {
+    // far behind on the ground plane (a teleport, a lag spike): on the spot; past its room only
+    // when it is not on its way back
+    if err > hard_room(room) || (err > room && w.rate > -CLOSING) {
         return snap(w, out);
     }
     let dz = p.pos[2] - cur[2];
@@ -1255,25 +1299,24 @@ pub fn plan(w: &mut Walk, now: Instant, cur: [f32; 3], p: Pose, air: bool, aimin
             _ => (w.lifting, w.off_level, w.held) = (false, None, None),
         }
     }
-    let (pace, blend) = pace_of(speed);
-    let (pace, blend) = if rule != 0 && pace != 0 { chase(speed, err) } else { (pace, catch_up(blend, err)) };
+    let (pace, _) = pace_of(speed);
+    // where it is against its player's way: ahead (+) or behind (-)
+    let along = if speed >= 0.3 { ((cur[0] - p.pos[0]) * p.vel[0] + (cur[1] - p.pos[1]) * p.vel[1]) / speed } else { 0.0 };
+    let (pace, blend) = if pace != 0 { follow(speed, err, along) } else { (0, 0.0) };
+    if w.pace != pace {
+        w.paced = Some(now);
+    }
     if pace == 0 {
         // standing: let it idle, facing the remote's way
         let turned = |hd: f32| ((p.heading - hd + 540.0).rem_euclid(360.0) - 180.0).abs() > 10.0;
-        // (rule 1) sent the last bit to its spot and there now: stood and turned once more
-        let arrived = rule != 0 && w.closing && err <= 0.6;
+        // sent the last bit to its spot and there now: stood and turned once more
+        let arrived = w.closing && err <= 0.6;
         if w.pace != 0 || w.idle_heading.is_none_or(turned) || arrived {
             w.pace = 0;
             w.idle_heading = Some(p.heading);
             w.closing = err > 0.6;
-            // short of the spot: there first (rule 1: at the speed that closes the gap)
-            let blend = if err <= 0.6 {
-                0.0
-            } else if rule != 0 {
-                chase(0.0, err).1
-            } else {
-                1.0
-            };
+            // short of the spot: there first, at the speed that closes the gap
+            let blend = if err <= 0.6 { 0.0 } else { chase(0.0, err).1 };
             out.go = Some((p.pos, blend, p.heading));
             w.tasked = Some(now);
         }
@@ -1318,15 +1361,27 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
     let out = plan(w, now, cur, p, air, aiming, rule, &ground);
     if SNAP_LOG.load(Ordering::Relaxed) && (out.snapped || out.lift_began) {
         let what = if out.snapped { "snap" } else { "height blend" };
+        // where the puppet was against its player's way: along (+ ahead, - behind) and across,
+        // its own speed, and how long ago its player came back from the dead or changed pace
+        let own = n(GET_ENTITY_VELOCITY, &[e[0], e[1], 0]).map_or([0.0; 3], |r| to_v3(&r));
+        let rad = p.heading.to_radians();
+        let (fx, fy) = (-rad.sin(), rad.cos());
+        let (dx, dy) = (cur[0] - p.pos[0], cur[1] - p.pos[1]);
+        let ago = |t: Option<Instant>| t.map(|t| now.duration_since(t).as_millis());
         h.log(&format!(
-            "{what}: {:.1} m behind (limit {:.1}), dz {:.1}, in the air {air}, put at {:?}, target speed {:.1}, pace {pace}, tasked {:?} ms ago, delay {:.0} ms, aiming {aiming}, rule {rule}",
+            "{what}: {:.1} m behind (limit {:.1}), dz {:.1}, in the air {air}, put at {:?}, target speed {:.1}, pace {pace}, tasked {:?} ms ago, delay {:.0} ms, aiming {aiming}, rule {rule}, along {:.1} across {:.1}, own speed {:.1}, revived {:?} ms ago, paced {:?} ms ago",
             out.err,
             out.room,
             cur[2] - p.pos[2],
             out.place.map(|x| x.0),
             p.vel[0].hypot(p.vel[1]),
             tasked.map(|t| now.duration_since(t).as_millis()),
-            track.delay() * 1000.0
+            track.delay() * 1000.0,
+            dx * fx + dy * fy,
+            (dx * fy - dy * fx).abs(),
+            own[0].hypot(own[1]),
+            ago(w.revived),
+            ago(w.paced)
         ));
     }
     let mut res = OK;
@@ -2356,6 +2411,14 @@ mod tests {
                 },
                 _ => 0.0,
             };
+            // a body slower than its pace says (a slope, a kerb, another ped), and one that stands
+            // stuck now and then: BODY = (speed factor, stuck for s, every s)
+            let (slow, stuck, every) = BODY.with(|b| b.get());
+            let clock = CLOCK.with(|c| {
+                c.set(c.get() + dt);
+                c.get()
+            });
+            let want = if every > 0.0 && clock % every < stuck { 0.0 } else { want * slow };
             self.speed += (want - self.speed) * (1.0 - (-dt / 0.25).exp());
             if let Some((to, _)) = self.goal {
                 let (dx, dy) = (to[0] - self.pos[0], to[1] - self.pos[1]);
@@ -2377,6 +2440,11 @@ mod tests {
                 self.vz = 0.0;
             }
         }
+    }
+
+    thread_local! {
+        static BODY: std::cell::Cell<(f32, f32, f32)> = const { std::cell::Cell::new((1.0, 0.0, 0.0)) };
+        static CLOCK: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     }
 
     /// What a walk came to.
@@ -2529,6 +2597,53 @@ mod tests {
             assert_eq!((s.placed, s.lifts), (0, 0), "seed {seed}: never put anywhere, the game walks it: {s:?}");
             assert!(s.behind < 4.0, "seed {seed}: {s:?}");
         }
+    }
+
+    /// The stroll on flat ground over the bad link, with a body `slow` times as fast as its pace
+    /// says and stuck for `stuck` s of every `every` s.
+    fn flat_stroll(slow: f32, stuck: f32, every: f32, seed: u64) -> Seen {
+        let way = strolled(SECS);
+        let player = |t: f64| {
+            let (xy, v, h) = way[(t / 0.005) as usize];
+            (Pose { pos: [xy[0], xy[1], PED_ORIGIN], heading: h, vel: [v[0], v[1], 0.0] }, false)
+        };
+        let ground = |_x: f32, _y: f32, _from: f32| Some(0.0);
+        BODY.with(|b| b.set((slow, stuck, every)));
+        CLOCK.with(|c| c.set(0.0));
+        let s = walk(SECS, &player, &ground, [0.0, 0.0, PED_ORIGIN], LINK.0, LINK.1, LINK.2, seed);
+        BODY.with(|b| b.set((1.0, 0.0, 0.0)));
+        s
+    }
+
+    #[test]
+    fn a_slow_or_briefly_stuck_puppet_catches_up_without_a_snap() {
+        for seed in 1..=6u64 {
+            // the game walks it 20 % slower than asked: the chase makes up for it
+            let s = flat_stroll(0.8, 0.0, 0.0, seed * 7919);
+            assert_eq!(s.snaps, 0, "seed {seed}: {s:?}");
+            assert!(s.behind < 4.0, "seed {seed}: {s:?}");
+            // stuck 1.5 s of every 20 (a kerb, another ped): it falls up to some metres behind
+            // and runs to catch up; at most one snap in two minutes
+            let s = flat_stroll(0.9, 1.5, 20.0, seed * 7919);
+            assert!(s.snaps <= 1, "seed {seed}: {s:?}");
+        }
+        // stuck for good: put on the spot again and again, as before
+        assert!(flat_stroll(1.0, 9.0, 10.0, 7).snaps >= 5);
+    }
+
+    #[test]
+    fn follow_never_sprints_away_from_a_player_it_is_ahead_of() {
+        // ahead by 3 m of a walker: slower than the walker, not the sprint of the old band
+        let (pace, blend) = follow(1.5, 3.0, 3.0);
+        assert!(pace == 1 && blend < blend_for(1.5), "{pace} {blend}");
+        // never below half its player's speed
+        assert!(follow(4.5, 9.0, 9.0).1 >= blend_for(2.25) - 1e-4);
+        // behind or beside: the chase
+        assert_eq!(follow(1.5, 3.0, -3.0), chase(1.5, 3.0));
+        assert_eq!(follow(1.5, 3.0, 0.2), chase(1.5, 3.0));
+        // the room: a closing puppet is left alone up to the hard limit
+        assert_eq!(hard_room(4.0), HARD_MIN);
+        assert!(hard_room(6.75) > 11.0 && hard_room(12.0) == 14.0);
     }
 
     #[test]

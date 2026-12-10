@@ -233,6 +233,7 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
     let end = t0 + Duration::from_secs(o.secs);
     let Some(mut c) = connect(&o, t0) else { return };
     let mut host_pos: Option<[f32; 3]> = None;
+    let mut host_air: Option<bool> = None;
     let mut centre: Option<[f32; 3]> = None;
     let (mut last_state, mut last_chat, mut last_skin) = (Instant::now(), Instant::now(), Instant::now());
     let mut joined_at: Option<Instant> = None;
@@ -264,6 +265,11 @@ fn joiner(o: Opts, k: usize, t0: Instant) {
                         log(&o.name, t0, &format!("host state: health {} outfit {:08x} vehicle {:016x}", state.health, state.outfit, state.vehicle));
                     }
                     host_pos = Some(state.pos);
+                    // the host's in the air flag as it comes in (flight and jump tests)
+                    if host_air != Some(state.air) {
+                        host_air = Some(state.air);
+                        log(&o.name, t0, &format!("host in the air {} at {:?}", state.air, state.pos));
+                    }
                     if state.weapon != host_weapon {
                         host_weapon = state.weapon;
                         log(&o.name, t0, &format!("host weapon {:08x}", state.weapon));

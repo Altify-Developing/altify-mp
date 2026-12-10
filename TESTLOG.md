@@ -1099,3 +1099,12 @@ The trainer logs nothing for a look it applied or refused, so what each puppet w
   (ADD_EXPLOSION, type 7) and then health 0 did not wreck a car moving at 25 m/s (same handle, lurch normal). A car
   puppet whose health is 0 is now dropped and made fresh (`c05d415`); healthy cars were never touched by that check in
   three runs, but the wrecked case itself is untested.
+
+### Seven story puppets (A7, last)
+
+`story_puppets` raised step by step (story.sh), 7 standing bots that never die, one party per step on the slope spot:
+4, 5, 6 and 7 for 60 s each, then 7 twice more for 50 s. No crash, every puppet live, `last err 0`. In the last run
+GET_ENTITY_MODEL (`6DEF2C9A2589560C`) on all seven puppets read `fbf1dae41545b75d`: seven Jason story models at once.
+Then 7 with the soak load but no deaths (walking, aiming, firing, bad link), 180 s: no crash, 15 snaps, `lost 0`.
+crashes.log unchanged (last entry 2026-12-08). The cap of 3 stays the default until a long run with deaths has passed
+(below).

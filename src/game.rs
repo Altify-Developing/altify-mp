@@ -542,6 +542,8 @@ pub fn net_config(h: &Host) -> NetConfig {
     // a bad network on purpose (testing): sim_lag and sim_jitter in ms one way, sim_loss in percent
     let num = |k: &str| h.setting(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
     c.sim = crate::net::Sim { lag_ms: num("sim_lag").min(2000.0) as u32, jitter_ms: num("sim_jitter").min(2000.0) as u32, loss: num("sim_loss").min(90.0) };
+    // mirror_rate_direct, mirror_rate_relay (samples a second), mirror_budget_kb (per joiner)
+    c.mirror = crate::mirror::MirrorConfig::from_settings(|k| h.setting(k));
     c
 }
 
@@ -1604,9 +1606,19 @@ impl Worker {
             return;
         };
         let events = c.poll(now);
-        let rtts = c.rtts();
-        let paths: BTreeMap<u8, String> = c.paths().into_iter().map(|(s, p)| (s, if p == "connecting" { p.to_string() } else { format!("{p} {} ms", rtts.get(&s).copied().unwrap_or(0)) })).collect();
+        let links = c.links();
         let role = c.session().role;
+        // /players: the path, its round trip and loss, and (host) how often the joiner gets the world
+        let paths: BTreeMap<u8, String> = c
+            .paths()
+            .into_iter()
+            .map(|(s, p)| {
+                let l = links.get(&s).copied().unwrap_or_default();
+                let lost = if l.loss >= 1.0 { format!(", {:.0} % lost", l.loss) } else { String::new() };
+                let world = if role == Role::Host { format!(", world {}/s", c.session().mirror_rate_of(s)) } else { String::new() };
+                (s, if p == "connecting" { p.to_string() } else { format!("{p} {} ms{lost}{world}", l.rtt_ms) })
+            })
+            .collect();
         for e in events {
             if let Event::Closed(why) = &e {
                 self.closed(h, why, role, now);

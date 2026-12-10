@@ -103,6 +103,59 @@ impl Mask {
 
 const _: () = assert!(MAX_PEDS <= 64 && MAX_VEHS <= 32, "a mask holds every id");
 
+// ---- rates per link ----
+
+/// A link counts as poor (and gets the relay rate) past this loss (percent) or round trip (ms).
+pub const POOR_LOSS: f32 = 3.0;
+pub const POOR_RTT: u32 = 250;
+
+/// What the link knows of one peer: relayed or direct, round trip, packets lost lately.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkInfo {
+    pub relay: bool,
+    pub rtt_ms: u32,
+    pub loss: f32,
+}
+
+/// The mirror settings: samples a second near a joiner on a direct link and on a relayed or poor
+/// one, and each joiner's budget (bytes a second).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MirrorConfig {
+    pub rate_direct: f32,
+    pub rate_relay: f32,
+    pub budget: u32,
+}
+
+impl Default for MirrorConfig {
+    fn default() -> Self {
+        MirrorConfig { rate_direct: RATE_DIRECT, rate_relay: RATE_RELAY, budget: BUDGET }
+    }
+}
+
+impl MirrorConfig {
+    /// From the settings `mirror_rate_direct`, `mirror_rate_relay` (samples a second, 1 to 20)
+    /// and `mirror_budget_kb` (KB a second per joiner, 2 to 200). Missing or odd values keep the
+    /// defaults.
+    pub fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |k: &str, lo: f32, hi: f32| get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi));
+        let d = MirrorConfig::default();
+        MirrorConfig {
+            rate_direct: num("mirror_rate_direct", 1.0, 20.0).unwrap_or(d.rate_direct),
+            rate_relay: num("mirror_rate_relay", 1.0, 20.0).unwrap_or(d.rate_relay),
+            budget: num("mirror_budget_kb", 2.0, 200.0).map_or(d.budget, |kb| (kb * 1000.0) as u32),
+        }
+    }
+
+    /// The rate for a joiner on `link` (unknown yet: direct). A relayed link, or one that loses
+    /// packets or is slow, gets the relay rate (or the direct one if that is lower).
+    pub fn rate(&self, link: Option<&LinkInfo>) -> f32 {
+        match link {
+            Some(l) if l.relay || l.loss > POOR_LOSS || l.rtt_ms > POOR_RTT => self.rate_relay.min(self.rate_direct),
+            _ => self.rate_direct,
+        }
+    }
+}
+
 // ---- quantising ----
 
 /// An entity's state as the joiner gets it: position in 1/POS_UNIT m (absolute), heading in
@@ -405,6 +458,25 @@ mod tests {
             v.ack(l.seq, u32::MAX);
         }
         f
+    }
+
+    #[test]
+    fn settings_and_rates_per_link() {
+        let set = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string());
+        assert_eq!(MirrorConfig::from_settings(set(&[])), MirrorConfig::default());
+        let c = MirrorConfig::from_settings(set(&[("mirror_rate_direct", " 12 "), ("mirror_rate_relay", "3"), ("mirror_budget_kb", "8")]));
+        assert_eq!(c, MirrorConfig { rate_direct: 12.0, rate_relay: 3.0, budget: 8000 });
+        let odd = MirrorConfig::from_settings(set(&[("mirror_rate_direct", "500"), ("mirror_rate_relay", "x"), ("mirror_budget_kb", "0")]));
+        assert_eq!(odd, MirrorConfig { rate_direct: 20.0, rate_relay: RATE_RELAY, budget: 2000 });
+        let c = MirrorConfig::default();
+        let link = |relay: bool, rtt_ms: u32, loss: f32| LinkInfo { relay, rtt_ms, loss };
+        assert_eq!(c.rate(None), RATE_DIRECT);
+        assert_eq!(c.rate(Some(&link(false, 40, 0.5))), RATE_DIRECT);
+        assert_eq!(c.rate(Some(&link(true, 40, 0.0))), RATE_RELAY);
+        assert_eq!(c.rate(Some(&link(false, 40, 6.0))), RATE_RELAY, "lossy");
+        assert_eq!(c.rate(Some(&link(false, 400, 0.0))), RATE_RELAY, "slow");
+        let low = MirrorConfig { rate_direct: 4.0, ..c };
+        assert_eq!(low.rate(Some(&link(true, 40, 0.0))), 4.0, "never more on a relay than direct");
     }
 
     #[test]

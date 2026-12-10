@@ -6,7 +6,7 @@
 //! counter that must rise, so a relay replaying old frames gets nowhere.
 
 use crate::crypto::{Keys, random_u32};
-use crate::mirror::{self, Inbound, View};
+use crate::mirror::{Inbound, LinkInfo, MirrorConfig, View};
 use crate::proto::*;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -214,9 +214,9 @@ pub struct Session {
     gone: Vec<u8>,
     /// Host: each joiner's side of the mirrored world.
     views: BTreeMap<u8, View>,
-    /// Mirror samples a second near a joiner, and a joiner's mirror budget (bytes a second).
-    pub mirror_rate: f32,
-    pub mirror_budget: u32,
+    /// Host: mirror rates and budget, and what the link says of each joiner.
+    pub mirror: MirrorConfig,
+    links: BTreeMap<u8, LinkInfo>,
     /// Joiner: the mirrored world between frames, and when we last acknowledged frames.
     inbound: Inbound,
     last_ack: Option<Instant>,
@@ -274,8 +274,8 @@ impl Session {
             events: Vec::new(),
             gone: Vec::new(),
             views: BTreeMap::new(),
-            mirror_rate: mirror::RATE_DIRECT,
-            mirror_budget: mirror::BUDGET,
+            mirror: MirrorConfig::default(),
+            links: BTreeMap::new(),
             inbound: Inbound::default(),
             last_ack: None,
         }
@@ -475,11 +475,22 @@ impl Session {
         let joiners: Vec<(u8, [f32; 3])> = self.peers.iter().filter(|p| p.1.info.is_some()).filter_map(|(s, p)| Some((*s, p.state?.pos))).collect();
         self.views.retain(|s, _| joiners.iter().any(|j| j.0 == *s));
         for (slot, at) in joiners {
-            let (rate, budget) = (self.mirror_rate, self.mirror_budget);
+            let (rate, budget) = (self.mirror.rate(self.links.get(&slot)), self.mirror.budget);
             for f in self.views.entry(slot).or_default().plan(t, at, peds, vehs, rate, budget) {
                 self.send(slot, Msg::Mirror(f));
             }
         }
+    }
+
+    /// What the link says of each peer now (relayed, round trip, loss): the host lowers the mirror
+    /// rate on relayed and poor links.
+    pub fn set_links(&mut self, links: BTreeMap<u8, LinkInfo>) {
+        self.links = links;
+    }
+
+    /// The mirror rate a joiner gets now (samples a second near it).
+    pub fn mirror_rate_of(&self, slot: u8) -> f32 {
+        self.mirror.rate(self.links.get(&slot))
     }
 
     /// Host: removes a player (they are told why and leave; their frames are ignored).
@@ -1557,11 +1568,12 @@ mod tests {
     /// What the host sends each joiner and hears back over `secs` of play in `town`, in bytes a
     /// second of sealed frames: per joiner (player states to it, mirrored world to it, everything
     /// from it). Mirror frames from the host are lost at `loss` (0..1).
-    fn party_traffic(secs: u64, loss: f64) -> (Vec<[f64; 3]>, Room) {
+    fn party_traffic(secs: u64, loss: f64, links: &[LinkInfo]) -> (Vec<[f64; 3]>, Room) {
         let t = Instant::now();
         let mut s = vec![Session::new(keys(), Role::Host, "H", "jason", t)];
         s.extend((1..PARTY_CAP).map(|i| Session::new(keys(), Role::Joiner, &format!("J{i}"), "jason", t)));
         let mut room = Room::new(s, t);
+        room.s[0].set_links(links.iter().enumerate().map(|(i, l)| (i as u8 + 1, *l)).collect());
         room.pump(t);
         let k = keys();
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
@@ -1621,15 +1633,31 @@ mod tests {
     #[test]
     #[ignore]
     fn bandwidth_report() {
-        let (per, _) = party_traffic(20, 0.0);
+        let (per, _) = party_traffic(20, 0.0, &[]);
         for (j, p) in per.iter().enumerate().skip(1) {
             println!("joiner {j}: host to it {:.0} B/s (player {:.0}, mirror {:.0}), from it {:.0} B/s", p[0] + p[1], p[0], p[1], p[2]);
         }
     }
 
     #[test]
+    fn relayed_and_poor_links_get_the_world_less_often() {
+        let direct = LinkInfo { relay: false, rtt_ms: 30, loss: 0.0 };
+        let relay = LinkInfo { relay: true, rtt_ms: 90, loss: 0.0 };
+        let (d, _) = party_traffic(10, 0.0, &[direct; PARTY_CAP - 1]);
+        let (r, _) = party_traffic(10, 0.0, &[relay; PARTY_CAP - 1]);
+        let (poor, room) = party_traffic(10, 0.0, &[LinkInfo { loss: 6.0, ..direct }, LinkInfo { rtt_ms: 400, ..direct }, direct, direct, direct, direct, direct]);
+        for j in 1..PARTY_CAP {
+            assert!(r[j][1] < d[j][1] * 0.75, "joiner {j}: relayed {:.0} B/s, direct {:.0} B/s", r[j][1], d[j][1]);
+            assert_eq!(r[j][0], d[j][0], "player states are not touched");
+        }
+        assert!(poor[1][1] < d[1][1] * 0.75 && poor[2][1] < d[2][1] * 0.75 && poor[3][1] == d[3][1], "{poor:?} {d:?}");
+        assert_eq!((room.s[0].mirror_rate_of(1), room.s[0].mirror_rate_of(3), room.s[0].mirror_rate_of(9)), (crate::mirror::RATE_RELAY, crate::mirror::RATE_DIRECT, crate::mirror::RATE_DIRECT));
+        eprintln!("mirror to joiner 1 (near the host): direct {:.0} B/s, relayed {:.0} B/s", d[1][1], r[1][1]);
+    }
+
+    #[test]
     fn each_joiner_gets_only_its_interest_and_hears_what_left_it() {
-        let (per, mut room) = party_traffic(4, 0.0);
+        let (per, mut room) = party_traffic(4, 0.0, &[]);
         let (players, peds, vehs) = town(3.95);
         let mut last = Vec::new();
         for j in 1..PARTY_CAP {
@@ -1637,14 +1665,14 @@ mod tests {
             let near = |pos: [f32; 3], far: f32| dist(players[j], pos) < far;
             for e in &ev {
                 match e {
-                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0).1[usize::from(p.id)].pos) < mirror::PED_FAR + 15.0), "joiner {j}: {v:?}"),
-                    Event::Vehs(_, v) => assert!(v.iter().all(|p| dist(players[j], p.pos) < mirror::VEH_FAR)),
+                    Event::Peds(_, v) => assert!(v.iter().all(|p| dist(players[j], town(0.0).1[usize::from(p.id)].pos) < crate::mirror::PED_FAR + 15.0), "joiner {j}: {v:?}"),
+                    Event::Vehs(_, v) => assert!(v.iter().all(|p| dist(players[j], p.pos) < crate::mirror::VEH_FAR)),
                     _ => {}
                 }
             }
             let Some(Event::Interest { peds: mp, vehs: mv }) = ev.iter().rev().find(|e| matches!(e, Event::Interest { .. })).cloned() else { panic!("joiner {j}: no interest") };
-            let want_p = peds.iter().filter(|p| near(p.pos, mirror::PED_FAR)).fold(0u64, |m, p| m | 1 << p.id);
-            let want_v = vehs.iter().filter(|v| near(v.pos, mirror::VEH_FAR)).fold(0u32, |m, v| m | 1 << v.id);
+            let want_p = peds.iter().filter(|p| near(p.pos, crate::mirror::PED_FAR)).fold(0u64, |m, p| m | 1 << p.id);
+            let want_v = vehs.iter().filter(|v| near(v.pos, crate::mirror::VEH_FAR)).fold(0u32, |m, v| m | 1 << v.id);
             assert_eq!((mp, mv), (want_p, want_v), "joiner {j}");
             last.push(mp);
         }

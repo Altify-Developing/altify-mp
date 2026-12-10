@@ -275,18 +275,20 @@ pub struct NetConfig {
     /// Sockets on 127.0.0.1 only (tests and bots on one PC): nothing listens on the network, so
     /// Windows Firewall has nothing to ask about.
     pub loopback: bool,
+    /// Host: how often and how much of the mirrored world each joiner gets (mirror.rs).
+    pub mirror: crate::mirror::MirrorConfig,
 }
 
 impl Default for NetConfig {
     fn default() -> Self {
-        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dns_server: None, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default(), loopback: false }
+        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dns_server: None, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default(), loopback: false, mirror: crate::mirror::MirrorConfig::default() }
     }
 }
 
 impl NetConfig {
     /// This PC only: no relay, no lookups, every socket on 127.0.0.1 (tests and bots).
     pub fn local_only() -> Self {
-        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dns_server: None, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default(), loopback: true }
+        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dns_server: None, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default(), loopback: true, mirror: crate::mirror::MirrorConfig::default() }
     }
 
     /// No way to reach anyone off this network.
@@ -295,8 +297,37 @@ impl NetConfig {
     }
 }
 
-/// What the link reports per peer.
-pub type Paths = Arc<Mutex<BTreeMap<u8, (&'static str, u32)>>>;
+/// What the link reports per peer: the path, its round trip (ms) and the packets lost lately (%).
+pub type Paths = Arc<Mutex<BTreeMap<u8, (&'static str, u32, f32)>>>;
+
+/// Packets lost lately on a connection: the share lost (percent) since the last reading, kept
+/// from the reading before when too few packets went out to say.
+#[derive(Debug, Default)]
+pub struct LossMeter {
+    prev: Option<(u64, u64)>,
+    pub loss: f32,
+}
+
+impl LossMeter {
+    /// `sent` and `lost`: the connection's packet counts so far.
+    pub fn update(&mut self, sent: u64, lost: u64) -> f32 {
+        if let Some((s, l)) = self.prev {
+            let (ds, dl) = (sent.saturating_sub(s), lost.saturating_sub(l));
+            if ds < 20 {
+                return self.loss;
+            }
+            self.loss = (dl as f32 / ds as f32 * 100.0).min(100.0);
+        }
+        self.prev = Some((sent, lost));
+        self.loss
+    }
+}
+
+fn report(c: &Connection, m: &mut LossMeter) -> (&'static str, u32, f32) {
+    let (path, rtt) = path_of(c);
+    let st = c.stats();
+    (path, rtt, m.update(st.sent_packets, st.lost_packets))
+}
 
 enum Cmd {
     /// (reliable, `[to][payload]`)
@@ -808,6 +839,19 @@ impl Link {
         lock(&self.paths).iter().map(|(s, p)| (*s, p.1)).collect()
     }
 
+    /// Per peer: relayed or not, round trip, packets lost lately (percent). A simulated network
+    /// (tests) adds its lag and loss.
+    pub fn links(&self) -> BTreeMap<u8, crate::mirror::LinkInfo> {
+        let sim = self.sim.as_ref().map(|s| lock(s).cfg);
+        lock(&self.paths)
+            .iter()
+            .map(|(s, p)| {
+                let (rtt, loss) = sim.map_or((p.1, p.2), |c| (p.1 + 2 * c.lag_ms + c.jitter_ms, p.2.max(c.loss)));
+                (*s, crate::mirror::LinkInfo { relay: p.0 == "relay", rtt_ms: rtt, loss })
+            })
+            .collect()
+    }
+
     pub fn node_id(&self) -> String {
         self.ep.id().to_string()
     }
@@ -886,7 +930,8 @@ async fn host_conn(conn: Connection, mut send: SendStream, recv: RecvStream, out
         conn.close(1u32.into(), b"full");
         return;
     };
-    lock(&paths).insert(slot, path_of(&conn));
+    let mut meter = LossMeter::default();
+    lock(&paths).insert(slot, report(&conn, &mut meter));
     let mut writer = tokio::spawn(async move {
         while let Some(f) = wrx.recv().await {
             if !write_frame(&mut send, &f).await {
@@ -921,7 +966,7 @@ async fn host_conn(conn: Connection, mut send: SendStream, recv: RecvStream, out
             },
             // the writer ends when the stream breaks
             _ = &mut writer => break,
-            _ = tick.tick() => { lock(&paths).insert(slot, path_of(&conn)); }
+            _ = tick.tick() => { lock(&paths).insert(slot, report(&conn, &mut meter)); }
         }
     }
     writer.abort();
@@ -968,7 +1013,8 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inb
         let _ = out.send((true, close_frame("the host did not open the world")));
         return;
     }
-    lock(&paths).insert(0, path_of(&conn));
+    let mut meter = LossMeter::default();
+    lock(&paths).insert(0, report(&conn, &mut meter));
     let (mut frames, read_task) = reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // what the host may push at our session, whatever it sends
@@ -1021,7 +1067,7 @@ async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inb
                 Some(Cmd::Drop(_)) => {}
                 None => break,
             },
-            _ = tick.tick() => { lock(&paths).insert(0, path_of(&conn)); }
+            _ = tick.tick() => { lock(&paths).insert(0, report(&conn, &mut meter)); }
         }
     }
     read_task.abort();
@@ -1128,6 +1174,16 @@ mod tests {
             rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), ep.close()).await }).ok();
         }
         rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn loss_is_measured_per_window() {
+        let mut m = LossMeter::default();
+        assert_eq!(m.update(100, 0), 0.0);
+        assert_eq!(m.update(300, 10), 5.0);
+        assert_eq!(m.update(305, 15), 5.0, "too few packets to say");
+        assert_eq!(m.update(500, 15), 2.5, "the window runs on until there are");
+        assert_eq!(m.update(700, 15), 0.0);
     }
 
     #[test]

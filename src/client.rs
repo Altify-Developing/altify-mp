@@ -33,7 +33,8 @@ impl Client {
     pub fn host(pass: &str, name: &str, model: &str, cfg: &NetConfig, lan_port: u16) -> Result<Client, String> {
         let keys = Keys::derive(pass)?;
         let link = Link::host(&keys, cfg)?;
-        let sess = Session::new(keys.clone(), Role::Host, name, model, Instant::now());
+        let mut sess = Session::new(keys.clone(), Role::Host, name, model, Instant::now());
+        sess.mirror = cfg.mirror;
         let lan = cfg.lan.then(|| lan::Responder::start(keys, lan_port, link.local_port, sess.instance(), cfg.loopback).ok()).flatten();
         Ok(Client { sess, link: Some(link), _lan: lan, found_by: "host" })
     }
@@ -74,6 +75,7 @@ impl Client {
     /// Moves frames both ways and runs the timers; what happened comes back.
     pub fn poll(&mut self, now: Instant) -> Vec<Event> {
         if let Some(l) = &self.link {
+            self.sess.set_links(l.links());
             for f in l.poll() {
                 self.sess.on_frame(&f, now);
             }
@@ -152,6 +154,10 @@ impl Client {
     /// Per slot: "direct", "relay" or "connecting" (the joiner sees only the host, slot 0).
     pub fn paths(&self) -> BTreeMap<u8, &'static str> {
         self.link.as_ref().map(Link::paths).unwrap_or_default()
+    }
+    /// Per peer: relayed or not, round trip, packets lost lately.
+    pub fn links(&self) -> BTreeMap<u8, crate::mirror::LinkInfo> {
+        self.link.as_ref().map(Link::links).unwrap_or_default()
     }
     /// Round trip time per peer (ms).
     pub fn rtts(&self) -> BTreeMap<u8, u32> {

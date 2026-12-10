@@ -528,6 +528,8 @@ pub fn net_config(h: &Host) -> NetConfig {
     c.n0_relays = on("relay", true) && h.setting("relay").is_none_or(|v| v.trim() != "custom");
     c.relays = h.setting("relays").map(|v| v.split([',', ' ']).map(str::trim).filter(|u| !u.is_empty()).map(String::from).collect()).unwrap_or_default();
     c.n0_dns = on("dns", true);
+    // dns_server=https://dns.example.com/pkarr: our own pkarr server instead of n0's (RELAY.md)
+    c.dns_server = h.setting("dns_server").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     c.lan = on("lan", true);
     c.dht = on("dht", true);
     c.mdns = on("mdns", true);

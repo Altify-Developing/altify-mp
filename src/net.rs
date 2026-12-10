@@ -23,7 +23,8 @@
 //! session, and datagrams that do not fit the send buffer are dropped oldest first by QUIC.
 
 use crate::crypto::Keys;
-use crate::session::{BROADCAST, CONTROL, C_FULL, C_GONE, C_OLD, C_PRESENT, C_YOU};
+use crate::session::{BROADCAST, CONTROL, C_FULL, C_GONE, C_NOTE, C_OLD, C_PRESENT, C_YOU};
+use iroh::Watcher as _;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, IncomingAddr, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
@@ -71,6 +72,70 @@ const HOST_RATE: f64 = 1000.0;
 const HOST_BURST: f64 = 2000.0;
 /// Longest reason a host may give when it closes our connection.
 const MAX_REASON: usize = 160;
+/// Relays are configured but none has been connected for this long: the player is told (once,
+/// and again when one answers).
+const RELAY_DOWN_AFTER: Duration = Duration::from_secs(20);
+const RELAY_CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// Whether a relay is reachable, for the player: iroh fails over between the relays it has by
+/// itself (it picks the nearest that answers as its home); this only says when none answers.
+#[derive(Default, Debug)]
+pub struct RelayWatch {
+    down_since: Option<Instant>,
+    told: bool,
+}
+
+impl RelayWatch {
+    /// `connected`: a home relay is connected now. A line for the player when that changed for good.
+    pub fn update(&mut self, connected: bool, now: Instant, which: &str) -> Option<String> {
+        if connected {
+            self.down_since = None;
+            return std::mem::take(&mut self.told).then(|| format!("a relay answers again ({which})"));
+        }
+        let since = *self.down_since.get_or_insert(now);
+        (!self.told && now.duration_since(since) >= RELAY_DOWN_AFTER).then(|| {
+            self.told = true;
+            format!("no relay answers ({which}): players who can't connect directly can't reach each other. Check relays= in altify_mp.settings.txt, or the internet connection")
+        })
+    }
+}
+
+/// The relays in use, in words.
+fn relay_names(cfg: &NetConfig) -> String {
+    let mut v: Vec<String> = cfg.relays.iter().map(|u| u.trim().to_string()).collect();
+    if cfg.n0_relays {
+        v.insert(0, "n0's public relays".into());
+    }
+    v.join(", ")
+}
+
+/// A line for the player from the link itself (never from the network).
+fn note_frame(text: &str) -> Vec<u8> {
+    let mut v = vec![CONTROL, C_NOTE, 0];
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+/// Watches the relays while the link lives, when there are any.
+fn watch_relays(rt: &tokio::runtime::Runtime, ep: &Endpoint, cfg: &NetConfig, out: Inbox) {
+    if relay_mode(cfg).is_ok_and(|m| matches!(m, RelayMode::Disabled)) {
+        return;
+    }
+    let (ep, which) = (ep.clone(), relay_names(cfg));
+    rt.spawn(async move {
+        let mut w = RelayWatch::default();
+        let mut tick = tokio::time::interval(RELAY_CHECK_EVERY);
+        loop {
+            tick.tick().await;
+            let up = ep.home_relay_status().get().iter().any(|s| s.is_connected());
+            if let Some(line) = w.update(up, Instant::now(), &which)
+                && out.send((true, note_frame(&line))).is_err()
+            {
+                break;
+            }
+        }
+    });
+}
 /// A joiner's write to the host that makes no progress for this long ends the connection: the
 /// host has stopped reading, and waiting on would stall everything else on the link behind it.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
@@ -166,8 +231,10 @@ pub struct NetConfig {
     pub n0_relays: bool,
     /// More relays (self-hosted iroh relays), https URLs.
     pub relays: Vec<String>,
-    /// Publish / look up through n0's DNS and pkarr servers.
+    /// Publish / look up through n0's DNS and pkarr servers (or `dns_server`).
     pub n0_dns: bool,
+    /// A pkarr server of our own (iroh-dns-server, RELAY.md) instead of n0's: its https URL.
+    pub dns_server: Option<String>,
     /// Publish / look up through the BitTorrent mainline DHT.
     pub dht: bool,
     /// mDNS on the local network.
@@ -191,14 +258,14 @@ pub struct NetConfig {
 
 impl Default for NetConfig {
     fn default() -> Self {
-        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default(), loopback: false }
+        NetConfig { n0_relays: true, relays: Vec::new(), n0_dns: true, dns_server: None, dht: true, mdns: true, lan: true, relay_only: false, port: DEFAULT_PORT, direct: Vec::new(), dial_timeout: Duration::from_secs(25), sim: Sim::default(), loopback: false }
     }
 }
 
 impl NetConfig {
     /// This PC only: no relay, no lookups, every socket on 127.0.0.1 (tests and bots).
     pub fn local_only() -> Self {
-        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default(), loopback: true }
+        NetConfig { n0_relays: false, relays: Vec::new(), n0_dns: false, dns_server: None, dht: false, mdns: false, lan: true, relay_only: false, port: 0, direct: Vec::new(), dial_timeout: Duration::from_secs(10), sim: Sim::default(), loopback: true }
     }
 
     /// No way to reach anyone off this network.
@@ -294,13 +361,26 @@ fn builder(cfg: &NetConfig, secret: SecretKey, accept: bool) -> Result<iroh::end
     if cfg.relay_only && relay_mode(cfg).is_ok_and(|m| matches!(m, RelayMode::Disabled)) {
         return Err("relay_only=1 needs a relay: set relay=default or list yours in relays=".into());
     }
+    let own_dns = match &cfg.dns_server {
+        Some(u) => Some(u.trim().parse::<url::Url>().map_err(|e| format!("dns_server {u}: {e}"))?),
+        None => None,
+    };
     let mut b = Endpoint::builder(presets::Minimal).secret_key(secret);
     b = b.relay_mode(relay_mode(cfg)?);
-    if p.dns_publish {
-        b = b.address_lookup(PkarrPublisher::n0_dns());
-    }
-    if p.dns_lookup {
-        b = b.address_lookup(PkarrResolver::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
+    match (own_dns, p.dns_publish, p.dns_lookup) {
+        (_, false, false) => {}
+        (Some(u), publish, _) => {
+            if publish {
+                b = b.address_lookup(PkarrPublisher::builder(u.clone()));
+            }
+            b = b.address_lookup(PkarrResolver::builder(u));
+        }
+        (None, publish, _) => {
+            if publish {
+                b = b.address_lookup(PkarrPublisher::n0_dns());
+            }
+            b = b.address_lookup(PkarrResolver::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
+        }
     }
     if p.dht_lookup {
         let d = iroh_mainline_address_lookup::DhtAddressLookup::builder();
@@ -629,6 +709,7 @@ impl Link {
                 }
             });
         }
+        watch_relays(&rt, &ep, cfg, out);
         let local_port = port_of(&ep);
         Ok(Link { host_id: ep.id().to_string(), rt: Some(rt), tx, rx, sim: sim_of(cfg), paths, ep, local_port })
     }
@@ -658,6 +739,7 @@ impl Link {
                 joiner_conn(conn, cmd, out, paths, keys, me).await;
             });
         }
+        watch_relays(&rt, &ep, cfg, out);
         let local_port = port_of(&ep);
         Ok(Link { host_id: host.to_string(), rt: Some(rt), tx, rx, sim: sim_of(cfg), paths, ep, local_port })
     }
@@ -853,7 +935,7 @@ fn from_host(f: Vec<u8>) -> Option<Vec<u8>> {
         }
         return Some(close_frame(&format!("the host closed the connection: {}", clean.trim())));
     }
-    (f.len() == 3 && f[1] != C_OLD).then_some(f)
+    (f.len() == 3 && f[1] != C_OLD && f[1] != C_NOTE).then_some(f)
 }
 
 async fn joiner_conn(conn: Connection, mut cmd: UnboundedReceiver<Cmd>, out: Inbox, paths: Paths, keys: Keys, me: EndpointId) {
@@ -1028,6 +1110,49 @@ mod tests {
     }
 
     #[test]
+    fn no_relay_answering_is_said_once_and_its_return_too() {
+        let t = Instant::now();
+        let s = |n: u64| t + Duration::from_secs(n);
+        let mut w = RelayWatch::default();
+        assert_eq!(w.update(true, s(0), "r"), None);
+        assert_eq!(w.update(false, s(1), "r"), None, "a blip is not news");
+        assert_eq!(w.update(false, s(15), "r"), None);
+        let down = w.update(false, s(21), "https://a, https://b").unwrap();
+        assert!(down.contains("no relay answers (https://a, https://b)") && down.contains("relays="), "{down}");
+        assert_eq!(w.update(false, s(60), "r"), None, "said once");
+        assert!(w.update(true, s(61), "r").unwrap().contains("answers again"));
+        assert_eq!(w.update(true, s(62), "r"), None);
+        let mut c = NetConfig { relays: vec!["https://relay.example.com".into()], ..NetConfig::default() };
+        assert_eq!(relay_names(&c), "n0's public relays, https://relay.example.com");
+        c.n0_relays = false;
+        assert_eq!(relay_names(&c), "https://relay.example.com");
+        // our own DNS server: a bad address is said, a good one is used
+        let bad = NetConfig { dns_server: Some("not a url".into()), ..NetConfig::default() };
+        assert!(builder(&bad, SecretKey::generate(), true).err().is_some_and(|e| e.contains("dns_server")));
+        let good = NetConfig { dns_server: Some("https://dns.example.com/pkarr".into()), ..NetConfig::default() };
+        assert!(builder(&good, SecretKey::generate(), true).is_ok());
+    }
+
+    /// A link whose only relay is not there says so to its player, without anything listening on
+    /// the network (a relay URL on this PC with nothing behind it).
+    #[test]
+    fn a_dead_relay_is_reported_to_the_player() {
+        let keys = Keys::derive("dead relay pass").unwrap();
+        let mut cfg = NetConfig { relays: vec!["https://127.0.0.1:9".into()], ..NetConfig::local_only() };
+        cfg.lan = false;
+        let host = Link::host(&keys, &cfg).unwrap();
+        let t0 = Instant::now();
+        let mut note = None;
+        while note.is_none() && t0.elapsed() < RELAY_DOWN_AFTER + Duration::from_secs(15) {
+            note = host.poll().into_iter().find(|f| f.len() > 3 && f[0] == CONTROL && f[1] == C_NOTE);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let note = String::from_utf8_lossy(&note.expect("told")[3..]).into_owned();
+        assert!(note.contains("no relay answers (https://127.0.0.1:9)"), "{note}");
+        host.close();
+    }
+
+    #[test]
     fn the_hello_proves_the_pass_for_this_connection_only() {
         let (k, w) = (Keys::derive("hello proof pass").unwrap(), Keys::derive("hello wrong pass").unwrap());
         let (j, h, other) = (SecretKey::generate().public(), SecretKey::generate().public(), SecretKey::generate().public());
@@ -1091,6 +1216,8 @@ mod tests {
         assert_eq!(from_host(vec![CONTROL, C_PRESENT, 2]), Some(vec![CONTROL, C_PRESENT, 2]));
         assert_eq!(from_host(vec![CONTROL, C_PRESENT, 2, 0]), None, "control frames are three bytes");
         assert_eq!(from_host(vec![CONTROL, C_OLD, 2]), None, "host side only");
+        assert_eq!(from_host(note_frame("fake system line")), None, "notes come from our own link only");
+        assert_eq!(from_host(vec![CONTROL, C_NOTE, 0]), None);
         let mut long = close_frame(&format!("line\n[MP] fake\u{202e} {}", "x".repeat(5000)));
         long.extend_from_slice(&[0xff, 0xfe]);
         let why = closed_reason(&from_host(long).unwrap()).unwrap();

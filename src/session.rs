@@ -18,6 +18,9 @@ pub const C_GONE: u8 = 2;
 pub const C_FULL: u8 = 3;
 /// Host: the link refused a hello of another protocol version (the version in the slot byte).
 pub const C_OLD: u8 = 4;
+/// A line for the player from our own link (no relay answers...): `[CONTROL, C_NOTE, 0, text]`.
+/// 9 is the link's "closed" (net::C_CLOSED).
+pub const C_NOTE: u8 = 10;
 /// A joiner says something to the host at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(1);
 /// A player's aim point is at most this far (m) from where it stands (the game aims 40 m out from
@@ -627,6 +630,13 @@ impl Session {
                 self.close(&why);
                 return;
             }
+            if let [C_NOTE, _, text @ ..] = body {
+                let text = String::from_utf8_lossy(text);
+                if !text.trim().is_empty() && text_ok(&text) {
+                    self.events.push(Event::Notice(text.into_owned()));
+                }
+                return;
+            }
             if let [C_OLD, v] = *body {
                 if self.role == Role::Host && !std::mem::replace(&mut self.told_old, true) {
                     let fix = if v > self.version { "update your Altify MP to play with them" } else { "they need to update" };
@@ -1160,6 +1170,11 @@ mod tests {
         let ev = h.take_events();
         assert_eq!(ev.len(), 1, "{ev:?}");
         assert!(matches!(&ev[0], Event::Notice(w) if w.contains("protocol 4") && w.contains("they need to update")));
+        // a line from our own link (no relay answers): said; an empty or odd one is not
+        h.on_frame(&[&[CONTROL, C_NOTE, 0][..], b"no relay answers"].concat(), t);
+        h.on_frame(&[CONTROL, C_NOTE, 0], t);
+        h.on_frame(&[&[CONTROL, C_NOTE, 0][..], b"a\nb"].concat(), t);
+        assert_eq!(h.take_events(), [Event::Notice("no relay answers".into())]);
     }
 
     #[test]

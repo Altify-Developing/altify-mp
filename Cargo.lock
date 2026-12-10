@@ -74,6 +74,7 @@ dependencies = [
  "iroh-mainline-address-lookup",
  "iroh-mdns-address-lookup",
  "tokio",
+ "url",
  "windows-sys 0.61.2",
 ]
 

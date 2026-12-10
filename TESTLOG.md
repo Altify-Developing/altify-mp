@@ -1034,3 +1034,68 @@ player's speed, the chase included), running 0.43 to 1.10 (few samples; a puppet
 slows down). It is measured only while the puppet is within 3 m of its spot, so it leaves out the puppets that had already
 fallen behind. Within that, the walk task is not slower than the player; what puts puppets behind is standing at
 obstacles and the start of each leg.
+
+Later runs with the final steering build (`75dc32f` and on, rule 1 by default):
+
+| run | snaps per puppet | sum | per puppet a minute |
+|---|---|---|---|
+| lot flat5 | 4, 2, 7, 4, 7, 5, 3 | 32 | 0.76 |
+| slope slope1 (the spot and load of base0) | 1, 1, 3, 6, 5, 3, 2 | 21 | 0.50, against 2.3 in base0 |
+
+`pace kept` in flat5: walking 1.03 to 1.20, running 0.88 to 1.35 (two puppets had no steady run to measure). Both runs
+under the target of 1 snap a minute per puppet on foot, `last err 0`, `lost 0`.
+
+### Flight, jump, upper floor, swimming (plan step A1)
+
+- **Flight seen from a bot** (fly2.sh): host in the trainer's noclip held at 32 m and then 61 m over the slope spot.
+  `/mpdebug` now shows what the flag is made of: `air (true, true, 26.3 m over)` at 32 m and `air (true, false, 55.3 m
+  over)` at 61 m, where the game itself says "not in the air" and the ground test catches it. The bot logged
+  `host in the air true at [-7333.0, 1791.0, 33.442]` and, after noclip off, `host in the air false at [.., 7.21]`. The
+  first try of this step (fly.sh) had a 6 letter pass and formed no party (`the pass needs at least 8 characters`): our
+  side said `own state: in the air true (the game says false, 27.3 m over the ground)` without anyone to send it to.
+- **Jump:** `chat /e jump` gave `own state: in the air true (the game says true, 2.1 m over the ground)` and false 0.35 s
+  later once; a second try sampled 0.2 s after showed nothing. A short tp drop gave the same pair (2.3 m). So a jump is
+  sent as a short "in the air" while the game says so; the puppet's side leaves a hop under 1.5 m to the puppet.
+- **Upper floor** (floor.sh, the shared safehouse floor at 66.9 m): a follow bot beside the host and a walker with
+  2 to 4 m legs. Both puppets stood at 66.83 the whole minute, against their players' 66.88: on the floor, never pulled
+  to the street below. One snap of the walker (5.1 m behind, inside the rooms). No height blend was needed.
+- **Swimming:** not settled. IS_ENTITY_IN_WATER (V hash `CFB0A0D8EDD145A3`) is not a native of this game (`None`), and
+  none of six points off Keys beach made our player count as in the air; whether any of them was water is not known.
+- Stairs and a bridge: not done.
+
+### Scenario emotes on puppets (A4)
+
+The live plan's check natives are not in this game: IS_PED_USING_ANY_SCENARIO (`57AB4A3080F85143`) and
+IS_PED_ACTIVE_IN_SCENARIO (`AA135F9482C82CC3`) answer `None`. TASK_START_SCENARIO_IN_PLACE_HASH by hand on a puppet ran
+(`Some([0..])`) with and without a clear first; whether the scenario started cannot be read. So the mapping was built
+instead (core `814e9fc`, `ebca35c`, new `puppetclips.rs`): every scenario that the emote lists and the dance variants use
+(130 of 132) is played on a puppet as its own base clip, `ambient@scenarios@<path>@<female|male>_a@average@base` /
+`base`, chosen by the puppet's sex (IS_PED_MALE), the other sex's clip where one is missing (twerk), lying, sitting on the
+ground, squatting and kneeling clips held on the ground. Generated from the game's anim dictionary names
+(openrage/assets). No clip: `teeter`, `dps_stand_itemuse` (they still start as scenarios).
+
+Live (emote2): a Lucia and a Jason puppet, `smoke`, `dance_hiphop_low`, `sit_bench`, `lie_side`, `twerk`, `lean_wall`:
+`actions: puppet scenario 0x53c5566f as the clip ambient@scenarios@stand@smoke@female_a@average@base base (male false)`
+and the male one for Jason, the same for every emote, and every one answered `1 people` (the dictionary loaded; an
+unknown one answers "the animation did not load"). Not seen by eye.
+
+### Looks across models (A5)
+
+Four standing bots of four models (Lucia, Jason, the inner city person, the Billy's gang model), all sending the host's
+own Lucia look (`S=7474..;K=49400ca6:44e21c90,5d8591e`), then two more with a junk look (`S=9999..;K=deadbeef:..`) and an
+outfit hash no model has (`deadbeef`). Every puppet stayed live for its whole stay, no error, no crash, all left cleanly.
+The trainer logs nothing for a look it applied or refused, so what each puppet wore is not known.
+
+### Cars (A6)
+
+- Two bots driving the 25 m/s loop over the bad link, three runs: 0 snaps, car lurch (the largest step off the
+  predicted path in one tick) 4 to 28 cm.
+- **Riding with the host:** the host's own car is not streamed to joiners (`17 vehicle ids seen`, none the host's), so
+  a rider found nothing. With the car shared first (`mpcar` with no model shares the car you sit in): `a shared car is in
+  the world`, and the rider bot sat in it, `ride Some((1, 0, ..))`, seat 0 beside the host, for the whole minute.
+- Getting out: `press y` answers true but IS_PED_IN_ANY_VEHICLE is not a native here either, and the host's position did
+  not change; not known whether the host got out. Not tested further.
+- **A destroyed car:** `mpboom <slot>` (new test verb). EXPLODE_VEHICLE is not a native here; an explosion at the car
+  (ADD_EXPLOSION, type 7) and then health 0 did not wreck a car moving at 25 m/s (same handle, lurch normal). A car
+  puppet whose health is 0 is now dropped and made fresh (`c05d415`); healthy cars were never touched by that check in
+  three runs, but the wrecked case itself is untested.

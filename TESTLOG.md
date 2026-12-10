@@ -975,3 +975,62 @@ Better than `da4dc44` on both counts, so `mp5` is main now (fast forward). Round
 (nosave on, 3 saves blocked), settings.ini and options.ini equal to their `.user-backup` copies,
 `plugins\altify_mp.settings.txt` removed, no bots, guards or watchers left. Installed: core `083395b`,
 `altify_mp.dll` = main `601a6c8` plus this log. Backup of the round 17 plugin: F:\gta6-work\altify_mp.dll.bak-da4dc44.
+
+## 2026-12-10, round 19: distance snaps, the armed rule, flight, emotes, looks, cars (01:12 on)
+
+Core: worldsmith `083395b`, then `814e9fc` (scenario emotes as clips on puppets) hot swapped. Plugin: main from `359670a`,
+hot swapped about six times (each build below). One launch, window minimized, so no pictures: everything is from the
+counters and the log. Bots from `F:\gta6-work\altify-mp-bot.exe`, `--local`. Logs and scripts: F:\gta6-work\round19
+(soak.sh, mp-*.txt, snaps-*.txt, bot-*.log, fly.sh, emote.sh, look.sh, veh.sh, story.sh).
+
+### Distance snaps under the soak load
+
+The soak load: 7 person bots, 60 ms each way, 30 ms jitter, 3 % loss, rifle, aim, fire 1.5 s of every 4 s, dead 5 s of
+every 30 s, 360 s. The snap line now also says where the puppet was against its player's way (`along`, + ahead, - behind,
+and `across`), its own speed, and how long ago its player came back from the dead and changed pace.
+
+What the baseline snaps were (rule 0, 96 lines at the slope spot -7333, 1791 and 142 on the dealership lot):
+- **Not closing.** Almost all were puppets well behind (`along` -4 to -7) whose own speed was low: under 0.5 m/s in 86 of
+  the 142 on the lot. They stood or crept (a kerb, a car, the slope, another puppet) while their player walked on.
+- **Just after a revive.** 37 of 142 came within 4 s of the player's revive: the puppet was still lying or getting up.
+- **Overshoot.** A few puppets were ahead of their player (`along` +4) and still sprinting: the old soft band sprinted at
+  3 m from the spot whichever side it was on.
+- **A harness fault, found and fixed.** A bot whose first host state came more than 2 s after it joined walked around the
+  world origin (0, 0) for the whole run: 52 of the 142 lot snaps were that one puppet. The bot now moves to the host when
+  its state comes in late.
+- The dealership lot is not flat for walkers either: the host stands 2.2 m above where the puppets walk (`dz -2.2`).
+
+Changes (plugin, `game.rs`, all tested in the simulation and live):
+1. `follow`: a puppet ahead of its player goes a little slower than its player, never a sprint away from it; behind, the
+   speed matched `chase` for both rules (the old step to a sprint at 3 m is gone).
+2. A puppet past its room is snapped only when it stays past it for 1.2 s while not closing the gap (closing rate under
+   0.4 m/s, smoothed over 0.2 s), or at once past the hard limit (1.75 times the room, 10 to 14 m). A teleport is still
+   one snap.
+3. After a revive a puppet has 10 m of room for 4 s, counted from when the worker has really stopped its dead pose (the
+   worker gives one action per step, and the bots die together).
+4. `/mpdebug` shows `pace kept walk .. run ..`: the puppet's own ground distance over its player's, in steady going.
+
+Results, same spot and load each time (per puppet at 360 s):
+
+| run | build | rule | snaps per puppet | sum | per puppet a minute |
+|---|---|---|---|---|---|
+| slope base0 | old | 0 | 11, 9, 18, 17, 11, 18, 11 | 95 | 2.3 |
+| lot flat0 | old | 0 | 12, 14, 19, 8, 17, 15, 54 (origin bot) | 139 | 2.1 without #7 |
+| lot flat1 | old (a copy onto the loaded DLL failed silently) | 0 | 11, 13, 13, 11, 12, 11, 10 | 81 | 1.9 |
+| lot flat2 | follow and closing | 0 | 10, 11, 15, 12, 11, 17, 9 | 85 | 2.0 |
+| lot flat3 | plus 1.2 s over the room | 0 | 6, 6, 8, 6, 5, 7, 7 | 45 | 1.07 |
+| lot flat4 | the same | 1 | 5, 2, 5, 1, 3, 4, 2 | 22 | 0.52 |
+
+The closing test alone did little (flat2): the snapped puppets were not closing. The time over the room halved them.
+
+### `armed_rule=1` on protocol 4
+
+flat3 against flat4 (same build, same load): rule 1 had half the snaps and forgot 1,138 of 5,453 shots (21 %) where rule
+0 forgot 2,703 of 5,604 (48 %). No error, nothing lost, all puppets live. Round 16 said the same (398 against 526, 18
+against 84 %). **Rule 1 is the default now** (`bda0bd0`); `armed_rule=0` gives the old rule.
+
+`pace kept` with rule 1 (flat4): walking 1.02 to 1.14 on all seven (the game walks a puppet at or a little over its
+player's speed, the chase included), running 0.43 to 1.10 (few samples; a puppet that raises its weapon for a burst
+slows down). It is measured only while the puppet is within 3 m of its spot, so it leaves out the puppets that had already
+fallen behind. Within that, the walk task is not slower than the player; what puts puppets behind is standing at
+obstacles and the start of each leg.

@@ -10,7 +10,7 @@ Commands below use `$env:RELEASE_WORK`: the maintainer's release folder, which h
 
 ## 1. Live checks that must pass first
 
-Use the DLL CI or `cargo build --release --locked` made from the commit you will tag, and the
+Use the DLL `cargo build --release --locked` made from the commit you will tag, and the
 trainer version you name in the changelog. Write each result into TESTLOG.md (date, build, what
 was seen) and the changelog entry.
 
@@ -54,7 +54,7 @@ into the DLL.
 
 Then:
 
-- `Cargo.toml` `version` is the one you release (CI refuses a tag that does not match it).
+- `Cargo.toml` `version` is the one you release.
 - If the wire format changed, `proto::VERSION` went up, the text in `src/lib.rs` (`version_text!`)
   says the same number (a test checks it), and the changelog says that every player must update.
 - `CHANGELOG.md`: move the entries from `## [Unreleased]` into `## [0.1.0] - YYYY-MM-DD` with
@@ -70,26 +70,22 @@ git -c credential.helper=manager push origin main
 git -c credential.helper=manager push origin v0.1.0
 ```
 
-Pushes that change `.github/workflows/` need the Git Credential Manager
-(`-c credential.helper=manager`): the `gh` token has no `workflow` scope and GitHub refuses them.
+This project does not use GitHub Actions: there are no workflow files. Build, test and publish
+locally.
 
-## 4. Let CI make the draft, then publish
-
-The tag starts `.github/workflows/build.yml`. Its `release` job checks that the tag matches
-`Cargo.toml`, takes the `## [0.1.0]` section of CHANGELOG.md as the text, and makes a **draft**
-release with `altify_mp.dll` and `SHA-256SUMS.txt`.
+## 4. Publish
 
 ```powershell
-gh run list -R Altify-Developing/altify-mp --workflow build.yml --limit 3
-gh run watch -R Altify-Developing/altify-mp <run id>
-gh release view v0.1.0 -R Altify-Developing/altify-mp
+cargo test --release --locked
+cargo build --release --locked
+certutil -hashfile target\release\altify_mp.dll SHA256   # write it into SHA-256SUMS.txt
+gh release create v0.1.0 -R Altify-Developing/altify-mp --title "Altify MP 0.1.0" --notes-file notes.md --prerelease target\release\altify_mp.dll SHA-256SUMS.txt THIRD-PARTY.md
 gh release download v0.1.0 -R Altify-Developing/altify-mp -D $env:RELEASE_WORK\rel-check-mp
 certutil -hashfile $env:RELEASE_WORK\rel-check-mp\altify_mp.dll SHA256
-gh release edit v0.1.0 -R Altify-Developing/altify-mp --draft=false --latest
 ```
 
-Before `--draft=false`: the hash matches `SHA-256SUMS.txt`, the text reads right, and the release
-names the trainer version it needs.
+The downloaded hash must match `SHA-256SUMS.txt`, and the text must name the trainer version it
+needs.
 
 ## 5. After the release
 

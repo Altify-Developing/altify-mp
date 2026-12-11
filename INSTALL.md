@@ -59,8 +59,8 @@ programs can flag that by behaviour. Why you can check it instead of trusting it
 
 - The source is public under the GPL. README, "Why antivirus may flag this", lists where the
   network code is (`src/net.rs`, `src/lan.rs`, `src/proto.rs`, `src/crypto.rs`).
-- Release DLLs are built by GitHub Actions from the tagged source (`.github/workflows/build.yml`)
-  and come with `SHA-256SUMS.txt`. You can also build it yourself (README, Build it yourself).
+- Release DLLs are built from the tagged source with `cargo build --release --locked` and
+  come with `SHA-256SUMS.txt`. You can also build it yourself (README, Build it yourself).
 - Nothing runs on the network until you `/host` or `/join`, and it stops on `/leave`.
 
 If your antivirus removes the DLL, restore it and add an exception for that one file, or build it

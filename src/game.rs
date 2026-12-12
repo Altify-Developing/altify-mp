@@ -12,7 +12,7 @@ use crate::proto::{EntPed, EntVeh, MAX_PEDS, MAX_VEHS, Move, NO_DRIVER, PlayerSt
 use crate::session::{Event, Role};
 use crate::world::{Candidate, RADIUS, Selector};
 use crate::ws_api::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -98,8 +98,12 @@ const LOCAL_RESPAWN_DELAY: Duration = Duration::from_secs(15);
 const LOCAL_RESPAWN_RETRY: Duration = Duration::from_secs(1);
 const LOCAL_RESPAWN_MAX_ATTEMPTS: u8 = 5;
 const CHAT_KEEP: usize = 8;
-/// Shared cars (/mpcar) the host keeps at once.
-const SHARED_CARS: usize = 8;
+/// Shared cars (/mpcar and peer cars) the host keeps at once.
+const SHARED_CARS: usize = 16;
+/// How often a joiner looks for the car the trainer just made.
+const SHARE_SCAN: Duration = Duration::from_millis(250);
+/// After one of our own spawns, the trainer journal is not news.
+const SHARE_QUIET: Duration = Duration::from_millis(500);
 /// Puppets in Jason's story model at once; more get the neutral person.
 const MAX_STORY_PUPPETS: usize = 3;
 /// The action a dead player's puppet plays (from the trainer's act list).
@@ -357,6 +361,54 @@ pub struct Remote {
     leaving: Option<Instant>,
 }
 
+/// The cars a peer makes in its own world, shared through the host.
+///
+/// A trainer spawn writes the journal in `carpool`. The script thread finds the new car near
+/// the player and queues one share. The host makes its copy (a normal local vehicle) and the
+/// mirror sends that copy to everyone except the owner. A share id is stable for the car's life.
+#[derive(Default)]
+struct CarShare {
+    /// Host: the joiner that made each local copy.
+    owners: HashMap<[u64; 2], u8>,
+    /// Host: (owner slot, share id) -> the host's local copy.
+    peers: BTreeMap<(u8, u16), [u64; 2]>,
+    /// Host: shares waiting for the worker to make a copy.
+    requests: Vec<(u8, u16, u64, [f32; 3], f32)>,
+    /// Joiner: share id -> the joiner's own car.
+    local: BTreeMap<u16, [u64; 2]>,
+    /// Joiner: cars this player made, so one let go of after driving can be shared again when
+    /// it is empty again.
+    own_cars: HashMap<[u64; 2], u64>,
+    /// Joiner: cars seen before the journal changed (traffic, not a spawn).
+    known: HashSet<[u64; 2]>,
+    /// Joiner: when each nearby handle was first seen, so a car seen a moment before the
+    /// journal is not rejected as old traffic.
+    first_seen: HashMap<[u64; 2], Instant>,
+    /// Joiner: a journal model to find, and the time to stop looking.
+    pending: Option<(u64, Instant)>,
+    /// Joiner: a trainer car we were sitting in when its journal arrived. It is shared after we
+    /// get out; while we drive it, the normal player car sync is the right one.
+    pending_own: Option<([u64; 2], u64)>,
+    /// Joiner: the last trainer-journal stamp and model.
+    journal: crate::carpool::JournalWatch,
+    /// Joiner: our own vehicle spawns write the journal too.
+    plugin_spawn: Option<Instant>,
+    /// When the script thread last looked.
+    scan: Option<Instant>,
+    /// Next share id (never 0).
+    next_id: u16,
+    /// Joiner: messages for the worker: (share, or the id alone for a removal).
+    out: Vec<ShareOut>,
+    /// Host: copies the game destroyed; the worker tells their owners.
+    gone: Vec<(u8, u16)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShareOut {
+    Share { id: u16, model: u64, pos: [f32; 3], heading: f32 },
+    Gone(u16),
+}
+
 struct Mirror {
     vehicle: bool,
     model: u64,
@@ -541,8 +593,10 @@ pub struct Shared {
     paints: HashMap<[u64; 2], u32>,
     /// Host: cars made for /mpcar (streamed like any vehicle), oldest first.
     shared_cars: Vec<[u64; 2]>,
-    /// Host: car requests waiting for the worker: (model, pos, heading).
+    /// Host: /mpcar requests waiting for the worker: (model, pos, heading).
     car_requests: Vec<(u64, [f32; 3], f32)>,
+    /// Peer cars: detection, the host's copies, and their stable ids.
+    carpool: CarShare,
     /// `/mpcam`: a test camera on a remote player's puppet.
     pub cam: Option<CamFollow>,
     /// /skin by name: (probe ped, model name), its key read by the tick.
@@ -555,6 +609,15 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 pub fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     f(g.get_or_insert_with(Shared::default))
+}
+
+/// Host: a local copy of a peer's car is no longer in the shared list. Returns its owner and id
+/// when it was a peer car, so the owner can be told.
+fn forget_shared(s: &mut Shared, car: [u64; 2]) -> Option<(u8, u16)> {
+    s.carpool.owners.remove(&car);
+    let key = s.carpool.peers.iter().find(|(_, v)| **v == car).map(|(k, _)| *k)?;
+    s.carpool.peers.remove(&key);
+    Some(key)
 }
 
 /// The host pause key. The first press opens the screen, the next press closes it and asks for
@@ -1443,6 +1506,7 @@ pub fn tick(h: &Host) {
             h.log(&format!("own state: in the air {air} (the game says {native_air}, {over:.1?} m over the ground)"));
         }
         s.own = Some(PlayerState { pos, heading: heading.rem_euclid(360.0), vel, mv, air, anim, health, weapon, vehicle: veh_model, outfit, ride, seat, aim, aim_at, shots: s.shots, t: clock_ms(now) });
+        car_share_tick(h, s, now);
     }
     // /skin by name: the probe ped's model key
     if let Some((probe, _, key @ None)) = s.model_probe.as_mut() {
@@ -1517,6 +1581,15 @@ pub fn tick(h: &Host) {
                 m.painted = false;
             }
         }
+    }
+    // A host copy of a peer's car the game destroyed: the owner is told, and the mirror drops it
+    // for everyone else. The handle is already gone; it is not queued for deletion.
+    let peer_gone: Vec<((u8, u16), [u64; 2])> = s.carpool.peers.iter().filter(|(_, v)| !exists(**v)).map(|(k, v)| (*k, *v)).collect();
+    for (key, car) in peer_gone {
+        s.carpool.peers.remove(&key);
+        s.carpool.owners.remove(&car);
+        s.shared_cars.retain(|v| *v != car);
+        s.carpool.gone.push(key);
     }
     s.lost += lost.len() as u32;
     s.to_delete.append(&mut lost);
@@ -2207,6 +2280,126 @@ fn steer(h: &Host, e: [u64; 2], track: &Track, t: f64, w: &mut Walk, now: Instan
     res
 }
 
+/// Worker: read the trainer's spawn journal and queue the model for the script thread. The
+/// worker may block on disk; the script thread never does. The file is rewritten for every
+/// spawn, so a changed stamp is news even when the model is the same as the last one.
+fn poll_journal(now: Instant) {
+    let Some(path) = crate::carpool::journal_path() else {
+        with(|s| {
+            let _ = s.carpool.journal.observe(None, None);
+        });
+        return;
+    };
+    let stamp = std::fs::metadata(&path).ok().and_then(|m| {
+        let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        Some((at, m.len()))
+    });
+    let text = if stamp.is_some() { std::fs::read_to_string(&path).ok() } else { None };
+    let model = text.as_deref().and_then(crate::carpool::journal_model);
+    with(|s| {
+        let fresh = s.carpool.journal.observe(stamp, model);
+        if let Some(model) = fresh
+            && !s.carpool.plugin_spawn.is_some_and(|t| now.duration_since(t) < SHARE_QUIET)
+        {
+            s.carpool.pending = Some((model, now + crate::carpool::PENDING));
+        }
+    });
+}
+
+/// Joiner: record a local car and queue its one share message, unless it is already shared or
+/// the per-player cap is full.
+fn share_local(s: &mut Shared, handle: [u64; 2], model: u64, pos: [f32; 3], heading: f32) {
+    s.carpool.own_cars.insert(handle, model);
+    if s.carpool.local.values().any(|v| *v == handle) || s.carpool.local.len() >= crate::carpool::MAX_LOCAL {
+        return;
+    }
+    let id = crate::carpool::next_share_id(&mut s.carpool.next_id, &s.carpool.local);
+    s.carpool.local.insert(id, handle);
+    s.carpool.out.push(ShareOut::Share { id, model, pos, heading });
+}
+
+/// Joiner: a trainer-spawned car near us is shared once, and a local shared car that is gone
+/// (destroyed, removed, or entered) is withdrawn. The trainer writes the model hash to its
+/// journal; the game's vehicle list gives the handle and the place. The journal is not enough
+/// alone: a failed spawn writes it too, and ambient cars have models as well.
+fn car_share_tick(h: &Host, s: &mut Shared, now: Instant) {
+    if s.role != Some(Role::Joiner) || s.carpool.scan.is_some_and(|t| now.duration_since(t) < SHARE_SCAN) {
+        return;
+    }
+    s.carpool.scan = Some(now);
+    let exists = |e: [u64; 2]| h.native(DOES_ENTITY_EXIST, &e).is_ok_and(|r| r[0] & 0xff != 0);
+    let gone: Vec<(u16, [u64; 2])> = s.carpool.local.iter().filter(|(_, e)| **e == s.own_vehicle || !exists(**e)).map(|(id, e)| (*id, *e)).collect();
+    for (id, car) in gone {
+        s.carpool.local.remove(&id);
+        if !exists(car) {
+            s.carpool.own_cars.remove(&car);
+        }
+        s.carpool.out.push(ShareOut::Gone(id));
+    }
+    // "Spawn and sit in": the journal can arrive while we drive it. Until we get out, the
+    // player car sync is the right one; after that, share this exact handle.
+    if let Some((model, _)) = s.carpool.pending
+        && s.own.is_some_and(|o| o.vehicle == model)
+        && s.own_vehicle[0] != 0
+    {
+        s.carpool.pending_own = Some((s.own_vehicle, model));
+    }
+    // A car we were sitting in when it spawned: once we are out and it still exists, share it.
+    if let Some((handle, model)) = s.carpool.pending_own {
+        if s.own_vehicle == handle {
+            // still driving it
+        } else if exists(handle) {
+            let pos = h.native(GET_ENTITY_COORDS, &[handle[0], handle[1], 0]).map(|r| to_v3(&r)).ok();
+            let heading = h.native(GET_ENTITY_HEADING, &handle).map_or(0.0, |r| f32::from_bits(r[0] as u32)).rem_euclid(360.0);
+            if let Some(pos) = pos.filter(|p| p.iter().all(|c| c.is_finite())) {
+                share_local(s, handle, model, pos, heading);
+                s.carpool.pending = None;
+            }
+            s.carpool.pending_own = None;
+        } else {
+            s.carpool.pending_own = None;
+        }
+    }
+    let Some(own) = s.own.map(|o| o.pos) else { return };
+    let cars = h.nearby(NEARBY_VEHICLES, own, crate::carpool::REACH, 32);
+    let mut excluded: HashSet<[u64; 2]> = s.carpool.local.values().copied().collect();
+    excluded.extend(s.mirrors.values().filter_map(|m| if m.vehicle { if let Puppet::Live(e) = m.puppet { Some(e) } else { None } } else { None }));
+    excluded.extend(s.players.values().filter_map(|r| if let Puppet::Live(e) = r.car { Some(e) } else { None }));
+    excluded.insert(s.own_vehicle);
+    // A car we made earlier is empty again after we drove it: share it once more. The player
+    // car sync takes over while we sit in it, so this only runs on foot.
+    let again: Vec<([u64; 2], u64)> = s.carpool.own_cars.iter().filter(|(h, _)| **h != s.own_vehicle && !excluded.contains(*h) && !s.carpool.local.values().any(|v| v == *h) && exists(**h)).map(|(h, m)| (*h, *m)).collect();
+    for (handle, model) in again {
+        let pos = h.native(GET_ENTITY_COORDS, &[handle[0], handle[1], 0]).map(|r| to_v3(&r)).ok();
+        let heading = h.native(GET_ENTITY_HEADING, &handle).map_or(0.0, |r| f32::from_bits(r[0] as u32)).rem_euclid(360.0);
+        if let Some(pos) = pos.filter(|p| p.iter().all(|c| c.is_finite())) {
+            share_local(s, handle, model, pos, heading);
+        }
+    }
+    let recent: HashSet<[u64; 2]> = s.carpool.first_seen.iter().filter(|(_, at)| now.duration_since(**at) < Duration::from_secs(1)).map(|(h, _)| *h).collect();
+    if let Some((model, until)) = s.carpool.pending {
+        if now <= until && s.carpool.local.len() < crate::carpool::MAX_LOCAL {
+            if let Some(car) = crate::carpool::candidate(model, own, &cars, &s.carpool.known, &recent, &excluded) {
+                let heading = h.native(GET_ENTITY_HEADING, &car.handle).map_or(0.0, |r| f32::from_bits(r[0] as u32)).rem_euclid(360.0);
+                share_local(s, car.handle, car.model, car.pos, heading);
+                s.carpool.pending = None;
+            }
+        } else if now > until {
+            s.carpool.pending = None;
+        }
+    }
+    // Keep the previous scan as the baseline. A car seen a moment before the journal is in
+    // `first_seen` and is allowed through `recent`; an old same-model car is not.
+    for car in &cars {
+        s.carpool.first_seen.entry(car.handle).or_insert(now);
+    }
+    let current: HashSet<[u64; 2]> = cars.iter().map(|c| c.handle).collect();
+    s.carpool.first_seen.retain(|h, _| current.contains(h));
+    if s.carpool.pending.is_none() {
+        s.carpool.known = current;
+    }
+}
+
 /// Host: the clock, the weather and the ambient entities near any player.
 fn host_world(h: &Host, s: &mut Shared, now: Instant) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2285,7 +2478,8 @@ fn host_world(h: &Host, s: &mut Shared, now: Instant) {
             veh_handles.insert(id, e.handle);
             // the driver, if it is one of the peds we stream
             let driver = n(GET_PED_IN_VEHICLE_SEAT, &[e.handle[0], e.handle[1], (-1i64) as u64]).map(|r| [r[0], r[1]]).filter(|d| d[0] != 0).and_then(|d| pid.id_of(d)).unwrap_or(NO_DRIVER);
-            EntVeh { id, model: e.model, pos: e.pos, heading, vel, driver, colour: [paints.get(&e.handle).copied().unwrap_or(0), 0] }
+            let owner = s.carpool.owners.get(&e.handle).copied();
+            EntVeh { id, model: e.model, pos: e.pos, heading, vel, driver, colour: [paints.get(&e.handle).copied().unwrap_or(0), 0], owner }
         })
         .collect();
     s.paints.retain(|h, _| veh_handles.values().any(|v| v == h));
@@ -2303,6 +2497,8 @@ pub struct Worker {
     last_redraw: Instant,
     last_look: Option<Instant>,
     room: String,
+    /// The trainer journal is read on the worker, not the script thread.
+    last_journal: Option<Instant>,
     /// A skin was picked (/skin or the saved one for this world): the real model is not sent.
     skin_chosen: bool,
     /// The model key sent as our skin (our real model).
@@ -2330,7 +2526,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0 }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), last_journal: None, skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0 }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -2340,6 +2536,10 @@ impl Worker {
             self.command(h, c);
         }
         let now = Instant::now();
+        if self.last_journal.is_none_or(|t| now.duration_since(t) >= SHARE_SCAN) {
+            self.last_journal = Some(now);
+            poll_journal(now);
+        }
         let Some(c) = self.client.as_mut() else {
             self.cleanup_puppets(h);
             self.try_rejoin(h, now);
@@ -2414,9 +2614,9 @@ impl Worker {
             c.send_world(hh, mm, ss, w);
         }
         // hits on puppets go to their players; the host's paint reads; seats; shared cars
-        let (hits, paint_job, requests) = with(|s| {
+        let (hits, paint_job, requests, shares, gone) = with(|s| {
             let job = s.veh_handles.values().find(|v| !s.paints.contains_key(*v)).copied();
-            (std::mem::take(&mut s.hits_out), job, std::mem::take(&mut s.car_requests))
+            (std::mem::take(&mut s.hits_out), job, std::mem::take(&mut s.car_requests), std::mem::take(&mut s.carpool.requests), std::mem::take(&mut s.carpool.gone))
         });
         for (slot, amount) in hits {
             c.report_hit(slot, amount, 0);
@@ -2428,7 +2628,20 @@ impl Worker {
             });
         }
         for (model, pos, heading) in requests {
-            self.shared_car(h, model, pos, heading);
+            Self::shared_car(h, model, pos, heading);
+        }
+        for (slot, id, model, pos, heading) in shares {
+            Self::shared_car_for(h, slot, id, model, pos, heading);
+        }
+        let out = with(|s| std::mem::take(&mut s.carpool.out));
+        for o in out {
+            match o {
+                ShareOut::Share { id, model, pos, heading } => c.request(crate::proto::Request::ShareCar { id, model, pos, heading }),
+                ShareOut::Gone(id) => c.request(crate::proto::Request::UnshareCar { id }),
+            }
+        }
+        for (slot, id) in gone {
+            c.shared_car_gone(slot, id);
         }
         self.mirror_extras(h);
         self.puppets(h, now);
@@ -2519,7 +2732,7 @@ impl Worker {
                 let d = o.heading.to_radians();
                 let pos = [o.pos[0] - d.sin() * 5.0, o.pos[1] + d.cos() * 5.0, o.pos[2] + 0.5];
                 if c.session().role == Role::Host {
-                    self.shared_car(h, model, pos, o.heading);
+                    Self::shared_car(h, model, pos, o.heading);
                 } else {
                     c.request(crate::proto::Request::SpawnCar { model, pos, heading: o.heading });
                     say(h, "asked the host for the car");
@@ -2655,6 +2868,7 @@ impl Worker {
             s.paints.clear();
             s.hits_out.clear();
             s.car_requests.clear();
+            s.carpool = CarShare::default();
             s.pending_hurt = 0;
             s.snap_remotes = false;
             s.host_pause_open = false;
@@ -2722,6 +2936,15 @@ impl Worker {
                         }
                     }
                 }
+                let gone: Vec<((u8, u16), [u64; 2])> = s.carpool.peers.iter().filter(|((owner, _), _)| *owner == slot).map(|(k, v)| (*k, *v)).collect();
+                for (key, car) in gone {
+                    s.carpool.peers.remove(&key);
+                    s.carpool.owners.remove(&car);
+                    s.shared_cars.retain(|v| *v != car);
+                    s.to_delete.push(car);
+                }
+                // a car request from the player that just left must not make a host car
+                s.carpool.requests.retain(|(owner, ..)| *owner != slot);
             }
             Event::Chat { name, text, .. } => {
                 lines.push(format!("{name}: {text}"));
@@ -2779,6 +3002,28 @@ impl Worker {
                 // a few waiting at most (each is a spawn on the worker)
                 if s.car_requests.len() < SHARED_CARS {
                     s.car_requests.push((model, pos, heading));
+                }
+            }
+            Event::ShareCar { slot, id, model, pos, heading } => {
+                // The host makes one local copy. The owner already has its own car; the mirror
+                // leaves the host's copy out for that owner only.
+                if s.role == Some(Role::Host) && s.carpool.requests.len() < SHARED_CARS {
+                    s.carpool.requests.push((slot, id, model, pos, heading));
+                }
+            }
+            Event::UnshareCar { slot, id } => {
+                if let Some(car) = s.carpool.peers.remove(&(slot, id)) {
+                    s.carpool.owners.remove(&car);
+                    s.shared_cars.retain(|v| *v != car);
+                    s.to_delete.push(car);
+                }
+            }
+            Event::Request { req: crate::proto::Request::ShareCar { .. } | crate::proto::Request::UnshareCar { .. }, .. } => {}
+            Event::SharedCarGone { id } => {
+                // The host says its copy is gone (destroyed). The joiner's own copy goes too.
+                if let Some(car) = s.carpool.local.remove(&id) {
+                    s.carpool.own_cars.remove(&car);
+                    s.to_delete.push(car);
                 }
             }
             Event::Look { slot, look } => {
@@ -2900,6 +3145,7 @@ impl Worker {
             if model != 0
                 && let Some(p) = pose
             {
+                with(|s| s.carpool.plugin_spawn = Some(now));
                 let got = h.spawn_vehicle(model, p.pos, p.heading);
                 if let Err(e) = got {
                     h.log(&format!("error: car puppet {model:x} for player {slot} could not spawn ({e}), trying again"));
@@ -3030,7 +3276,12 @@ impl Worker {
             h.delete_entity(e);
         }
         if let Some((k, vehicle, model, p)) = make {
-            let got = if vehicle { h.spawn_vehicle(model, p.pos, p.heading) } else { h.spawn_ped(&format!("{model:016x}"), p.pos, p.heading) };
+            let got = if vehicle {
+                with(|s| s.carpool.plugin_spawn = Some(now));
+                h.spawn_vehicle(model, p.pos, p.heading)
+            } else {
+                h.spawn_ped(&format!("{model:016x}"), p.pos, p.heading)
+            };
             let spare = with(|s| {
                 s.mirror_cost.spawns += 1;
                 match s.mirrors.get_mut(&k) {
@@ -3049,7 +3300,7 @@ impl Worker {
     }
 
     /// Host: a car in our world for everyone (an /mpcar request). At most SHARED_CARS kept.
-    fn shared_car(&mut self, h: &Host, model: u64, pos: [f32; 3], heading: f32) {
+    fn shared_car(h: &Host, model: u64, pos: [f32; 3], heading: f32) {
         match h.spawn_vehicle(model, pos, heading) {
             Ok(v) => {
                 let old = with(|s| {
@@ -3057,11 +3308,43 @@ impl Worker {
                     (s.shared_cars.len() > SHARED_CARS).then(|| s.shared_cars.remove(0))
                 });
                 if let Some(o) = old {
+                    let owner = with(|s| forget_shared(s, o));
+                    if let Some((slot, id)) = owner {
+                        with(|s| s.carpool.gone.push((slot, id)));
+                    }
                     h.delete_entity(o);
                 }
                 say(h, "a shared car is in the world");
             }
             Err(_) => say(h, &format!("no car from {model:016x}")),
+        }
+    }
+
+    /// Host: one joiner made a car. Keep one local copy under (owner, id), and let the mirror
+    /// send it to everyone else. A repeated id moves the same copy instead of making another.
+    fn shared_car_for(h: &Host, slot: u8, id: u16, model: u64, pos: [f32; 3], heading: f32) {
+        // One share id is one car. A repeated message is not a second car and is not moved from
+        // the worker thread (`place_entity` is script-thread only).
+        if with(|s| s.carpool.peers.contains_key(&(slot, id))) {
+            return;
+        }
+        match h.spawn_vehicle(model, pos, heading) {
+            Ok(v) => {
+                let old = with(|s| {
+                    s.shared_cars.push(v);
+                    s.carpool.peers.insert((slot, id), v);
+                    s.carpool.owners.insert(v, slot);
+                    (s.shared_cars.len() > SHARED_CARS).then(|| s.shared_cars.remove(0))
+                });
+                if let Some(o) = old {
+                    let owner = with(|s| forget_shared(s, o));
+                    if let Some((slot, id)) = owner {
+                        with(|s| s.carpool.gone.push((slot, id)));
+                    }
+                    h.delete_entity(o);
+                }
+            }
+            Err(_) => h.log(&format!("error: shared car {model:016x} from #{slot} could not spawn")),
         }
     }
 

@@ -6,6 +6,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub mod carpool;
 pub mod client;
 pub mod crypto;
 pub mod game;
@@ -51,7 +52,7 @@ pub(crate) fn guard<R: Default>(what: &'static str, f: impl FnOnce() -> R) -> R 
 /// party need the same protocol (`proto::VERSION`; a test keeps the two in step).
 macro_rules! version_text {
     () => {
-        concat!(env!("CARGO_PKG_VERSION"), " (protocol 6)")
+        concat!(env!("CARGO_PKG_VERSION"), " (protocol 7)")
     };
 }
 const VERSION_TEXT: &str = version_text!();

@@ -21,10 +21,11 @@ two real routers is untested.
 
 ## [0.2.4] - unreleased
 
-Still protocol 6.
+Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player updates together.
 
 ### Added
 
+- An empty car spawned through the trainer menu now appears for every player, and goes when it is removed, destroyed, or its owner gets in. The trainer writes the spawned model to `%LOCALAPPDATA%\worldsmith\spawn-journal.txt`; the joiner finds the new car next to itself, sends a stable share id to the host, and the host's copy is mirrored to everyone except the owner. Host-made cars already came through the world mirror and keep working. Bounded to 6 cars per player and 16 host copies; one share a second per player (removals are not limited). Unit and session tested; not seen live.
 - Actions started with `/act` now play on the other players' puppets too, like `/e` and `/anim`.
   The action still runs on your own game; `/act` is not taken over. Unit tested.
 - Improved player blips on the minimap and the pause map: each player has their own colour, in the

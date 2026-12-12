@@ -13,7 +13,7 @@ walks, runs, drives, rides, emotes and falls when hit, wearing their own clothes
 No port forwarding, VPN or server is needed: `/host` and `/join <pass>` find each other through
 the local network, public lookup services and relays.
 
-Based on Altify MP 0.2.2, protocol 6 (Menu > Plugins shows both). Needs the
+Based on Altify MP 0.2.2, protocol 7 (Menu > Plugins shows both). Needs the
 [wstrainer-expanded](https://github.com/Altify-Developing/wstrainer-expanded) trainer with plugin
 API 1.9. Installing, updating, removing and reporting a bug: [INSTALL.md](INSTALL.md). What
 changed: [CHANGELOG.md](CHANGELOG.md).
@@ -36,6 +36,7 @@ read mostly from the logs ([TESTLOG.md](TESTLOG.md)).
 | Weapons, aiming, shots on puppets | seen live; some shots do not show, armed puppets fall behind now and then |
 | The host's time, weather, people and traffic | seen live with bots |
 | Shared cars (`/mpcar`) | seen live riding; driving together is not synced |
+| A trainer-spawned empty car reaching the other players | unit and session tested; not seen live |
 | Internet lookup (n0 DNS, DHT) and the relay path | seen live bot to bot on one PC |
 | Two real players on two PCs, hole punching through two real routers | untested |
 | Your own relay or pkarr server (RELAY.md) | untested |
@@ -73,7 +74,7 @@ The full steps, with updating, removing and bug reports, are in [INSTALL.md](INS
 1. You need wstrainer-expanded (worldsmith-expanded) with plugin API **1.9** or newer. Menu > Plugins lists the
    plugins it loaded, with their versions. Every player needs the same plugin version: a
    player with another one is told "version mismatch" and who has to update. This version
-   speaks protocol 6 (smaller movement and world messages): a protocol 5 player and a protocol 6
+   speaks protocol 7 (a joiner can share a car it made): a protocol 6 player and a protocol 7
    host are told "version mismatch". Protocol 5 turned the pass into keys differently from
    protocol 4, so a protocol 4 player doesn't find a newer host at all ("no host found"):
    everyone updates together.
@@ -168,6 +169,8 @@ For a strict school or office network, or a fully private setup:
 | `/skin <model>` | Your model as everyone sees it (a ped-models name or a 16-digit key), remembered per world. Unset, everyone sees the model you're really playing |
 | `/mpcar [model key]` | A car for everyone: the host makes it in its world (the car you're in, or that model). Get in as a passenger and everyone sees you seated in it |
 
+A car you spawn from the trainer menu is shared automatically when the trainer's spawn journal says it is ready. An empty car stays in its creator's game until then; if it does not appear, `/mpcar <model key>` is the manual fallback.
+
 Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), `/mpcam <slot>`
 (a camera on a player), `/mphurt <slot> <n>`, `/mpshot <file> <w> <h>` (the HUD as a picture).
 
@@ -191,7 +194,7 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 - **From the host:** time of day, weather, and up to 64 people and 32 cars within 150 m of any
   player, with their drivers and paint. Joiners' own people and traffic are turned off, so
   everyone sees the host's.
-- **Shared cars** (`/mpcar`), and riding in them together.
+- **Shared cars**: trainer-spawned cars (empty or occupied) appear for every player, and `/mpcar` makes one on demand. Riding in them together works; driving a shared car together does not.
 - **Chat**, and name tags over everyone.
 
 **Not shared (yet):**
@@ -261,7 +264,7 @@ host_pause=1           # host: keep the world running while your pause menu is o
 | `/players` shows `relay` with a high round trip | Your routers don't allow a direct link. It still works, a little slower. The host can allow the game through the firewall, or use a VPN |
 | "the party is full (8 players)" | The world has 8 players. Someone has to leave |
 | Joined, but you can't see anyone | Stand near the host: people and traffic are streamed within 150 m. Check `/players` |
-| A car I spawned is not on my friend's screen | The car you are in syncs automatically. An empty car stays in your game: use `/mpcar [model]` to put one in everyone's world. |
+| A car I spawned is not on my friend's screen | The car you are in syncs automatically, and a trainer-spawned empty car is shared when the trainer's spawn journal says it is ready. If it still does not appear, use `/mpcar [model]` as the manual fallback. |
 | My action is not on my friend's screen | Use `/e <action>`, `/act <action>` or `/anim <action>`. Actions started from the trainer menu are not sent. |
 | No name tags or chat on screen | The HUD shows only while the game window has the focus and the menu is closed |
 | Windows Firewall prompt | Allow on private networks (see [Host a world](#host-a-world)) |

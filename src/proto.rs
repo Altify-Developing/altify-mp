@@ -19,7 +19,9 @@ pub const MAGIC: [u8; 2] = *b"AM";
 /// left out (`Mirror`, `MirrorAck` replace `Peds`, `Vehs`). Player states are quantised too
 /// (`W::state`): position in 1/128 m, heading in 65536ths of a turn, velocity in 1/64 m/s, the
 /// aim point from the position, and fields that are zero left out behind a flags byte.
-pub const VERSION: u8 = 6;
+/// 7: a joiner can share a car it made, with a stable id, and say when that car is gone. The
+/// host keeps the owner's copy out of the mirror it sends back to that owner.
+pub const VERSION: u8 = 7;
 /// The bit of a state's move byte that says "in the air".
 const AIR: u8 = 0x80;
 /// A state's position steps a metre (in 24 bits each: up to 65 km), velocity and aim point steps.
@@ -153,6 +155,9 @@ pub struct EntVeh {
     pub driver: u16,
     /// The paint hash, and a second value kept for later (0 = not known).
     pub colour: [u32; 2],
+    /// The joiner that made this car, when the host made it for a shared car. Not on the wire:
+    /// it keeps the host from sending a car back to the player that already has it.
+    pub owner: Option<u8>,
 }
 
 /// What does not change while an entity is mirrored: its model, and for a car its mirrored driver
@@ -211,8 +216,13 @@ pub struct Roster {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
-    /// A car the joiner spawned, for the host to make in its world (later phase).
+    /// A car the joiner asked for with `/mpcar`, for the host to make in its world.
     SpawnCar { model: u64, pos: [f32; 3], heading: f32 },
+    /// A car the joiner made in its own world (the trainer spawns it), which the host makes too.
+    /// `id` is stable for that car for this session.
+    ShareCar { id: u16, model: u64, pos: [f32; 3], heading: f32 },
+    /// The car with that id is gone (removed, destroyed, or the player got in it).
+    UnshareCar { id: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +261,8 @@ pub enum Msg {
     Look { look: String },
     /// Host to all: the look of `slot`.
     LookOf { slot: u8, look: String },
+    /// Host to a joiner: the shared car `id` is gone, so the joiner's own copy goes too.
+    SharedCarGone { id: u16 },
 }
 
 /// Longest look text (sizes and up to 96 kits).
@@ -483,6 +495,23 @@ pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
             w.v3(*pos);
             w.f32(*heading);
         }
+        Msg::Request(Request::ShareCar { id, model, pos, heading }) => {
+            w.u8(18);
+            w.u8(2);
+            w.u16(*id);
+            w.u64(*model);
+            w.v3(*pos);
+            w.f32(*heading);
+        }
+        Msg::Request(Request::UnshareCar { id }) => {
+            w.u8(18);
+            w.u8(3);
+            w.u16(*id);
+        }
+        Msg::SharedCarGone { id } => {
+            w.u8(27);
+            w.u16(*id);
+        }
         Msg::Bye => w.u8(19),
         Msg::Hit { target, amount, weapon } => {
             w.u8(20);
@@ -558,6 +587,10 @@ impl<'a> R<'a> {
     }
     fn u16(&mut self) -> Result<u16, Bad> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn nonzero_u16(&mut self) -> Result<u16, Bad> {
+        let v = self.u16()?;
+        if v == 0 { Err(Bad("zero")) } else { Ok(v) }
     }
     fn u32(&mut self) -> Result<u32, Bad> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
@@ -786,8 +819,11 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
         26 => Msg::MirrorAck { seq: r.u16()?, bits: r.u32()? },
         18 => match r.u8()? {
             1 => Msg::Request(Request::SpawnCar { model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
+            2 => Msg::Request(Request::ShareCar { id: r.nonzero_u16()?, model: r.u64()?, pos: r.v3(WORLD)?, heading: r.heading()? }),
+            3 => Msg::Request(Request::UnshareCar { id: r.nonzero_u16()? }),
             _ => return Err(Bad("request")),
         },
+        27 => Msg::SharedCarGone { id: r.nonzero_u16()? },
         19 => Msg::Bye,
         22 => Msg::Look { look: r.look()? },
         23 => Msg::LookOf { slot: r.slot()?, look: r.look()? },
@@ -843,6 +879,9 @@ mod tests {
             Msg::Mirror(MirrorFrame { t: 1, seq: 2, anchor: [-25_000, 0, 25_000], ..MirrorFrame::default() }),
             Msg::MirrorAck { seq: 65_535, bits: 0x8000_0001 },
             Msg::Request(Request::SpawnCar { model: 5, pos: [0.0; 3], heading: 1.0 }),
+            Msg::Request(Request::ShareCar { id: 7, model: 5, pos: [1.0, 2.0, 3.0], heading: 1.0 }),
+            Msg::Request(Request::UnshareCar { id: 7 }),
+            Msg::SharedCarGone { id: 7 },
             Msg::Bye,
             Msg::Hit { target: 0, amount: 25, weapon: 7 },
             Msg::HitYou { by: 3, amount: 1000, weapon: 0 },
@@ -914,7 +953,8 @@ mod tests {
         assert_eq!(with(Msg::Chat { text: " ".into() }, |_| {}), Err(Bad("characters")), "blank chat");
         assert_eq!(with(Msg::Skin { model: "ab".into() }, |b| b[H + 2] = b'/'), Err(Bad("characters")), "model path");
         assert_eq!(with(Msg::Skin { model: "ab".into() }, |b| b[H + 1] = 33), Err(Bad("long string")));
-        assert_eq!(with(Msg::Request(Request::SpawnCar { model: 1, pos: [0.0; 3], heading: 0.0 }), |b| b[H + 1] = 2), Err(Bad("request")));
+        assert_eq!(with(Msg::Request(Request::SpawnCar { model: 1, pos: [0.0; 3], heading: 0.0 }), |b| b[H + 1] = 4), Err(Bad("request")));
+        assert_eq!(with(Msg::Request(Request::ShareCar { id: 7, model: 1, pos: [0.0; 3], heading: 0.0 }), |b| b[H + 2..H + 4].copy_from_slice(&0u16.to_le_bytes())), Err(Bad("zero")));
         assert_eq!(decode(&vec![0; MAX_PLAIN + 1]), Err(Bad("too big")));
         assert_eq!(with(Msg::Hit { target: 1, amount: 5, weapon: 0 }, |b| b[H + 2..H + 4].copy_from_slice(&0u16.to_le_bytes())), Err(Bad("hit")), "no damage");
         assert_eq!(with(Msg::Look { look: "K=1:1".into() }, |b| b[H + 3] = b'<'), Err(Bad("characters")), "look text checked");

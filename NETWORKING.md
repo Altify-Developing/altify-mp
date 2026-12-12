@@ -104,19 +104,34 @@ DHT make up most of that size.
   and actions 2 a second; skins (a respawn in every game) one per 5 s (burst 3); a change of car,
   outfit or weapon one a second (burst 4), beyond which the last ones are kept; car requests one
   per 5 s, within 30 m of the player asking; hits only between players within 1 km of each other;
-  aim points within 80 m of the player. Mirrored entity ids stay within the budgets (64 people,
-  32 cars), and a host can't have a joiner make story leads as its people.
+  aim points within 80 m of the player. A trainer-spawned car is shared once a second at most
+  (burst 3); its removal is not limited, so a copy cannot be left behind. Mirrored entity ids
+  stay within the budgets (64 people, 32 cars), and a host can't have a joiner make story leads
+  as its people.
 - **Versions:** the protocol version is in every sealed frame and in the joiner's hello. It is
-  **6 now** (this release): quantised player states, the mirrored world per joiner with its
-  interest mask and acknowledgements. 5 brought the stronger pass keys, the hello that proves
-  the pass and the host's instance number. A protocol 5 player and a protocol 6 player are told
-  "version mismatch" with both numbers. A frame of another version is
+  **7 now** (this release): a joiner can share an empty car it made, and the host mirrors that
+  car to everyone except its owner. 6 was quantised player states, the mirrored world per joiner
+  with its interest mask and acknowledgements. 5 brought the stronger pass keys, the hello that
+  proves the pass and the host's instance number. A protocol 6 player and a protocol 7 player are
+  told "version mismatch" with both numbers. A frame of another version is
   never parsed; the joiner is told "version mismatch" with both numbers and who must update, and
   the host is told once that someone with another version tried to join.
 
-### Wire format of movement (protocol 6)
+### Shared cars (protocol 7)
 
-Plaintext of every frame, little endian: `"AM"`, version (6), sender session (u32), counter (u64,
+A car made through the trainer menu is not made by the game's normal traffic spawner. The
+joiner watches `%LOCALAPPDATA%\worldsmith\spawn-journal.txt` (the trainer writes `try <model>`
+then `ok <model>`) and looks for a new car of that model next to itself. It sends `ShareCar`
+with a stable, nonzero `u16` id, the model and the place. The host makes one local copy. The
+world mirror sends that copy with its owner slot; `send_entities` leaves it out for that owner
+only, so the owner does not get a second car. The owner sends `UnshareCar` when it enters,
+destroys or removes the car, or leaves. One copy per `(owner, id)`; a repeated message does not
+make or move a car. Six local cars per player and sixteen host copies are kept; the oldest host
+copy is deleted and its owner is told `SharedCarGone`.
+
+### Wire format of movement (protocol 7)
+
+Plaintext of every frame, little endian: `"AM"`, version (7), sender session (u32), counter (u64,
 top bit set for datagrams), type (u8), body. The body is checked field by field and trailing bytes
 are refused (`src/proto.rs`).
 

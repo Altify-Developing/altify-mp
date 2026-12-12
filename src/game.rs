@@ -73,6 +73,8 @@ const PED_DENSITY: [u64; 3] = [0x20E1_0293_D13A_DD21, 0x1DF5_91DA_54F2_AAC0, 0x5
 const TRAFFIC_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB, 0x48E2_4B32_73B0_167D];
 
 const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
+/// (vehicle 2 cells, 3 more) as the trainer calls it.
+const SET_VEHICLE_ON_GROUND_PROPERLY: u64 = 0xFE1F_80AD_8D9C_CCDA;
 const STATE_EVERY: Duration = Duration::from_millis(50);
 /// A vehicle puppet farther than this (m) from where it should be is put there at once; nearer,
 /// the correction is spread over a few frames (interp::Smooth).
@@ -167,6 +169,8 @@ static PAUSE_GATE: AtomicBool = AtomicBool::new(false);
 /// A gap between two frames of our tick longer than this means the game stopped running
 /// scripts (a pause, a loading screen): remote puppets snap to their newest state after it.
 const PAUSE_GAP: Duration = Duration::from_millis(750);
+/// A stop of the game's scripts this long is written to the log.
+const STALL_NOTE: Duration = Duration::from_secs(5);
 
 /// `Some(true/false)` means the gate applied and the native calls succeeded/failed. `None` means
 /// the gate is off: normal pause behavior; the only native call then gives a thread we held its
@@ -524,11 +528,51 @@ struct Mirror {
     smooth: Smooth,
     /// When the puppet was last seen to exist.
     checked: Option<Instant>,
+    /// A parked vehicle: how far our ground puts it from the host's height (the host's world may
+    /// not have the ground loaded there, so its height can be off), once it was settled.
+    ground: GroundFix,
+}
+
+/// Slower than this (m/s) with no driver, a mirrored vehicle is parked: it is put on our ground.
+const PARKED_SPEED: f32 = 0.5;
+/// A ground fix bigger than this (m) is not trusted (a bridge, a tunnel, a probe that missed).
+const GROUND_FIX_MAX: f32 = 4.0;
+/// The parked fix is tried again after this long (the ground may stream in later).
+const GROUND_FIX_RETRY: Duration = Duration::from_secs(3);
+
+/// The height correction of a parked mirrored vehicle: the host's world may not have the ground
+/// loaded where it is (a car made for a joiner far from the host), so its height there can float.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroundFix {
+    /// Added to the host's height while parked.
+    dz: f32,
+    /// When it was last settled (None: not yet, or moving).
+    at: Option<Instant>,
+}
+
+impl GroundFix {
+    /// What to do this frame: `Some(true)` settle it on our ground now (then `settled`), else the
+    /// height to place it at.
+    fn plan(&mut self, parked: bool, z: f32, now: Instant) -> (bool, f32) {
+        if !parked {
+            *self = GroundFix::default();
+            return (false, z);
+        }
+        let due = self.at.is_none_or(|t| now.saturating_duration_since(t) >= GROUND_FIX_RETRY);
+        (due, z + self.dz)
+    }
+    /// After settling: where the game put it, against the host's height.
+    fn settled(&mut self, host_z: f32, settled_z: Option<f32>, now: Instant) {
+        self.at = Some(now);
+        if let Some(z) = settled_z.filter(|z| z.is_finite() && (z - host_z).abs() <= GROUND_FIX_MAX) {
+            self.dz = z - host_z;
+        }
+    }
 }
 
 impl Mirror {
     fn new(vehicle: bool, model: u64, now: Instant) -> Self {
-        Mirror { vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default(), paint: 0, painted: false, driver: NO_DRIVER, seated: false, smooth: Smooth::default(), checked: None }
+        Mirror { vehicle, model, track: Track::default(), seen: now, puppet: Puppet::None, walk: Walk::default(), paint: 0, painted: false, driver: NO_DRIVER, seated: false, smooth: Smooth::default(), checked: None, ground: GroundFix::default() }
     }
 }
 
@@ -1799,7 +1843,15 @@ pub fn tick(h: &Host) {
                 if m.vehicle {
                     if let Some(p) = m.track.at(t) {
                         let sp = m.smooth.step(t, p, CAR_SNAP);
-                        h.place_entity(e, sp.pos, sp.heading, Some(sp.vel));
+                        let parked = m.driver == NO_DRIVER && sp.vel[0].hypot(sp.vel[1]).hypot(sp.vel[2]) < PARKED_SPEED;
+                        let (settle, z) = m.ground.plan(parked, sp.pos[2], now);
+                        h.place_entity(e, [sp.pos[0], sp.pos[1], z], sp.heading, Some(sp.vel));
+                        if settle {
+                            // the game sets it down on our ground; how far it went is kept
+                            n(SET_VEHICLE_ON_GROUND_PROPERLY, &[e[0], e[1], 0, 0, 0]);
+                            let got = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)[2]);
+                            m.ground.settled(sp.pos[2], got, now);
+                        }
                     }
                 } else if !m.seated {
                     // the people of the host's world walk on ground
@@ -2661,6 +2713,8 @@ pub struct Worker {
     dev_id: u16,
     dev_answered: BTreeMap<u8, Instant>,
     dev_builds: BTreeMap<u8, String>,
+    /// A long stop of the game's scripts was written to the log (once per stop).
+    stall_noted: bool,
 }
 
 /// `devlink=0` turns the dev link off: nothing sent, everything received ignored.
@@ -2669,7 +2723,8 @@ pub static DEVLINK: AtomicBool = AtomicBool::new(true);
 /// Our build line (the DLL hash is read once).
 fn own_build() -> String {
     static SHA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let sha = SHA.get_or_init(|| crate::workshop::plugins_dir().and_then(|d| crate::workshop::sha256_file(&d.join("altify_mp.dll"))));
+    // the file this module was loaded from (the running build), not "altify_mp.dll" in its folder
+    let sha = SHA.get_or_init(|| crate::workshop::module_path().and_then(|p| crate::workshop::sha256_file(&p)));
     crate::devlink::build_line(env!("CARGO_PKG_VERSION"), crate::proto::VERSION, sha.as_deref())
 }
 
@@ -2743,7 +2798,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), last_journal: None, skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0, dev_out: Default::default(), dev_id: 0, dev_answered: BTreeMap::new(), dev_builds: BTreeMap::new() }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), last_journal: None, skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0, dev_out: Default::default(), dev_id: 0, dev_answered: BTreeMap::new(), dev_builds: BTreeMap::new(), stall_noted: false }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -2808,7 +2863,20 @@ impl Worker {
             let _ = c.set_skin(&format!("{real:016x}"));
         }
         // the game runs no scripts (paused): only the network, nothing that waits for the game
-        let stopped = scripts_stopped(*TICK_SEEN.lock().unwrap_or_else(|p| p.into_inner()), now);
+        let seen = *TICK_SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        let stopped = scripts_stopped(seen, now);
+        // a long stop is written down once (a pause menu, a loading screen, or the game stalled)
+        match (seen.map(|t| now.saturating_duration_since(t)), self.stall_noted) {
+            (Some(d), false) if d >= STALL_NOTE => {
+                self.stall_noted = true;
+                h.log(&format!("Altify MP: the game has run no scripts for {} s (paused, loading or stalled); the connection is kept", d.as_secs()));
+            }
+            (Some(d), true) if d < PAUSE_GAP => {
+                self.stall_noted = false;
+                h.log("Altify MP: the game runs scripts again");
+            }
+            _ => {}
+        }
         // our look, every few seconds: sent when it changed
         if !stopped && self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
             self.last_look = Some(now);
@@ -2983,7 +3051,11 @@ impl Worker {
                 };
                 // 5 m ahead of us
                 let d = o.heading.to_radians();
-                let pos = [o.pos[0] - d.sin() * 5.0, o.pos[1] + d.cos() * 5.0, o.pos[2] + 0.5];
+                let mut pos = [o.pos[0] - d.sin() * 5.0, o.pos[1] + d.cos() * 5.0, o.pos[2] + 0.5];
+                // on our ground there (loaded here; the host's world may not have it loaded)
+                if let Some(g) = h.ground_z(pos[0], pos[1], o.pos[2] + 2.0).filter(|g| (g - o.pos[2]).abs() < 10.0) {
+                    pos[2] = g + 0.5;
+                }
                 if c.session().role == Role::Host {
                     Self::shared_car(h, model, pos, o.heading);
                 } else {
@@ -3027,7 +3099,8 @@ impl Worker {
     fn closed(&mut self, h: &Host, why: &str, role: Role, now: Instant) {
         let lost = role == Role::Joiner && (why.contains("went quiet") || why.starts_with("the host left") || why.starts_with("could not reach") || why.starts_with("no host") || why.contains("timed out"));
         let was_in = std::mem::take(&mut self.was_ready);
-        self.end(h);
+        // the player is told first: ending can wait on the game (deleting puppets), and a stalled
+        // game must not swallow the reason
         if was_in && lost && self.joined_with.is_some() {
             say(h, &format!("lost the host ({why}): trying to rejoin, /leave to stop"));
             self.rejoin = Some((now + REJOIN_EVERY, 1));
@@ -3041,6 +3114,7 @@ impl Worker {
             say(h, &format!("could not {}: {why}", if role == Role::Host { "host" } else { "join" }));
             self.joined_with = None;
         }
+        self.end(h);
     }
 
     fn rejoin_or_give_up(&mut self, h: &Host, now: Instant) {
@@ -3143,6 +3217,11 @@ impl Worker {
 
     /// Deletes what is queued for deletion (blocking host calls: worker only).
     pub fn cleanup_puppets(&mut self, h: &Host) {
+        // each delete waits for the script thread: while the game runs no scripts they stay
+        // queued (and go once it runs again), so the worker and the network never stall on them
+        if scripts_stopped(*TICK_SEEN.lock().unwrap_or_else(|p| p.into_inner()), Instant::now()) {
+            return;
+        }
         let del = with(|s| {
             // never the car we sit in (a mirrored or shared one whose world just went): the game
             // would take the seat from under the player. It goes once we are out of it.
@@ -4095,6 +4174,39 @@ mod tests {
         assert!(!scripts_stopped(Some(now), now + Duration::from_millis(100)));
         assert!(scripts_stopped(Some(now), now + PAUSE_GAP));
         assert!(!scripts_stopped(Some(now + PAUSE_GAP), now), "a tick newer than now is not a pause");
+    }
+
+    #[test]
+    fn a_parked_mirrored_car_is_put_on_our_ground_and_a_moving_one_follows_the_host() {
+        let t = Instant::now();
+        let mut g = GroundFix::default();
+        // moving: the host's height, nothing to settle
+        assert_eq!(g.plan(false, 30.0, t), (false, 30.0));
+        // parked: settle now, then keep our ground's offset (the host had it 1.5 m up)
+        assert_eq!(g.plan(true, 30.0, t), (true, 30.0));
+        g.settled(30.0, Some(28.5), t);
+        assert_eq!(g.plan(true, 30.0, t + Duration::from_millis(16)), (false, 28.5));
+        // settled again a while later (the ground may have streamed in), not every frame
+        assert!(g.plan(true, 30.0, t + GROUND_FIX_RETRY).0);
+        // a probe that went far (a bridge, nothing under it) is not trusted
+        g.settled(30.0, Some(30.0 - GROUND_FIX_MAX - 1.0), t + GROUND_FIX_RETRY);
+        assert_eq!(g.plan(true, 30.0, t + GROUND_FIX_RETRY).1, 28.5, "the last good offset stays");
+        g.settled(30.0, None, t);
+        g.settled(30.0, Some(f32::NAN), t);
+        assert_eq!(g.plan(true, 30.0, t).1, 28.5);
+        // moving again: the fix is dropped
+        assert_eq!(g.plan(false, 31.0, t), (false, 31.0));
+        assert_eq!(g, GroundFix::default());
+    }
+
+    #[test]
+    fn the_build_line_hashes_the_running_module_file() {
+        // in a test the module is the test executable: the path is the file itself, not a guess
+        // of "altify_mp.dll" in its folder
+        let p = crate::workshop::module_path().expect("module path");
+        assert!(p.is_file(), "{p:?}");
+        assert_eq!(crate::workshop::plugins_dir(), p.parent().map(std::path::Path::to_path_buf));
+        assert!(own_build().contains(&crate::workshop::sha256_file(&p).unwrap()[..12]));
     }
 
     #[test]

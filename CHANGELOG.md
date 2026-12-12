@@ -51,6 +51,19 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
 
 ### Fixed
 
+- From the first two-PC session (joiner on a relay, 200 ms): a world that ended while the game
+  stood still said nothing, because ending deletes the puppets first and each delete waits for the
+  game; the reason is now said first, deletes wait while the game runs no scripts (the worker
+  and the network never stall on them), and a stop of the game's scripts over 5 s is written to
+  the log once. The 30 s game hang in that session was in the game's own main loop (no plugin or
+  trainer frame in it; the plugin's worker was only waiting on it). Unit tested.
+- A `/mpcar` asked for by a joiner is made at the joiner's ground height there, and a parked
+  mirrored car (no driver, slower than 0.5 m/s) is set on the joiner's own ground: the host's world
+  may not have the ground loaded where the joiner is, so the car floated about 1.5 m up. Unit
+  tested; not seen live yet.
+- The build line sent on join hashes the file the running plugin was loaded from, not
+  `altify_mp.dll` in its folder (a host loading its build from another file reported the hash of
+  an old 0.2.3 file). Unit tested.
 - Shared trainer cars: the spawn journal is read where the trainer writes it, beside its
   `worldsmith.log` (the larp installs keep it in `mods\worldsmith`, not `%LOCALAPPDATA%`); a
   car is looked for within 25 m, inside the host's own 30 m check, so the host no longer refuses

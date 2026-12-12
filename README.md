@@ -1,5 +1,10 @@
 # Altify MP
 
+Unofficial community build based on
+[Altify-Developing/altify-mp](https://github.com/Altify-Developing/altify-mp). This version adds
+enhanced player markers and periodic visibility correction for remote player cars. It keeps the
+upstream protocol version; it is not an official Altify-Developing release.
+
 Multiplayer for **worldsmith-expanded**. One player hosts their world, and friends join it with a
 pass. Every player runs their own game. The host's world sets the time, the weather, and the
 people and traffic around the players. Everyone else appears as a real person in your world who
@@ -8,7 +13,7 @@ walks, runs, drives, rides, emotes and falls when hit, wearing their own clothes
 No port forwarding, VPN or server is needed: `/host` and `/join <pass>` find each other through
 the local network, public lookup services and relays.
 
-Version 0.1.0, protocol 5 (Menu > Plugins shows both). Needs the
+Based on Altify MP 0.2.2, protocol 6 (Menu > Plugins shows both). Needs the
 [wstrainer-expanded](https://github.com/Altify-Developing/wstrainer-expanded) trainer with plugin
 API 1.9. Installing, updating, removing and reporting a bug: [INSTALL.md](INSTALL.md). What
 changed: [CHANGELOG.md](CHANGELOG.md).
@@ -71,8 +76,8 @@ The full steps, with updating, removing and bug reports, are in [INSTALL.md](INS
    host are told "version mismatch". Protocol 5 turned the pass into keys differently from
    protocol 4, so a protocol 4 player doesn't find a newer host at all ("no host found"):
    everyone updates together.
-2. Get `altify_mp.dll` from the Releases page and check its SHA-256 (see
-   [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build)), or build it yourself.
+2. This community repository currently publishes source only. Build `altify_mp.dll` yourself as
+   described below; the upstream release DLL does not include these changes.
 3. Put it in `%LOCALAPPDATA%\worldsmith\plugins\`.
 4. Start the game. Menu > Plugins lists "Altify MP".
 
@@ -197,13 +202,17 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 Altify MP draws only small things over the game, with no background:
 
-- name tags over the other players (stacked when they stand close together);
+- friendly game-map blips for the other players (following their car while driving);
+- colored name tags with approximate range and down/vehicle status (stacked when close together);
 - the last chat lines (left);
 - the line you are typing;
 - the player list, for 10 s after `/players`.
 
 It shares the screen with the trainer and other plugins (a HUD layer) and draws nothing while
 the menu is open.
+
+A locally modified DLL has a different hash from the official build. The `/join` mod check may
+offer to replace it; accepting that repair removes these local marker changes.
 
 ## Settings
 

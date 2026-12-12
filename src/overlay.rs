@@ -5,6 +5,7 @@
 //! touched is made opaque (GDI leaves alpha at 0).
 
 use crate::game;
+use crate::proto::PlayerState;
 use crate::ws_api::*;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::RECT;
@@ -24,6 +25,29 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+fn range_m(a: [f32; 3], b: [f32; 3]) -> Option<u32> {
+    let d = (a[0] - b[0]).hypot(a[1] - b[1]);
+    d.is_finite().then_some(d.round().clamp(0.0, 99_999.0) as u32)
+}
+
+fn player_label(name: &str, own: Option<PlayerState>, remote: Option<PlayerState>) -> String {
+    let distance = own.zip(remote).and_then(|(a, b)| range_m(a.pos, b.pos));
+    let state = match remote {
+        Some(p) if p.health == 0 => " [DOWN]",
+        Some(p) if p.vehicle != 0 || p.ride != 0 => " [IN VEHICLE]",
+        _ => "",
+    };
+    match distance {
+        Some(d) => format!("{name} [{d} m]{state}"),
+        None => format!("{name}{state}"),
+    }
+}
+
+fn player_colour(slot: u8) -> u32 {
+    const COLOURS: [u32; 8] = [0x71d8ff, 0xffd166, 0x8ee081, 0xff8a80, 0xb9a2ff, 0x5de2c5, 0xffaa64, 0xf28ccb];
+    COLOURS[usize::from(slot) % COLOURS.len()]
+}
+
 /// The texts for a frame of `w` x `h`; empty when not in a world.
 fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
     game::with(|s| {
@@ -33,7 +57,7 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
         let list = s.list_until.is_some_and(|t| std::time::Instant::now() < t);
         let (px, py0) = (w - 300, h / 6);
         let list_box = (px - 40, py0 - line, w, py0 + line * (s.players.len() as i32 + 3));
-        for r in s.players.values() {
+        for (&slot, r) in &s.players {
             if let Some((x, y)) = r.screen
                 && (0.0..=1.0).contains(&x)
                 && (0.0..=1.0).contains(&y)
@@ -43,8 +67,9 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
                     continue;
                 }
                 // players standing close: their tags stack instead of covering each other
-                let ty = stack(&out, tx, ty, &r.name, line);
-                out.push(Text { s: r.name.clone(), x: tx, y: ty, colour: 0xffffff, centre: true });
+                let label = player_label(&r.name, s.own, r.last);
+                let ty = stack(&out, tx, ty, &label, line);
+                out.push(Text { s: label, x: tx, y: ty, colour: player_colour(slot), centre: true });
             }
         }
         // the player list, on demand (top right)
@@ -56,7 +81,7 @@ fn layout(w: i32, h: i32, line: i32) -> Vec<Text> {
             for (slot, r) in &s.players {
                 py += line;
                 let path = s.paths.get(slot).map_or("", String::as_str);
-                out.push(Text { s: format!("{}  {path}", r.name), x: px, y: py, colour: 0xffffff, centre: false });
+                out.push(Text { s: format!("{}  {path}", r.name), x: px, y: py, colour: player_colour(*slot), centre: false });
             }
         }
         // chat, left, above the middle: clear of the host's chat box in the bottom left corner
@@ -189,6 +214,18 @@ static LAST_SIZE: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_labels_show_range_and_vehicle_or_down_state() {
+        let own = PlayerState { pos: [0.0, 0.0, 0.0], health: 100, ..Default::default() };
+        let car = PlayerState { pos: [3.0, 4.0, 0.0], health: 100, vehicle: 1, ..Default::default() };
+        let down = PlayerState { pos: [3.0, 4.0, 0.0], health: 0, ..Default::default() };
+        assert_eq!(player_label("Ada", Some(own), Some(car)), "Ada [5 m] [IN VEHICLE]");
+        assert_eq!(player_label("Ada", Some(own), Some(down)), "Ada [5 m] [DOWN]");
+        assert_eq!(player_label("Ada", None, None), "Ada");
+        let bad = PlayerState { pos: [f32::NAN, 4.0, 0.0], health: 100, ..Default::default() };
+        assert_eq!(player_label("Ada", Some(own), Some(bad)), "Ada");
+    }
 
     #[test]
     fn close_tags_stack() {

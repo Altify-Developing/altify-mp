@@ -28,6 +28,11 @@ const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
 const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
 const GET_EQUIPPED_OUTFIT_FOR_PED: u64 = 0xC876_0534_6745_7493;
 const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
+const IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
+const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+const BLIP_ADD_FOR_ENTITY: u64 = 0x2591_839E_DC08_B3D0;
+const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
+const BLIP_ANCHOR: u64 = 0xEA2B_E367;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
 const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
 const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
@@ -68,6 +73,10 @@ const DEAD_ACTION: &str = "play_dead";
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+static PLAYER_BLIPS: Mutex<BTreeMap<u8, (u64, [u64; 2])>> = Mutex::new(BTreeMap::new());
+static PLAYER_BLIP_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+static PLAYER_CAR_VISIBILITY_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
+static PLAYER_CAR_VISIBILITY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 const IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
 const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
 const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
@@ -635,6 +644,111 @@ fn skin_key(room: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // script thread
 
+fn player_blip_entity(ped: Puppet, car: Puppet, driving: bool) -> Option<[u64; 2]> {
+    if driving {
+        return match car {
+            Puppet::Live(e) if e[0] != 0 => Some(e),
+            _ => None,
+        };
+    }
+    match ped {
+        Puppet::Live(e) if e[0] != 0 => Some(e),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod player_blip_tests {
+    use super::*;
+
+    #[test]
+    fn player_blips_follow_the_active_puppet() {
+        let ped = Puppet::Live([1, 2]);
+        let car = Puppet::Live([3, 4]);
+        assert_eq!(player_blip_entity(ped, car, false), Some([1, 2]));
+        assert_eq!(player_blip_entity(ped, car, true), Some([3, 4]));
+        assert_eq!(player_blip_entity(ped, Puppet::None, true), None);
+        assert_eq!(player_blip_entity(Puppet::Failed(Instant::now()), car, false), None);
+    }
+}
+
+fn ensure_player_cars_visible(h: &Host, players: &BTreeMap<u8, Remote>, now: Instant) {
+    {
+        let mut last = PLAYER_CAR_VISIBILITY_CHECK.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|at| now.duration_since(at) < ALIVE_EVERY) {
+            return;
+        }
+        *last = Some(now);
+    }
+    for r in players.values() {
+        let Puppet::Live(car) = r.car else { continue };
+        match h.native(IS_ENTITY_VISIBLE, &car) {
+            Ok(result) if result[0] & 0xff == 0 => {
+                if h.native(SET_ENTITY_VISIBLE, &[car[0], car[1], 1]).is_err()
+                    && !PLAYER_CAR_VISIBILITY_ERROR_REPORTED.swap(true, Ordering::Relaxed)
+                {
+                    h.log("error: could not make a multiplayer player vehicle visible");
+                }
+            }
+            Ok(_) => {}
+            Err(_) if !PLAYER_CAR_VISIBILITY_ERROR_REPORTED.swap(true, Ordering::Relaxed) => {
+                h.log("error: could not check multiplayer player vehicle visibility");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Keep one friendly map blip per remote player, attached to their car while driving.
+/// Called only from the game's script-thread tick.
+fn update_player_blips(h: &Host, players: &BTreeMap<u8, Remote>, active: bool) {
+    let wanted: BTreeMap<u8, [u64; 2]> = if active {
+        players
+            .iter()
+            .filter_map(|(&slot, r)| {
+                let driving = r.last.is_some_and(|p| p.vehicle != 0 && p.ride == 0);
+                player_blip_entity(r.puppet, r.car, driving).map(|e| (slot, e))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut blips = PLAYER_BLIPS.lock().unwrap_or_else(|p| p.into_inner());
+    let stale: Vec<(u8, u64)> = blips
+        .iter()
+        .filter_map(|(&slot, &(blip, entity))| (wanted.get(&slot) != Some(&entity)).then_some((slot, blip)))
+        .collect();
+    for (slot, mut blip) in stale {
+        match h.native(REMOVE_BLIP, &[&mut blip as *mut u64 as u64]) {
+            Ok(_) => {
+                blips.remove(&slot);
+            }
+            Err(_) => {
+                if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+                    h.log("error: could not remove a multiplayer player-map blip");
+                }
+            }
+        }
+    }
+    let at = v3([0.0; 3]);
+    for (slot, entity) in wanted {
+        if blips.contains_key(&slot) {
+            continue;
+        }
+        let args = [u64::from(joaat("blip_style_friendly")), entity[0], entity[1], BLIP_ANCHOR, 0, at[0], at[1], 1];
+        match h.native(BLIP_ADD_FOR_ENTITY, &args) {
+            Ok(r) if r[0] & 0xffff_ffff != 0 => {
+                blips.insert(slot, (r[0] & 0xffff_ffff, entity));
+            }
+            _ => {
+                if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+                    h.log("error: could not add a multiplayer player-map blip");
+                }
+            }
+        }
+    }
+}
+
 /// Per frame on the script thread.
 pub fn tick(h: &Host) {
     let now = Instant::now();
@@ -778,6 +892,7 @@ pub fn tick(h: &Host) {
         n(SET_ENTITY_HEALTH, &[e[0], e[1], u64::from(hp.saturating_sub(amount).max(1)), 0, 0, 0, 0]);
     }
     let Some(role) = s.role else {
+        update_player_blips(h, &s.players, false);
         // out of a world: our own weather and clock again, as they were when we joined
         if std::mem::take(&mut s.weather_held) {
             n(SET_WEATHER_TYPE_FROZEN, &[0]);
@@ -915,6 +1030,8 @@ pub fn tick(h: &Host) {
         let ok = n(GET_SCREEN_COORD_FROM_WORLD_COORD, &[head[0], head[1], &mut x as *mut f32 as u64, &mut y as *mut f32 as u64]).is_some_and(|r| r[0] & 0xff != 0);
         r.screen = (ok && x.is_finite() && y.is_finite()).then_some((x, y));
     }
+    update_player_blips(h, &s.players, true);
+    ensure_player_cars_visible(h, &s.players, now);
 
     match role {
         Role::Joiner => {

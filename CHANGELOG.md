@@ -21,6 +21,16 @@ two real routers is untested.
 
 ## [Unreleased]
 
+### Added
+
+- Friendly map blips for remote players, colored name tags, approximate distances, and down/vehicle
+  status. The wire protocol is unchanged.
+
+### Fixed
+
+- Periodically restore visibility on live remote-player car puppets if the game hides them. Unit
+  tested; not verified in a live multiplayer session.
+
 ## [0.2.2] - 2026-12-12
 
 Still protocol 6.

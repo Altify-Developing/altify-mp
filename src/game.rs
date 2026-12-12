@@ -64,7 +64,9 @@ const WORLD_EVERY: Duration = Duration::from_secs(1);
 /// A mirrored entity heard nothing of (no sample, no interest naming it) this long is dropped.
 const MIRROR_GONE: Duration = crate::mirror::GONE_AFTER;
 const RESPAWN_AFTER: Duration = Duration::from_secs(5);
-const LOCAL_RESPAWN_DELAY: Duration = Duration::from_secs(5);
+/// After a fatal multiplayer hit the game's own death and respawn run first (its wasted screen and
+/// fade take several seconds): only a player still dead this long later is revived in place.
+const LOCAL_RESPAWN_DELAY: Duration = Duration::from_secs(15);
 const LOCAL_RESPAWN_RETRY: Duration = Duration::from_secs(1);
 const LOCAL_RESPAWN_MAX_ATTEMPTS: u8 = 5;
 const CHAT_KEEP: usize = 8;
@@ -887,7 +889,7 @@ pub fn tick(h: &Host) {
                 health_known = true;
                 if let Some(respawn) = respawn {
                     s.local_respawn = Some(respawn);
-                    h.log("Altify MP: fatal multiplayer hit; respawning in 5 seconds if the game does not recover first");
+                    h.log(&format!("Altify MP: fatal multiplayer hit; reviving in {} s if the game has not respawned us by then", LOCAL_RESPAWN_DELAY.as_secs()));
                 }
             } else {
                 h.log("Altify MP: could not apply multiplayer damage; the health native is unavailable");
@@ -913,7 +915,7 @@ pub fn tick(h: &Host) {
             }
         }
         LocalRespawnStep::GiveUp => {
-            h.log("Altify MP: automatic respawn failed after 5 attempts; check the game log or respawn manually");
+            h.log(&format!("Altify MP: automatic respawn failed after {LOCAL_RESPAWN_MAX_ATTEMPTS} attempts; check the game log or respawn manually"));
         }
         LocalRespawnStep::Wait | LocalRespawnStep::Clear => {}
     }

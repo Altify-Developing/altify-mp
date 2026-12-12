@@ -179,7 +179,7 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
   changed.
 - **Emotes and actions:** `/e` and `/anim`.
 - **Damage:** shooting or hitting someone's puppet hurts them in their own game. A dead player's
-  puppet lies down and gets up when they respawn. A fatal multiplayer hit gives the game five
+  puppet lies down and gets up when they respawn. A fatal multiplayer hit gives the game 15
   seconds to respawn you naturally; if it does not, Altify MP restores your health at your current
   location and retries briefly if the game has not recovered yet.
 - **From the host:** time of day, weather, and up to 64 people and 32 cars within 150 m of any

@@ -61,6 +61,16 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
   mirrored car (no driver, slower than 0.5 m/s) is set on the joiner's own ground: the host's world
   may not have the ground loaded where the joiner is, so the car floated about 1.5 m up. Unit
   tested; not seen live yet.
+- A player's car (or person) could stay invisible on a joiner's screen: the trainer lets a plugin
+  keep at most 64 people and cars, and refuses more without a word, and a joiner's mirrored world
+  (up to 64 people and 32 cars) used all of it. The mirrored world now leaves room for every
+  player's puppet and car, and a player's puppet takes the place of a mirrored one when the cap
+  is full. Seen in the second two-PC session (the host's car stayed invisible); unit tested.
+- `/tp` beside a player could land on a roof: it now picks a spot 2.5 m around the player whose
+  ground is on the player's own level, or the player's spot itself. Unit tested.
+- A player's puppet could show undressed: the trainer reads no worn clothes on some bodies (a
+  Play-as model such as mandy) and an empty clothes list undressed the puppet; it now keeps its
+  model's own clothes. `/mpdebug` shows each player's look, and car sharing is logged.
 - The build line sent on join hashes the file the running plugin was loaded from, not
   `altify_mp.dll` in its folder (a host loading its build from another file reported the hash of
   an old 0.2.3 file). Unit tested.

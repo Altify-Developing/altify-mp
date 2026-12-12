@@ -1,36 +1,89 @@
 name: build
 
+# Windows x64 build of the plugin DLL: test, build, upload the DLL as an artifact, and on a version
+# tag (v1.2.3) make a draft release with the DLL and the version's CHANGELOG.md section as its text.
+# Tests that open sockets use 127.0.0.1 only, so no public network or firewall rule is needed.
+# No secrets: the release job uses the run's own GITHUB_TOKEN.
+
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   pull_request:
-  release:
-    types: [published]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      # The network tests (unit and tests/loopback.rs) bind 127.0.0.1 only, with relays, DNS, DHT,
+      # mDNS and router port mapping switched off (NetConfig::local_only).
+      - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - name: SHA-256 hashes
+      - name: Collect the build and its SHA-256
         shell: pwsh
         run: |
-          $h = (Get-FileHash target/release/altify_mp.dll -Algorithm SHA256).Hash.ToLower()
-          "$h  altify_mp.dll" | Out-File -Encoding ascii SHA-256SUMS.txt
-          Get-Content SHA-256SUMS.txt
-      - uses: actions/upload-artifact@v4
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/altify_mp.dll out/
+          Get-ChildItem out -File | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Out-File -Encoding ascii SHA-256SUMS.txt
+          Move-Item SHA-256SUMS.txt out/
+          Get-Content out/SHA-256SUMS.txt
+      - uses: actions/upload-artifact@v7
         with:
           name: altify_mp
-          path: |
-            target/release/altify_mp.dll
-            SHA-256SUMS.txt
-      - name: Attach to the release
-        if: github.event_name == 'release'
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: altify_mp
+          path: out
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $ver = '${{ github.ref_name }}'.Substring(1)
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($ver -ne $cargo) { throw "tag v$ver does not match the version in Cargo.toml ($cargo)" }
+          $lines = @(Get-Content CHANGELOG.md)
+          $start = ($lines | Select-String -SimpleMatch "## [$ver]" | Select-Object -First 1).LineNumber
+          if (-not $start) { throw "CHANGELOG.md has no section ## [$ver]" }
+          $body = @(for ($i = $start; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^## \[' -or $lines[$i] -match '^\[[^\]]+\]: ') { break }
+            $lines[$i]
+          })
+          ($body -join "`n").Trim() | Out-File -Encoding utf8 notes.md
+          Get-Content notes.md
+      - name: Draft release with the DLL
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" target/release/altify_mp.dll SHA-256SUMS.txt --clobber
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $files = @(Get-ChildItem out -File | ForEach-Object FullName)
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --draft --verify-tag --title "Altify MP $tag" --notes-file notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh failed ($LASTEXITCODE)" }

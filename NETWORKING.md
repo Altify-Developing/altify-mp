@@ -278,7 +278,7 @@ With `relay=default`, iroh uses n0's public relays. They are free, best effort a
 and n0 can change or stop them. A relay forwards encrypted QUIC packets only: it never sees game
 data, and it can't read it.
 
-Settings in `mods\worldsmith\plugins\altify_mp.settings.txt`:
+Settings in `%LOCALAPPDATA%\worldsmith\plugins\altify_mp.settings.txt`:
 
 ```
 relay=default        # n0's public relays: default, off, or custom (only `relays`)

@@ -46,7 +46,7 @@ config in the iroh repository (`iroh-relay/`) for the version you built.
 
 ## Using it
 
-Every player in the party adds the relay in `mods\worldsmith\plugins\altify_mp.settings.txt`:
+Every player in the party adds the relay in `%LOCALAPPDATA%\worldsmith\plugins\altify_mp.settings.txt`:
 
 ```
 relays=https://relay.example.com

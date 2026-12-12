@@ -46,6 +46,15 @@ pub(crate) fn guard<R: Default>(what: &'static str, f: impl FnOnce() -> R) -> R 
     })
 }
 
+/// What Menu > Plugins and the log show: the release version and the wire protocol. Players of one
+/// party need the same protocol (`proto::VERSION`; a test keeps the two in step).
+macro_rules! version_text {
+    () => {
+        concat!(env!("CARGO_PKG_VERSION"), " (protocol 5)")
+    };
+}
+const VERSION_TEXT: &str = version_text!();
+
 struct Info(PluginInfo);
 unsafe impl Sync for Info {}
 
@@ -53,7 +62,7 @@ static INFO: Info = Info(PluginInfo {
     abi_version: ABI_VERSION,
     size: std::mem::size_of::<PluginInfo>() as u32,
     name: cstr!("Altify MP"),
-    version: cstr!(env!("CARGO_PKG_VERSION")),
+    version: cstr!(version_text!()),
     description: cstr!("Multiplayer: /host [pass], /join <pass> [ip[:port]], /leave, /players, /say, /skin, /anim, /mpname"),
     shutdown: Some(shutdown),
     unloading: Some(unloading),
@@ -299,7 +308,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
             });
         }
     }));
-    log!("Altify MP {} on worldsmith {}", env!("CARGO_PKG_VERSION"), h.host_version());
+    log!("Altify MP {VERSION_TEXT} on worldsmith {}", h.host_version());
     &INFO.0
 }
 
@@ -327,6 +336,11 @@ mod tests {
         assert!(unsafe { worldsmith_plugin_init(std::ptr::null()) }.is_null());
         assert_eq!(INFO.0.abi_version, ABI_VERSION);
         assert_eq!(ABI_VERSION, 1 << 16 | 9, "needs the 1.9 host API (shooting)");
+    }
+
+    #[test]
+    fn the_shown_version_names_the_wire_protocol() {
+        assert_eq!(VERSION_TEXT, format!("{} (protocol {})", env!("CARGO_PKG_VERSION"), proto::VERSION));
     }
 
     #[test]

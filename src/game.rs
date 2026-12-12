@@ -23,6 +23,7 @@ const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
 const GET_ENTITY_VELOCITY: u64 = 0x2730_6B56_B7FA_2D4E;
 const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+const GET_PED_MAX_HEALTH: u64 = 0x17CD_B10C_B8FF_5BE9;
 const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
 const GET_SELECTED_PED_WEAPON: u64 = 0xA8FE_D254_7BDA_3A0F;
 const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
@@ -63,6 +64,9 @@ const WORLD_EVERY: Duration = Duration::from_secs(1);
 /// A mirrored entity heard nothing of (no sample, no interest naming it) this long is dropped.
 const MIRROR_GONE: Duration = crate::mirror::GONE_AFTER;
 const RESPAWN_AFTER: Duration = Duration::from_secs(5);
+const LOCAL_RESPAWN_DELAY: Duration = Duration::from_secs(5);
+const LOCAL_RESPAWN_RETRY: Duration = Duration::from_secs(1);
+const LOCAL_RESPAWN_MAX_ATTEMPTS: u8 = 5;
 const CHAT_KEEP: usize = 8;
 /// Shared cars (/mpcar) the host keeps at once.
 const SHARED_CARS: usize = 8;
@@ -132,6 +136,64 @@ const LEAVE_FOR: Duration = Duration::from_millis(2500);
 const REDRAW_EVERY: Duration = Duration::from_millis(50);
 /// How long `/players` keeps the list on screen.
 pub const LIST_FOR: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalRespawn {
+    due: Instant,
+    next_attempt: Instant,
+    attempts: u8,
+}
+
+impl LocalRespawn {
+    fn new(now: Instant) -> Self {
+        let due = now + LOCAL_RESPAWN_DELAY;
+        Self {
+            due,
+            next_attempt: due,
+            attempts: 0,
+        }
+    }
+}
+
+fn clear_local_respawn(s: &mut Shared) {
+    s.local_respawn = None;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalRespawnStep {
+    Wait,
+    Clear,
+    Revive(u8),
+    GiveUp,
+}
+
+fn damage_respawn(hp: u32, hurt: u32, now: Instant) -> (u32, Option<LocalRespawn>) {
+    let remaining = hp.saturating_sub(hurt);
+    let respawn = (hp > 0 && remaining == 0).then(|| LocalRespawn::new(now));
+    (remaining, respawn)
+}
+
+fn local_respawn_step(
+    respawn: Option<LocalRespawn>,
+    now: Instant,
+    health: u32,
+) -> (Option<LocalRespawn>, LocalRespawnStep) {
+    let Some(mut respawn) = respawn else {
+        return (None, LocalRespawnStep::Wait);
+    };
+    if health > 0 {
+        return (None, LocalRespawnStep::Clear);
+    }
+    if now < respawn.due || now < respawn.next_attempt {
+        return (Some(respawn), LocalRespawnStep::Wait);
+    }
+    if respawn.attempts >= LOCAL_RESPAWN_MAX_ATTEMPTS {
+        return (None, LocalRespawnStep::GiveUp);
+    }
+    respawn.attempts += 1;
+    respawn.next_attempt = now + LOCAL_RESPAWN_RETRY;
+    (Some(respawn), LocalRespawnStep::Revive(respawn.attempts))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Puppet {
@@ -369,6 +431,8 @@ pub struct Shared {
     test_boom: Option<u8>,
     /// Damage others did to us, still to take from our own health (script thread).
     pending_hurt: u32,
+    /// A fatal multiplayer hit we are waiting to restore, unless the game respawns us first.
+    local_respawn: Option<LocalRespawn>,
     /// Hits on remote players' puppets seen by the tick: (slot, amount), sent by the worker.
     hits_out: Vec<(u8, u16)>,
     /// Host: the streamed vehicles' handles by id, and paint hashes read per handle.
@@ -778,7 +842,7 @@ pub fn tick(h: &Host) {
     let pos = n(GET_ENTITY_COORDS, &[me[0], me[1], 0]).map(|r| to_v3(&r));
     let heading = n(GET_ENTITY_HEADING, &me).map_or(0.0, |r| f32::from_bits(r[0] as u32));
     let vel = n(GET_ENTITY_VELOCITY, &[me[0], me[1], 0]).map_or([0.0; 3], |r| to_v3(&r));
-    let health = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32).min(u32::from(u16::MAX)) as u16;
+    let mut health = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32).min(u32::from(u16::MAX)) as u16;
     let weapon = n(GET_SELECTED_PED_WEAPON, &me).map_or(0, |r| r[0] as u32);
     let model = n(GET_ENTITY_MODEL, &me).map_or(0, |r| r[0]);
     // in a vehicle: its place and speed, and its model for the others' vehicle puppet
@@ -804,8 +868,40 @@ pub fn tick(h: &Host) {
         let hurt = std::mem::take(&mut s.pending_hurt);
         let hp = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32);
         if hp > 0 {
-            n(SET_ENTITY_HEALTH, &[me[0], me[1], u64::from(hp.saturating_sub(hurt)), 0, 0, 0, 0]);
+            let (remaining, respawn) = damage_respawn(hp, hurt, now);
+            if n(SET_ENTITY_HEALTH, &[me[0], me[1], u64::from(remaining), 0, 0, 0, 0]).is_some() {
+                health = remaining.min(u32::from(u16::MAX)) as u16;
+                if let Some(respawn) = respawn {
+                    s.local_respawn = Some(respawn);
+                    h.log("Altify MP: fatal multiplayer hit; respawning in 5 seconds if the game does not recover first");
+                }
+            } else {
+                h.log("Altify MP: could not apply multiplayer damage; the health native is unavailable");
+            }
         }
+    }
+    let (respawn, step) = if s.role.is_some() {
+        local_respawn_step(s.local_respawn, now, u32::from(health))
+    } else {
+        (None, LocalRespawnStep::Wait)
+    };
+    s.local_respawn = respawn;
+    match step {
+        LocalRespawnStep::Revive(attempt) => {
+            let max_health = n(GET_PED_MAX_HEALTH, &me).map(|r| r[0] as u32).filter(|hp| *hp > 0);
+            let revived = max_health.filter(|hp| {
+                n(SET_ENTITY_HEALTH, &[me[0], me[1], u64::from(*hp), 0, 0, 1, 1]).is_some()
+            });
+            if revived.is_some() {
+                h.log(&format!("Altify MP: automatic respawn attempt {attempt} sent; awaiting health update"));
+            } else {
+                h.log(&format!("Altify MP: automatic respawn attempt {attempt} could not call the revive native; will retry"));
+            }
+        }
+        LocalRespawnStep::GiveUp => {
+            h.log("Altify MP: automatic respawn failed after 5 attempts; check the game log or respawn manually");
+        }
+        LocalRespawnStep::Wait | LocalRespawnStep::Clear => {}
     }
     s.own_vehicle = veh.unwrap_or_default();
     s.in_vehicle = veh.is_some();
@@ -2073,6 +2169,7 @@ impl Worker {
             s.hits_out.clear();
             s.car_requests.clear();
             s.pending_hurt = 0;
+            clear_local_respawn(s);
             s.test_hurt = None;
             s.test_boom = None;
             s.list_until = None;
@@ -2664,6 +2761,7 @@ pub fn unloading(h: &Host) {
     // the tick (still running) gives the weather, the clock and the test camera back
     let held = with(|s| {
         s.role = None;
+        clear_local_respawn(s);
         if let Some(c) = s.cam.as_mut() {
             c.off = true;
         }
@@ -2696,6 +2794,56 @@ pub fn unloading(h: &Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiplayer_damage_schedules_only_lethal_respawns() {
+        let now = Instant::now();
+        let (remaining, respawn) = damage_respawn(100, 40, now);
+        assert_eq!(remaining, 60);
+        assert_eq!(respawn, None);
+
+        let (remaining, respawn) = damage_respawn(100, 100, now);
+        assert_eq!(remaining, 0);
+        assert_eq!(respawn.unwrap().due, now + LOCAL_RESPAWN_DELAY);
+
+        assert_eq!(damage_respawn(0, 100, now), (0, None));
+    }
+
+    #[test]
+    fn respawn_waits_for_the_game_then_retries_and_stops() {
+        let now = Instant::now();
+        let pending = LocalRespawn::new(now);
+        let (next, step) = local_respawn_step(Some(pending), pending.due - Duration::from_millis(1), 0);
+        assert_eq!(next, Some(pending));
+        assert_eq!(step, LocalRespawnStep::Wait);
+
+        let (mut next, mut step) = local_respawn_step(Some(pending), pending.due, 0);
+        assert_eq!(step, LocalRespawnStep::Revive(1));
+        for attempt in 2..=LOCAL_RESPAWN_MAX_ATTEMPTS {
+            let retry_at = next.unwrap().next_attempt;
+            (next, step) = local_respawn_step(next, retry_at, 0);
+            assert_eq!(step, LocalRespawnStep::Revive(attempt));
+        }
+        let retry_at = next.unwrap().next_attempt;
+        assert_eq!(local_respawn_step(next, retry_at, 0), (None, LocalRespawnStep::GiveUp));
+    }
+
+    #[test]
+    fn ending_a_session_clears_a_pending_respawn() {
+        let mut shared = Shared::default();
+        shared.local_respawn = Some(LocalRespawn::new(Instant::now()));
+        clear_local_respawn(&mut shared);
+        assert!(shared.local_respawn.is_none());
+    }
+
+    #[test]
+    fn respawn_clears_when_the_game_has_already_restored_health() {
+        let now = Instant::now();
+        assert_eq!(
+            local_respawn_step(Some(LocalRespawn::new(now)), now, 1),
+            (None, LocalRespawnStep::Clear)
+        );
+    }
 
     /// A small deterministic generator.
     struct Rng(u64);

@@ -2,10 +2,12 @@
 //! (the path must be direct), plus a joiner with the wrong pass that must get nowhere.
 
 use altify_mp::client::Client;
+use altify_mp::game::{host_pause_keeps_world_running, host_pause_setting};
 use altify_mp::net::{NetConfig, Sim};
 use altify_mp::proto::{Move, PlayerState};
-use altify_mp::session::Event;
+use altify_mp::session::{Event, Role};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 const PASS: &str = "loopback pass 42";
@@ -13,7 +15,20 @@ const PASS: &str = "loopback pass 42";
 /// Every socket in these tests is on 127.0.0.1 (`NetConfig::local_only`): nothing listens on the
 /// network, so running them never makes Windows Firewall ask.
 fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    // Tests run in parallel. Asking the OS for :0 and releasing it lets another test get the
+    // same port before the host's LAN responder binds it, which makes a joiner's probe fail.
+    // Hand out a different candidate each time, and only use one that is free right now.
+    static NEXT: AtomicU16 = AtomicU16::new(41000);
+    for _ in 0..10_000 {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if port >= 60_000 {
+            break;
+        }
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free loopback port")
 }
 
 /// Polls everyone until `done` says so or the time runs out; every event per client.
@@ -414,5 +429,39 @@ fn places_change_hands_without_losing_a_newcomer() {
     for mut c in js {
         c.leave();
     }
+    host.leave();
+}
+
+/// The pause gate is driven by the real connected-peer count, not a guessed one. The native
+/// pause calls themselves still need the game; this test proves the host/peer/opt-out input.
+#[test]
+fn a_live_peer_is_what_allows_host_pause() {
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "live pause peer 31";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut friend = Client::join(pass, "Friend", "jason", &cfg, lan_port, Some(addr)).expect("join");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(
+        run(&mut [&mut host, &mut friend], &mut logs, 20, |l| joined(&l[1]) && has(&l[0], |e| matches!(e, Event::Joined(r) if r.name == "Friend"))),
+        "the peer is live: {:?}",
+        logs
+    );
+    assert_eq!(host.roster().len(), 2);
+    let peers = host.roster().len() - 1;
+    assert!(host_pause_keeps_world_running(Some(Role::Host), peers, host_pause_setting(None)));
+    assert!(!host_pause_keeps_world_running(Some(Role::Host), peers, host_pause_setting(Some("0"))));
+    assert!(!host_pause_keeps_world_running(Some(Role::Joiner), peers, true));
+
+    friend.leave();
+    let mut host_log = vec![Vec::new()];
+    assert!(
+        run(&mut [&mut host], &mut host_log, 10, |l| has(&l[0], |e| matches!(e, Event::Left { .. }))),
+        "the host saw the peer leave: {:?}",
+        host_log[0]
+    );
+    assert_eq!(host.roster().len(), 1);
+    assert!(!host_pause_keeps_world_running(Some(Role::Host), host.roster().len() - 1, true));
     host.leave();
 }

@@ -32,6 +32,7 @@ read mostly from the logs ([TESTLOG.md](TESTLOG.md)).
 | Pass handling: made passes, common passes refused, wrong passes refused | seen live with bots |
 | Puppets walking, running, driving, riding, emotes, falling, dying | seen live with bots |
 | Looks (body sliders, clothes), `/skin` | seen live with bots; clothes across body models not handled |
+| Player blips on the minimap and pause map: colours, car and downed icons | unit tested; not seen live |
 | Weapons, aiming, shots on puppets | seen live; some shots do not show, armed puppets fall behind now and then |
 | The host's time, weather, people and traffic | seen live with bots |
 | Shared cars (`/mpcar`) | seen live riding; driving together is not synced |
@@ -99,8 +100,13 @@ To uninstall, delete the DLL. It doesn't change your game files or saves.
    and traffic back. There is no host migration. To carry on, someone else hosts with a new
    pass and the others join them.
 
-As host you can `/kick <name>` a player; they are told why, their connection is closed, and
-they cannot come back on it (they can `/join` again, so change the pass if you mean it).
+As host you can `/kick <name>` a player; they are told why, their connection is closed, and they
+cannot come back on it (they can `/join` again, so change the pass if you mean it).
+
+When at least one friend is in your world, opening your pause menu does not pause the world for
+them. The menu is on your screen only; the game and the network keep running. When you close it,
+remote puppets snap to their newest positions instead of catching up slowly. Set `host_pause=0`
+in the settings to use the normal single-player pause behavior instead.
 
 If the host's game crashes or its connection drops, the joiners are told "lost the host" and
 try to rejoin by themselves, 4 times, 6 seconds apart. Host again with the same pass and they
@@ -204,14 +210,16 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 Altify MP draws only small things over the game, with no background:
 
-- friendly game-map blips for the other players (following their car while driving);
-- colored name tags with approximate range and down/vehicle status (stacked when close together);
+- a friendly blip for each other player on the minimap and the pause map, in the same colour order
+  as the name tags and player list: a car icon while they drive, a downed icon at zero health. A
+  missing blip is checked for every 250 ms and made again;
+- name tags with approximate range and down/vehicle status (stacked when close together);
 - the last chat lines (left);
 - the line you are typing;
 - the player list, for 10 s after `/players`.
 
 It shares the screen with the trainer and other plugins (a HUD layer) and draws nothing while
-the menu is open.
+the menu is open. The game's own pause map still shows the player blips.
 
 A locally modified DLL has a different hash from the official build. The `/join` mod check may
 offer to replace it; accepting that repair removes these local marker changes.
@@ -240,6 +248,7 @@ skin.<world id>=...  # your skin per world (set by /skin)
 mirror_rate_direct=10  # host: people and traffic updates a second to a joiner on a direct link
 mirror_rate_relay=5    # host: the same on a relayed, lossy (over 3 %) or slow (over 250 ms) link
 mirror_budget_kb=16    # host: at most this many KB a second of people and traffic per joiner
+host_pause=1           # host: keep the world running while your pause menu is open (0: normal pause)
 ```
 
 ## Troubleshooting

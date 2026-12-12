@@ -332,8 +332,8 @@ To verify:
 1. Read the source: `src/net.rs` (transport), `src/lan.rs` (discovery), `src/proto.rs` (every
    message), `src/crypto.rs`.
 2. Build it yourself (below), and compare its behaviour with the release.
-3. Releases are built by GitHub Actions from the public source (`.github/workflows/build.yml`),
-   and each one comes with `SHA-256SUMS.txt`. Check the hash before installing:
+3. Releases are built from the tagged public source with the two commands below, and each one
+   comes with `SHA-256SUMS.txt`. Check the hash before installing:
    `certutil -hashfile altify_mp.dll SHA256`.
 
 ## Build it yourself
@@ -343,7 +343,6 @@ cargo test --release --locked
 cargo build --release --locked
 ```
 
-CI runs the same two commands on every push ([.github/workflows/build.yml](.github/workflows/build.yml)).
 Windows, Rust 1.91 or newer (`x86_64-pc-windows-msvc`). The output is
 `target\release\altify_mp.dll`, about 14 MB. All dependencies come from crates.io at pinned
 versions (NETWORKING.md lists them with their licences).

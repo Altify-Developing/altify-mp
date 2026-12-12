@@ -21,6 +21,14 @@ two real routers is untested.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-12
+
+Still protocol 6.
+
+### Fixed
+
+- A player's car stayed invisible for the others when its first spawn failed (often right after a far teleport, before the area was loaded): the car puppet was never tried again until the model changed. It is now tried again every 5 seconds, and each failure is logged. Seen in the first two-PC session; the fix is unit tested only.
+
 ## [0.2.1] - 2026-12-11
 
 Still protocol 6: plays with 0.2.0.

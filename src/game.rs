@@ -2170,7 +2170,10 @@ impl Worker {
         let car = with(|s| {
             s.players.iter_mut().find_map(|(slot, r)| {
                 let want = r.last.map_or(0, |l| if l.ride != 0 { 0 } else { l.vehicle });
-                if want == r.car_model {
+                // same model: nothing to do, unless the last spawn failed (far teleport, area not
+                // loaded yet): then try again, or the car stays invisible until the model changes
+                let retry = matches!(r.car, Puppet::Failed(t) if now.duration_since(t) >= RESPAWN_AFTER);
+                if want == r.car_model && !(retry && want != 0) {
                     return None;
                 }
                 if matches!(r.car, Puppet::Failed(t) if now.duration_since(t) < RESPAWN_AFTER) {
@@ -2190,6 +2193,9 @@ impl Worker {
                 && let Some(p) = pose
             {
                 let got = h.spawn_vehicle(model, p.pos, p.heading);
+                if let Err(e) = got {
+                    h.log(&format!("error: car puppet {model:x} for player {slot} could not spawn ({e}), trying again"));
+                }
                 let spare = with(|s| match s.players.get_mut(&slot) {
                     Some(r) if r.car_model == model => {
                         r.car = got.map_or(Puppet::Failed(now), Puppet::Live);
@@ -2200,6 +2206,15 @@ impl Worker {
                 if let Some(e) = spare {
                     h.delete_entity(e);
                 }
+            } else if model != 0 {
+                // no position yet: try again shortly instead of never
+                with(|s| {
+                    if let Some(r) = s.players.get_mut(&slot)
+                        && r.car_model == model
+                    {
+                        r.car = Puppet::Failed(now);
+                    }
+                });
             }
         }
         // riders: seat the puppet in our copy of the car its player rides; off again on foot

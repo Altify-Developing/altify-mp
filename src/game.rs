@@ -173,13 +173,24 @@ fn damage_respawn(hp: u32, hurt: u32, now: Instant) -> (u32, Option<LocalRespawn
     (remaining, respawn)
 }
 
+/// GET_PED_MAX_HEALTH returns an int in the low half of its cell: none unless it is above zero.
+fn ped_max_health(cell: u64) -> Option<u32> {
+    let hp = cell as u32 as i32;
+    (hp > 0).then_some(hp as u32)
+}
+
+/// `health`: our health this tick, or None when the game did not give it (then nothing changes:
+/// an unread health is not a dead player).
 fn local_respawn_step(
     respawn: Option<LocalRespawn>,
     now: Instant,
-    health: u32,
+    health: Option<u32>,
 ) -> (Option<LocalRespawn>, LocalRespawnStep) {
     let Some(mut respawn) = respawn else {
         return (None, LocalRespawnStep::Wait);
+    };
+    let Some(health) = health else {
+        return (Some(respawn), LocalRespawnStep::Wait);
     };
     if health > 0 {
         return (None, LocalRespawnStep::Clear);
@@ -842,7 +853,9 @@ pub fn tick(h: &Host) {
     let pos = n(GET_ENTITY_COORDS, &[me[0], me[1], 0]).map(|r| to_v3(&r));
     let heading = n(GET_ENTITY_HEADING, &me).map_or(0.0, |r| f32::from_bits(r[0] as u32));
     let vel = n(GET_ENTITY_VELOCITY, &[me[0], me[1], 0]).map_or([0.0; 3], |r| to_v3(&r));
-    let mut health = n(GET_ENTITY_HEALTH, &me).map_or(0, |r| r[0] as u32).min(u32::from(u16::MAX)) as u16;
+    let health_read = n(GET_ENTITY_HEALTH, &me).map(|r| r[0] as u32);
+    let mut health_known = health_read.is_some();
+    let mut health = health_read.map_or(0, |hp| hp.min(u32::from(u16::MAX))) as u16;
     let weapon = n(GET_SELECTED_PED_WEAPON, &me).map_or(0, |r| r[0] as u32);
     let model = n(GET_ENTITY_MODEL, &me).map_or(0, |r| r[0]);
     // in a vehicle: its place and speed, and its model for the others' vehicle puppet
@@ -871,6 +884,7 @@ pub fn tick(h: &Host) {
             let (remaining, respawn) = damage_respawn(hp, hurt, now);
             if n(SET_ENTITY_HEALTH, &[me[0], me[1], u64::from(remaining), 0, 0, 0, 0]).is_some() {
                 health = remaining.min(u32::from(u16::MAX)) as u16;
+                health_known = true;
                 if let Some(respawn) = respawn {
                     s.local_respawn = Some(respawn);
                     h.log("Altify MP: fatal multiplayer hit; respawning in 5 seconds if the game does not recover first");
@@ -881,14 +895,14 @@ pub fn tick(h: &Host) {
         }
     }
     let (respawn, step) = if s.role.is_some() {
-        local_respawn_step(s.local_respawn, now, u32::from(health))
+        local_respawn_step(s.local_respawn, now, health_known.then_some(u32::from(health)))
     } else {
         (None, LocalRespawnStep::Wait)
     };
     s.local_respawn = respawn;
     match step {
         LocalRespawnStep::Revive(attempt) => {
-            let max_health = n(GET_PED_MAX_HEALTH, &me).map(|r| r[0] as u32).filter(|hp| *hp > 0);
+            let max_health = n(GET_PED_MAX_HEALTH, &me).and_then(|r| ped_max_health(r[0]));
             let revived = max_health.filter(|hp| {
                 n(SET_ENTITY_HEALTH, &[me[0], me[1], u64::from(*hp), 0, 0, 1, 1]).is_some()
             });
@@ -2813,19 +2827,19 @@ mod tests {
     fn respawn_waits_for_the_game_then_retries_and_stops() {
         let now = Instant::now();
         let pending = LocalRespawn::new(now);
-        let (next, step) = local_respawn_step(Some(pending), pending.due - Duration::from_millis(1), 0);
+        let (next, step) = local_respawn_step(Some(pending), pending.due - Duration::from_millis(1), Some(0));
         assert_eq!(next, Some(pending));
         assert_eq!(step, LocalRespawnStep::Wait);
 
-        let (mut next, mut step) = local_respawn_step(Some(pending), pending.due, 0);
+        let (mut next, mut step) = local_respawn_step(Some(pending), pending.due, Some(0));
         assert_eq!(step, LocalRespawnStep::Revive(1));
         for attempt in 2..=LOCAL_RESPAWN_MAX_ATTEMPTS {
             let retry_at = next.unwrap().next_attempt;
-            (next, step) = local_respawn_step(next, retry_at, 0);
+            (next, step) = local_respawn_step(next, retry_at, Some(0));
             assert_eq!(step, LocalRespawnStep::Revive(attempt));
         }
         let retry_at = next.unwrap().next_attempt;
-        assert_eq!(local_respawn_step(next, retry_at, 0), (None, LocalRespawnStep::GiveUp));
+        assert_eq!(local_respawn_step(next, retry_at, Some(0)), (None, LocalRespawnStep::GiveUp));
     }
 
     #[test]
@@ -2840,9 +2854,29 @@ mod tests {
     fn respawn_clears_when_the_game_has_already_restored_health() {
         let now = Instant::now();
         assert_eq!(
-            local_respawn_step(Some(LocalRespawn::new(now)), now, 1),
+            local_respawn_step(Some(LocalRespawn::new(now)), now, Some(1)),
             (None, LocalRespawnStep::Clear)
         );
+    }
+
+    #[test]
+    fn an_unread_health_is_not_a_death() {
+        let now = Instant::now();
+        let pending = LocalRespawn::new(now);
+        // the health native failing at the due time: nothing is revived and nothing is used up
+        assert_eq!(local_respawn_step(Some(pending), pending.due, None), (Some(pending), LocalRespawnStep::Wait));
+        assert_eq!(local_respawn_step(None, pending.due, None), (None, LocalRespawnStep::Wait));
+        // read again and still dead: the first attempt
+        assert_eq!(local_respawn_step(Some(pending), pending.due, Some(0)).1, LocalRespawnStep::Revive(1));
+    }
+
+    #[test]
+    fn max_health_is_read_as_a_positive_int() {
+        assert_eq!(ped_max_health(200), Some(200));
+        assert_eq!(ped_max_health(0x1234_5678_0000_00c8), Some(200), "only the low half counts");
+        assert_eq!(ped_max_health(0), None);
+        assert_eq!(ped_max_health(u64::from((-5i32) as u32)), None);
+        assert_eq!(ped_max_health(u64::MAX), None, "-1 sign extended");
     }
 
     /// A small deterministic generator.

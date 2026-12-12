@@ -154,6 +154,10 @@ impl Client {
         self.sess.request(r);
         self.flush();
     }
+    pub fn shared_car_gone(&mut self, slot: u8, id: u16) {
+        self.sess.shared_car_gone(slot, id);
+        self.flush();
+    }
     pub fn roster(&self) -> Vec<Roster> {
         self.sess.roster()
     }

@@ -605,7 +605,7 @@ fn host(o: Opts, t0: Instant) {
                             let vel = [-25.0 * 0.15 * a.sin(), 25.0 * 0.15 * a.cos(), 0.0];
                             let paint = std::env::var("BOT_PAINT").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(0);
                             // the first two peds drive the two cars
-                            EntVeh { id: i, model: veh_model, pos: [org[0] + 25.0 * a.cos(), org[1] + 25.0 * a.sin(), org[2]], heading: heading_of(vel), vel, driver: i, colour: [paint, 0] }
+                            EntVeh { id: i, model: veh_model, pos: [org[0] + 25.0 * a.cos(), org[1] + 25.0 * a.sin(), org[2]], heading: heading_of(vel), vel, driver: i, colour: [paint, 0], owner: None }
                         })
                         .collect()
                 };

@@ -627,7 +627,7 @@ impl Inbound {
             let (pos, heading, vel) = unquantise(e.veh, q);
             if e.veh {
                 let driver = if st.driver == NO_SEAT { NO_DRIVER } else { u16::from(st.driver) };
-                vehs.push(EntVeh { id: k.id, model: st.model, pos, heading, vel, driver, colour: st.colour });
+                vehs.push(EntVeh { id: k.id, model: st.model, pos, heading, vel, driver, colour: st.colour, owner: None });
             } else {
                 peds.push(EntPed { id: k.id, model: st.model, pos, heading, vel, mv: Move::from_speed(vel[0].hypot(vel[1])) });
             }

@@ -194,6 +194,12 @@ pub enum Event {
     /// The mirrored entities in our interest now: any other mirror goes.
     Interest { peds: u64, vehs: u32 },
     Request { slot: u8, req: Request },
+    /// A joiner made a car in its own world: the host must make it too.
+    ShareCar { slot: u8, id: u16, model: u64, pos: [f32; 3], heading: f32 },
+    /// A shared car is gone from its owner's world.
+    UnshareCar { slot: u8, id: u16 },
+    /// Host: the host's copy of our shared car is gone (destroyed), so ours goes too.
+    SharedCarGone { id: u16 },
     /// A player's look changed (sizes and clothes).
     Look { slot: u8, look: String },
     /// Someone hit our puppet in their world: our player takes `amount`.
@@ -230,6 +236,8 @@ struct Peer {
     misc: Bucket,
     states: Bucket,
     hits: Bucket,
+    /// Automatic shared cars: a trainer spawn costs a spawn in the host's world.
+    shares: Bucket,
     /// Changes of vehicle, outfit or weapon (each costs the others a spawn or a slow change).
     changes: Bucket,
     /// Skin changes (each respawns the puppet in every other game).
@@ -245,7 +253,7 @@ struct Peer {
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now), changes: Bucket::new(1.0, 4.0, now), skins: Bucket::new(0.2, 3.0, now), notes: Bucket::new(0.2, 5.0, now), dev: Bucket::new(DEV_RATE, DEV_BURST, now) }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), shares: Bucket::new(1.0, 3.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now), changes: Bucket::new(1.0, 4.0, now), skins: Bucket::new(0.2, 3.0, now), notes: Bucket::new(0.2, 5.0, now), dev: Bucket::new(DEV_RATE, DEV_BURST, now) }
     }
 }
 
@@ -573,8 +581,11 @@ impl Session {
         let joiners: Vec<(u8, [f32; 3])> = self.peers.iter().filter(|p| p.1.info.is_some()).filter_map(|(s, p)| Some((*s, p.state?.pos))).collect();
         self.views.retain(|s, _| joiners.iter().any(|j| j.0 == *s));
         for (slot, at) in joiners {
+            // A car a joiner made is already in its own world. Do not mirror the host's copy back
+            // to it: that would be two cars in the same place. Every other joiner gets it.
+            let visible: Vec<EntVeh> = vehs.iter().copied().filter(|v| v.owner != Some(slot)).collect();
             let (rate, budget) = (self.mirror_rate_of(slot), self.mirror.budget);
-            for f in self.views.entry(slot).or_default().plan(t, at, peds, vehs, rate, budget) {
+            for f in self.views.entry(slot).or_default().plan(t, at, peds, &visible, rate, budget) {
                 self.send(slot, Msg::Mirror(f));
             }
         }
@@ -672,6 +683,13 @@ impl Session {
             }
             (Role::Joiner, Some(h)) => self.send(h, Msg::Hit { target, amount, weapon }),
             _ => {}
+        }
+    }
+
+    /// Host: tell a joiner that its shared car is gone in the host's world.
+    pub fn shared_car_gone(&mut self, slot: u8, id: u16) {
+        if self.role == Role::Host && self.ready {
+            self.send(slot, Msg::SharedCarGone { id });
         }
     }
 
@@ -1007,17 +1025,31 @@ impl Session {
                     self.send(BROADCAST, Msg::AnimOf { slot: from, name });
                 }
             }
-            Msg::Request(req) => {
+            Msg::Request(req) => match req {
                 // a car at most every few seconds per player (each one costs the host a spawn), and
                 // only next to the player asking: nobody drops cars on others across the map
-                let Request::SpawnCar { pos, .. } = req;
-                let near = p.state.is_some_and(|s| dist(s.pos, pos) <= CAR_REACH);
-                if near && p.cars.take(now) {
-                    self.events.push(Event::Request { slot: from, req });
-                } else if !near && p.notes.take(now) {
-                    self.events.push(Event::Note(format!("#{from} asked for a car away from itself: refused")));
+                Request::SpawnCar { pos, .. } => {
+                    let near = p.state.is_some_and(|s| dist(s.pos, pos) <= CAR_REACH);
+                    if near && p.cars.take(now) {
+                        self.events.push(Event::Request { slot: from, req });
+                    } else if !near && p.notes.take(now) {
+                        self.events.push(Event::Note(format!("#{from} asked for a car away from itself: refused")));
+                    }
                 }
-            }
+                // one a second, three at most in a burst: a trainer spawn is rare, and every one
+                // is a blocking spawn in the host's world
+                Request::ShareCar { id, model, pos, heading } => {
+                    let near = p.state.is_some_and(|s| dist(s.pos, pos) <= CAR_REACH);
+                    if near && p.shares.take(now) {
+                        self.events.push(Event::ShareCar { slot: from, id, model, pos, heading });
+                    } else if !near && p.notes.take(now) {
+                        self.events.push(Event::Note(format!("#{from} shared a car away from itself: refused")));
+                    }
+                }
+                // A removal is not rate limited: a dropped removal would leave the host's copy
+                // on every other screen. It costs the host no spawn.
+                Request::UnshareCar { id } => self.events.push(Event::UnshareCar { slot: from, id }),
+            },
             Msg::Look { look } => {
                 if p.misc.take(now) {
                     p.look = Some(look.clone());
@@ -1163,6 +1195,7 @@ impl Session {
                     self.events.push(Event::Vehs(f.t, vehs));
                 }
             }
+            Msg::SharedCarGone { id } => self.events.push(Event::SharedCarGone { id }),
             Msg::Bye => self.close("the host closed the world"),
             Msg::Dev(d) => {
                 // for us or for everyone, and from a player in the world (the host or one it relays)
@@ -1441,6 +1474,50 @@ mod tests {
         room.s[1].set_anim("twerk:2").unwrap();
         room.pump(t);
         assert!(room.s[0].take_events().contains(&Event::Anim { slot: 1, name: "twerk:2".into() }));
+    }
+
+    #[test]
+    fn empty_cars_reach_the_other_players_and_leave_with_their_owner() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
+        room.pump(t);
+        for s in &mut room.s {
+            s.take_events();
+        }
+        for s in room.s.iter_mut().skip(1) {
+            s.set_state(PlayerState::default());
+        }
+        room.pump(t + Duration::from_millis(10));
+        room.s[1].request(Request::ShareCar { id: 7, model: 0xabc, pos: [2.0, 0.0, 0.0], heading: 0.0 });
+        room.pump(t + Duration::from_millis(20));
+        assert!(room.s[0].take_events().contains(&Event::ShareCar { slot: 1, id: 7, model: 0xabc, pos: [2.0, 0.0, 0.0], heading: 0.0 }));
+
+        // The host's own empty car, and its copy of J's car. J must not get its own copy back.
+        let own = EntVeh { id: 1, model: 0x111, pos: [4.0, 0.0, 0.0], heading: 0.0, owner: None, ..EntVeh::default() };
+        let shared = EntVeh { id: 2, model: 0xabc, pos: [2.0, 0.0, 0.0], heading: 0.0, owner: Some(1), ..EntVeh::default() };
+        room.s[0].send_entities(0, &[], &[own, shared]);
+        room.pump(t + Duration::from_millis(30));
+        let k = room.s[2].take_events();
+        assert!(k.iter().any(|e| matches!(e, Event::Vehs(_, v) if v.iter().any(|c| c.id == 1))), "K gets the host's empty car: {k:?}");
+        assert!(k.iter().any(|e| matches!(e, Event::Vehs(_, v) if v.iter().any(|c| c.id == 2 && c.model == 0xabc && c.pos[0] == 2.0))), "K gets J's car, model and place: {k:?}");
+        let j = room.s[1].take_events();
+        assert!(j.iter().any(|e| matches!(e, Event::Vehs(_, v) if v.iter().any(|c| c.id == 1))), "J gets the host's car");
+        assert!(!j.iter().any(|e| matches!(e, Event::Vehs(_, v) if v.iter().any(|c| c.id == 2))), "J does not get its own copy back: {j:?}");
+
+        // The owner removes its car: the host is told, and can remove its copy.
+        room.s[1].request(Request::UnshareCar { id: 7 });
+        room.pump(t + Duration::from_millis(40));
+        assert!(room.s[0].take_events().contains(&Event::UnshareCar { slot: 1, id: 7 }));
+        room.s[0].shared_car_gone(1, 7);
+        room.pump(t + Duration::from_millis(50));
+        assert!(room.s[1].take_events().contains(&Event::SharedCarGone { id: 7 }), "the owner is told if the host's copy was destroyed");
+
+        // Both cars leave: the next interest names neither, so the games delete them.
+        room.s[0].send_entities(4000, &[], &[]);
+        room.pump(t + Duration::from_millis(4000));
+        let k = room.s[2].take_events();
+        let Some(Event::Interest { vehs, .. }) = k.iter().rev().find(|e| matches!(e, Event::Interest { .. })) else { panic!("K: no interest: {k:?}") };
+        assert_eq!(vehs & 0b11, 0, "both cars left: {k:?}");
     }
 
     #[test]
@@ -1842,7 +1919,7 @@ mod tests {
             let vehs = (0..MAX_VEHS)
                 .map(|j| {
                     let (r, a) = (10.0 + (j % 25) as f32, (secs as f32) * 0.8 + j as f32);
-                    EntVeh { id: j as u16, model: 0x2000 + j as u64, pos: [r * a.cos(), r * a.sin(), 30.0], heading: (a.to_degrees() + 90.0).rem_euclid(360.0), vel: [-0.8 * r * a.sin(), 0.8 * r * a.cos(), 0.0], driver: NO_DRIVER, colour: [1, 0] }
+                    EntVeh { id: j as u16, model: 0x2000 + j as u64, pos: [r * a.cos(), r * a.sin(), 30.0], heading: (a.to_degrees() + 90.0).rem_euclid(360.0), vel: [-0.8 * r * a.sin(), 0.8 * r * a.cos(), 0.0], driver: NO_DRIVER, colour: [1, 0], owner: None }
                 })
                 .collect();
             return (players, peds, vehs);
@@ -1873,7 +1950,7 @@ mod tests {
                     let a = (secs as f32) * 12.0 / r + j as f32;
                     (around(r, a, cx), [-12.0 * a.sin(), 12.0 * a.cos(), 0.0], a.to_degrees().rem_euclid(360.0))
                 };
-                EntVeh { id: j as u16, model: 0x2000 + j as u64, pos, heading, vel, driver: if j < 8 { j as u16 } else { NO_DRIVER }, colour: [0xff00 + j as u32, 0] }
+                EntVeh { id: j as u16, model: 0x2000 + j as u64, pos, heading, vel, driver: if j < 8 { j as u16 } else { NO_DRIVER }, colour: [0xff00 + j as u32, 0], owner: None }
             })
             .collect();
         (players, peds, vehs)
@@ -2165,7 +2242,7 @@ mod tests {
                     let th = things[i];
                     owner.insert(MKey { veh: th.veh, id }, i);
                     if th.veh {
-                        vehs.push(EntVeh { id, model: th.model, pos: th.pos, heading: th.heading, vel: th.vel, driver: NO_DRIVER, colour: [0, 0] });
+                        vehs.push(EntVeh { id, model: th.model, pos: th.pos, heading: th.heading, vel: th.vel, driver: NO_DRIVER, colour: [0, 0], owner: None });
                     } else {
                         peds.push(EntPed { id, model: th.model, pos: th.pos, heading: th.heading, vel: th.vel, mv: Move::from_speed(th.vel[0].hypot(th.vel[1])) });
                     }

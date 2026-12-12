@@ -31,6 +31,14 @@ two real routers is untested.
 - Periodically restore visibility on live remote-player car puppets if the game hides them. Unit
   tested; not verified in a live multiplayer session.
 
+## [0.2.3] - unreleased
+
+Still protocol 6.
+
+### Added
+
+- Player markers like GTA V, by Ggfortnite99: a friendly map blip per player (on their car while they drive), name tags with the distance and [IN VEHICLE] or [DOWN], a colour per player in tags and the player list, and a check every 250 ms that a player's car puppet is visible. Blips are removed when you leave a world or the plugin unloads.
+
 ## [0.2.2] - 2026-12-12
 
 Still protocol 6.

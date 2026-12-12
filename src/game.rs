@@ -644,6 +644,10 @@ fn skin_key(room: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 // script thread
 
+fn blips_left() -> bool {
+    !PLAYER_BLIPS.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
 fn player_blip_entity(ped: Puppet, car: Puppet, driving: bool) -> Option<[u64; 2]> {
     if driving {
         return match car {
@@ -2663,11 +2667,12 @@ pub fn unloading(h: &Host) {
         if let Some(c) = s.cam.as_mut() {
             c.off = true;
         }
-        s.weather_held || s.world_saved.is_some() || s.cam.is_some()
+        // and removes the player map blips
+        s.weather_held || s.world_saved.is_some() || s.cam.is_some() || blips_left()
     });
     if held && !h.on_script_thread() {
         let end = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < end && with(|s| s.weather_held || s.world_saved.is_some() || s.cam.is_some()) {
+        while Instant::now() < end && (with(|s| s.weather_held || s.world_saved.is_some() || s.cam.is_some()) || blips_left()) {
             std::thread::sleep(Duration::from_millis(5));
         }
     }

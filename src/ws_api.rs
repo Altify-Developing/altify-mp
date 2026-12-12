@@ -334,6 +334,7 @@ impl Host {
         unsafe { std::ffi::CStr::from_ptr(self.a().host_version) }.to_string_lossy().into_owned()
     }
     pub fn log(&self, text: &str) {
+        crate::devlink::note_log(text);
         unsafe { (self.a().log)(self.h(), Str::new(text)) }
     }
     /// Script thread only (inside a tick or a NativeDone).

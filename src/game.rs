@@ -796,6 +796,9 @@ pub enum Cmd {
     Kick(String),
     /// An `/e` line the player typed (the trainer plays it here; the others see it on our puppet).
     Emote(String),
+    /// `/mpdev <text>` (cleaned), `/mpdiag`: the dev link.
+    DevNote(String),
+    DevDiag,
 }
 
 pub static CMDS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -2406,6 +2409,78 @@ pub struct Worker {
     rejoin: Option<(Instant, u8)>,
     /// Joiner: the instance number of the hosting we were in (0: none yet).
     party: u64,
+    /// The dev link: what we send (paced), our snapshot counter, when we last answered each
+    /// asker, and the build line each player sent (shown as they sent it, never parsed).
+    dev_out: crate::devlink::Outbox,
+    dev_id: u16,
+    dev_answered: BTreeMap<u8, Instant>,
+    dev_builds: BTreeMap<u8, String>,
+}
+
+/// `devlink=0` turns the dev link off: nothing sent, everything received ignored.
+pub static DEVLINK: AtomicBool = AtomicBool::new(true);
+
+/// Our build line (the DLL hash is read once).
+fn own_build() -> String {
+    static SHA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let sha = SHA.get_or_init(|| crate::workshop::plugins_dir().and_then(|d| crate::workshop::sha256_file(&d.join("altify_mp.dll"))));
+    crate::devlink::build_line(env!("CARGO_PKG_VERSION"), crate::proto::VERSION, sha.as_deref())
+}
+
+/// Appends to the dev link log; a failure is logged once.
+fn dev_log(entry: &str) {
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if let Err(e) = crate::devlink::append(&crate::devlink::log_dir(), entry)
+        && !FAILED.swap(true, Ordering::Relaxed)
+        && let Some(h) = crate::ws_api::host()
+    {
+        h.log(&format!("error: could not write the dev link log: {e}"));
+    }
+}
+
+/// `/mpdev <text>`.
+pub fn dev_verb(rest: &str) -> String {
+    if !DEVLINK.load(Ordering::Relaxed) {
+        return "the dev link is off (devlink=0)".into();
+    }
+    let text = crate::devlink::sanitize_text(rest.trim());
+    if text.trim().is_empty() {
+        return "mpdev <text>: a note for every player's dev link log".into();
+    }
+    if with(|s| s.role.is_none()) {
+        return "not in a world".into();
+    }
+    queue(Cmd::DevNote(text));
+    String::new()
+}
+
+/// `/mpdiag`.
+pub fn diag_verb() -> String {
+    if !DEVLINK.load(Ordering::Relaxed) {
+        return "the dev link is off (devlink=0)".into();
+    }
+    if with(|s| s.role.is_none()) {
+        return "not in a world".into();
+    }
+    queue(Cmd::DevDiag);
+    "asking every player for a diagnostic snapshot (saved to the dev link log)".into()
+}
+
+/// Our diagnostic snapshot: build, core, role and links, /mpdebug, the last error lines.
+fn diag_text(h: &Host, dropped: (u32, u32)) -> String {
+    let (role, me, paths) = with(|s| (s.role, s.me, s.paths.clone()));
+    let mut out = format!("{}\ncore worldsmith {}\nrole {:?} slot {:?}\ndev link dropped: received over rate {}, not sent (queue full) {}", own_build(), h.host_version(), role, me, dropped.0, dropped.1);
+    for (slot, p) in &paths {
+        out.push_str(&format!("\nlink #{slot} {p}"));
+    }
+    out.push_str("\n--- /mpdebug\n");
+    out.push_str(&debug_text());
+    let errors = crate::devlink::recent_errors();
+    out.push_str(&format!("\n--- last error lines ({})", errors.len()));
+    for e in errors {
+        out.push_str(&format!("\n{e}"));
+    }
+    crate::devlink::sanitize_text(&out)
 }
 
 fn say(h: &Host, text: &str) {
@@ -2422,7 +2497,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0 }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0, dev_out: Default::default(), dev_id: 0, dev_answered: BTreeMap::new(), dev_builds: BTreeMap::new() }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -2506,6 +2581,12 @@ impl Worker {
         {
             self.last_world = now;
             c.send_world(hh, mm, ss, w);
+        }
+        // the dev link: one message every 200 ms (network only, so also while the game is paused)
+        if let Some(o) = self.dev_out.due(now)
+            && let Err(e) = c.dev(o.to, o.kind, o.id, o.part, o.parts, &o.text)
+        {
+            h.log(&format!("dev link: not sent: {e}"));
         }
         if stopped {
             return;
@@ -2602,6 +2683,31 @@ impl Worker {
                 if let Some(c) = self.client.as_mut() {
                     let _ = c.set_anim(&name);
                 }
+            }
+            Cmd::DevNote(text) => {
+                if self.client.is_none() {
+                    return say(h, "not in a world");
+                }
+                self.dev_id = self.dev_id.wrapping_add(1);
+                if self.dev_out.push(crate::proto::DEV_ALL, crate::proto::DevKind::Note, self.dev_id, &text) {
+                    let (name, me) = with(|s| (s.my_name.clone(), s.me.unwrap_or(0)));
+                    dev_log(&crate::devlink::log_entry(&crate::devlink::utc_stamp(std::time::SystemTime::now()), &format!("{name} (you)"), me, Some(&own_build()), crate::proto::DevKind::Note, (0, 1), &text));
+                    say(h, "[dev] note sent and saved");
+                } else {
+                    say(h, "[dev] too much waiting to go out: not sent");
+                }
+            }
+            Cmd::DevDiag => {
+                if self.client.is_none() {
+                    return say(h, "not in a world");
+                }
+                self.dev_id = self.dev_id.wrapping_add(1);
+                self.dev_out.push(crate::proto::DEV_ALL, crate::proto::DevKind::Ask, self.dev_id, "");
+                // our own snapshot beside theirs, for comparing
+                let dropped = (self.client.as_ref().map_or(0, |c| c.session().dev_dropped), self.dev_out.dropped);
+                let text = diag_text(h, dropped);
+                let (name, me) = with(|s| (s.my_name.clone(), s.me.unwrap_or(0)));
+                dev_log(&crate::devlink::log_entry(&crate::devlink::utc_stamp(std::time::SystemTime::now()), &format!("{name} (you)"), me, Some(&own_build()), crate::proto::DevKind::Diag, (0, 1), &text));
             }
             Cmd::Car(model) => {
                 let Some(c) = self.client.as_mut() else { return say(h, "not in a world") };
@@ -2731,6 +2837,9 @@ impl Worker {
         if let Some(mut c) = self.client.take() {
             c.leave();
         }
+        self.dev_out.clear();
+        self.dev_answered.clear();
+        self.dev_builds.clear();
         JOINED.store(false, Ordering::Relaxed);
         with(|s| {
             s.role = None;
@@ -2796,6 +2905,27 @@ impl Worker {
         // chat lines are said after the lock is let go (the script thread waits on it every frame)
         let mut lines: Vec<String> = Vec::new();
         let ready = matches!(e, Event::Ready { .. });
+        let e = match e {
+            Event::Dev { name, dev } => return self.dev_event(h, &name, dev, now),
+            e => e,
+        };
+        // the build line, once each way: a joiner to everyone when it is in, the host to a newcomer
+        if DEVLINK.load(Ordering::Relaxed) {
+            let host = with(|s| s.role) == Some(Role::Host);
+            match &e {
+                Event::Ready { .. } if !host => {
+                    self.dev_out.push(crate::proto::DEV_ALL, crate::proto::DevKind::Build, 0, &own_build());
+                }
+                Event::Joined(r) if host => {
+                    self.dev_out.push(r.slot, crate::proto::DevKind::Build, 0, &own_build());
+                }
+                Event::Left { slot, .. } => {
+                    self.dev_builds.remove(slot);
+                    self.dev_answered.remove(slot);
+                }
+                _ => {}
+            }
+        }
         with(|s| match e {
             Event::Ready { slot } => {
                 s.me = Some(slot);
@@ -2887,7 +3017,8 @@ impl Worker {
             }
             Event::Note(n) => h.log(&n),
             Event::Notice(n) => lines.push(n),
-            Event::Closed(_) => {}
+            // handled above (dev_event)
+            Event::Dev { .. } | Event::Closed(_) => {}
         });
         if ready && with(|s| s.role) == Some(Role::Joiner) {
             let (host, n) = with(|s| (s.players.get(&0).map(|r| r.name.clone()), s.players.len() + 1));
@@ -2898,6 +3029,53 @@ impl Worker {
         }
         for l in lines {
             say(h, &l);
+        }
+    }
+
+    /// A dev link text for us. Written to the log and said in one chat line; never run, never read
+    /// as a command. The only answer is our own snapshot to an `Ask`, at most once per asker in
+    /// ANSWER_EVERY, whatever the ask said.
+    fn dev_event(&mut self, h: &Host, name: &str, dev: crate::proto::Dev, now: Instant) {
+        use crate::devlink::{ANSWER_EVERY, CHAT_MAX, log_entry, sanitize_line, utc_stamp};
+        use crate::proto::DevKind;
+        if !DEVLINK.load(Ordering::Relaxed) || with(|s| s.role.is_none()) {
+            return;
+        }
+        let stamp = utc_stamp(std::time::SystemTime::now());
+        let build = self.dev_builds.get(&dev.from).cloned();
+        if dev.kind == DevKind::Build {
+            let text = sanitize_line(&dev.text, 120);
+            dev_log(&log_entry(&stamp, name, dev.from, Some(&text), dev.kind, (dev.part, dev.parts), &dev.text));
+            let ours = own_build();
+            if text != ours {
+                say(h, &sanitize_line(&format!("[dev] {name} runs {text} (you run {ours})"), CHAT_MAX + 80));
+            }
+            self.dev_builds.insert(dev.from, text);
+            return;
+        }
+        dev_log(&log_entry(&stamp, name, dev.from, build.as_deref(), dev.kind, (dev.part, dev.parts), &dev.text));
+        match dev.kind {
+            DevKind::Note => {
+                let line = sanitize_line(&dev.text.replace('\n', " / "), CHAT_MAX);
+                with(|s| push_chat(s, &format!("[dev] {}", sanitize_line(name, 32)), &line));
+                say(h, &format!("[dev] {}: {line}", sanitize_line(name, 32)));
+            }
+            DevKind::Diag => {
+                if dev.part + 1 == dev.parts {
+                    say(h, &format!("[dev] diag from {} saved", sanitize_line(name, 32)));
+                }
+            }
+            DevKind::Ask => {
+                if self.dev_answered.get(&dev.from).is_some_and(|t| now.duration_since(*t) < ANSWER_EVERY) {
+                    return;
+                }
+                self.dev_answered.insert(dev.from, now);
+                let dropped = (self.client.as_ref().map_or(0, |c| c.session().dev_dropped), self.dev_out.dropped);
+                let text = diag_text(h, dropped);
+                self.dev_id = self.dev_id.wrapping_add(1);
+                self.dev_out.push(dev.from, DevKind::Diag, self.dev_id, &text);
+            }
+            DevKind::Build => {}
         }
     }
 

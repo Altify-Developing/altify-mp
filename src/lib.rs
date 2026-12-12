@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod crypto;
+pub mod devlink;
 pub mod game;
 pub mod interp;
 pub mod lan;
@@ -203,6 +204,8 @@ pub fn verb(line: &str) -> Option<String> {
         }
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),
+        "mpdev" => game::dev_verb(rest),
+        "mpdiag" => game::diag_verb(),
         "mphurt" if !rest.is_empty() => game::hurt_verb(rest),
         "mpboom" if !rest.is_empty() => game::boom_verb(rest),
         "mpcar" => {
@@ -286,6 +289,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     }
     let Some(h) = host() else { return std::ptr::null() };
     game::STOP.store(false, Ordering::SeqCst);
+    game::DEVLINK.store(h.setting("devlink").is_none_or(|v| v.trim() != "0"), Ordering::Relaxed);
     game::HOST_PAUSE.store(game::host_pause_setting(h.setting("host_pause").as_deref()), Ordering::Relaxed);
     if let Some(k) = h.setting("chat_key").and_then(|k| u32::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok()) {
         CHAT_KEY.store(k, Ordering::Relaxed);
@@ -308,6 +312,8 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("emote", ""),
         ("mpcar", "[model key]: a car for everyone, from the host's world"),
         ("mpdebug", "puppets and placement, for testing"),
+        ("mpdev", "<text>: a note for every player's dev link log (devlink=0 turns it off)"),
+        ("mpdiag", "ask every player for a diagnostic snapshot, saved to the dev link log"),
         ("mphurt", "<slot> <amount>: damage a puppet, for testing"),
         ("mpboom", "<slot>: blow up a player's car puppet (0: yours), for testing"),
         ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),

@@ -25,6 +25,12 @@ Still protocol 6.
 
 ### Added
 
+- Dev link for the maintainers: `/mpdev <text>` notes to every player, `/mpdiag` diagnostic
+  snapshots answered by each game, and a build line (version, protocol, DLL hash prefix) each way
+  on join, all written to `altify_mp-devlink.log` beside the plugin. Data only, cleaned, at most
+  3000 bytes a message and 5 a second per player, `devlink=0` turns it off. A new message type in
+  protocol 6 (no protocol change): older builds drop it with one log line. Unit and loopback
+  tested; not yet seen live.
 - Improved player blips on the minimap and the pause map, by Ggfortnite99: each player has their own colour, in the
   same order as the name tags and player list, a car icon while driving, a downed icon at zero health, and a
   slightly larger marker. A blip falls back to the player's ped or car if the other puppet is not

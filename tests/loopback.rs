@@ -465,3 +465,48 @@ fn a_live_peer_is_what_allows_host_pause() {
     assert!(!host_pause_keeps_world_running(Some(Role::Host), host.roster().len() - 1, true));
     host.leave();
 }
+
+/// The dev link over a real connection: a note and a chunked diagnostic snapshot, host to joiner
+/// and joiner to host, each part whole and in order, each from the right slot.
+#[test]
+fn dev_notes_and_snapshots_go_both_ways() {
+    use altify_mp::devlink::chunk;
+    use altify_mp::proto::{DEV_ALL, DevKind, MAX_DEV, MAX_DEV_PARTS};
+    let cfg = NetConfig::local_only();
+    let lan_port = free_udp_port();
+    let pass = "dev link pass 77";
+    let mut host = Client::host(pass, "Hosty", "jason", &cfg, lan_port).expect("host");
+    let addr: SocketAddr = format!("127.0.0.1:{}", host.local_port()).parse().unwrap();
+    let mut friend = Client::join(pass, "Friend", "jason", &cfg, lan_port, Some(addr)).expect("join");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(run(&mut [&mut host, &mut friend], &mut logs, 20, |l| joined(&l[1]) && has(&l[0], |e| matches!(e, Event::Joined(_)))), "in: {logs:?}");
+    let dev_of = |l: &[Event]| -> Vec<(String, altify_mp::proto::Dev)> { l.iter().filter_map(|e| if let Event::Dev { name, dev } = e { Some((name.clone(), dev.clone())) } else { None }).collect() };
+    let (hslot, fslot) = (host.session().me().unwrap(), friend.session().me().unwrap());
+
+    // notes both ways
+    host.dev(DEV_ALL, DevKind::Note, 1, 0, 1, "from the host").unwrap();
+    friend.dev(DEV_ALL, DevKind::Note, 1, 0, 1, "from the friend").unwrap();
+    // a snapshot each way, in parts (the asker's slot as the address)
+    let snapshot = (0..300).map(|i| format!("line {i}: link direct rtt 1 ms {}", "é".repeat(10))).collect::<Vec<_>>().join("\n");
+    let parts = chunk(&snapshot, MAX_DEV, usize::from(MAX_DEV_PARTS));
+    assert!(parts.len() > 2);
+    for (i, p) in parts.iter().enumerate() {
+        host.dev(fslot, DevKind::Diag, 5, i as u8, parts.len() as u8, p).unwrap();
+        friend.dev(hslot, DevKind::Diag, 6, i as u8, parts.len() as u8, p).unwrap();
+    }
+    let mut logs = vec![Vec::new(), Vec::new()];
+    let want = 1 + parts.len();
+    assert!(run(&mut [&mut host, &mut friend], &mut logs, 20, |l| dev_of(&l[0]).len() >= want && dev_of(&l[1]).len() >= want), "dev link: {logs:?}");
+    for (got, from, name, id) in [(dev_of(&logs[0]), fslot, "Friend", 6), (dev_of(&logs[1]), hslot, "Hosty", 5)] {
+        assert_eq!(got.len(), want);
+        assert!(got.iter().all(|(n, d)| n == name && d.from == from));
+        let note = got.iter().find(|(_, d)| d.kind == DevKind::Note).unwrap();
+        assert!(note.1.text.starts_with("from the"));
+        let diag: Vec<_> = got.iter().filter(|(_, d)| d.kind == DevKind::Diag).map(|(_, d)| d.clone()).collect();
+        assert_eq!(diag.len(), parts.len());
+        assert!(diag.iter().enumerate().all(|(i, d)| d.part as usize == i && d.id == id && d.parts as usize == parts.len()), "in order");
+        assert_eq!(diag.iter().map(|d| d.text.as_str()).collect::<Vec<_>>().join("\n"), snapshot, "nothing lost");
+    }
+    friend.leave();
+    host.leave();
+}

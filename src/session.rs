@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub const BROADCAST: u8 = 0xff;
+/// Dev link messages a player may send: a second, and at once (a diagnostic snapshot's parts).
+pub const DEV_RATE: f64 = 5.0;
+pub const DEV_BURST: f64 = 10.0;
 pub const CONTROL: u8 = 0xfe;
 pub const C_YOU: u8 = 0;
 pub const C_PRESENT: u8 = 1;
@@ -195,6 +198,8 @@ pub enum Event {
     Look { slot: u8, look: String },
     /// Someone hit our puppet in their world: our player takes `amount`.
     Hurt { by: u8, amount: u16, weapon: u32 },
+    /// A dev link text for us (or everyone) from `dev.from`, whose name is `name`. Data only.
+    Dev { name: String, dev: Dev },
     /// Not fatal (a refused frame, a second host): for the log.
     Note(String),
     /// Not fatal, but the player should read it (someone with another version tried to join).
@@ -232,13 +237,15 @@ struct Peer {
     /// Lines for the log about this peer (refused frames): a flood of bad frames is not a flood
     /// of log lines.
     notes: Bucket,
+    /// Dev link messages from this player (5 a second, 10 at once; the excess is dropped).
+    dev: Bucket,
     /// Host: the player's last look, for newcomers.
     look: Option<String>,
 }
 
 impl Peer {
     fn new(now: Instant) -> Self {
-        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now), changes: Bucket::new(1.0, 4.0, now), skins: Bucket::new(0.2, 3.0, now), notes: Bucket::new(0.2, 5.0, now) }
+        Peer { seen: None, info: None, heard: now, state: None, chat: Bucket::new(1.0, 5.0, now), misc: Bucket::new(2.0, 4.0, now), states: Bucket::new(40.0, 60.0, now), hits: Bucket::new(15.0, 30.0, now), look: None, kicked: false, odd_version: false, idle_since: now, closing: false, cars: Bucket::new(0.2, 2.0, now), changes: Bucket::new(1.0, 4.0, now), skins: Bucket::new(0.2, 3.0, now), notes: Bucket::new(0.2, 5.0, now), dev: Bucket::new(DEV_RATE, DEV_BURST, now) }
     }
 }
 
@@ -267,6 +274,8 @@ pub struct Session {
     last_states: Instant,
     /// Frames that failed to open or parse.
     pub refused: u32,
+    /// Dev link messages over a sender's rate (5 a second), dropped.
+    pub dev_dropped: u32,
     /// Host: a hello of another version was already reported.
     told_old: bool,
     /// The hosting's instance number: ours (host), the host's from its hello (joiner, 0 before).
@@ -338,6 +347,7 @@ impl Session {
             last_hello: None,
             last_states: now,
             refused: 0,
+            dev_dropped: 0,
             told_old: false,
             instance: if role == Role::Host { crate::crypto::random_u64() } else { 0 },
             out: Vec::new(),
@@ -1039,6 +1049,24 @@ impl Session {
                 }
             }
             Msg::Bye => self.drop_peer(from, true),
+            Msg::Dev(mut d) => {
+                // it comes from whoever's connection it came on, whatever it says
+                d.from = from;
+                if !p.dev.take(now) {
+                    self.dev_dropped += 1;
+                    return;
+                }
+                let me = self.me.unwrap_or(0);
+                if d.to == DEV_ALL || d.to == me {
+                    self.events.push(Event::Dev { name: self.name_of(from), dev: d.clone() });
+                }
+                if d.to == DEV_ALL {
+                    self.send(BROADCAST, Msg::Dev(d));
+                } else if d.to != me && d.to != from && self.peers.get(&d.to).is_some_and(|t| t.info.is_some()) {
+                    let to = d.to;
+                    self.send(to, Msg::Dev(d));
+                }
+            }
             Msg::HostHello { .. } => {
                 if p.notes.take(now) {
                     self.events.push(Event::Note(format!("#{from} also claims to host this room: ignored")));
@@ -1136,8 +1164,45 @@ impl Session {
                 }
             }
             Msg::Bye => self.close("the host closed the world"),
+            Msg::Dev(d) => {
+                // for us or for everyone, and from a player in the world (the host or one it relays)
+                if Some(d.from) == self.me {
+                    return; // our own, back from the host's broadcast
+                }
+                let origin_known = d.from == from || self.peers.get(&d.from).is_some_and(|p| p.info.is_some());
+                if (d.to != DEV_ALL && Some(d.to) != self.me) || !origin_known {
+                    self.refused += 1;
+                    return;
+                }
+                if !self.peers.get_mut(&d.from).is_some_and(|p| p.dev.take(now)) {
+                    self.dev_dropped += 1;
+                    return;
+                }
+                let name = self.name_of(d.from);
+                self.events.push(Event::Dev { name, dev: d });
+            }
             _ => {}
         }
+    }
+
+    /// Sends a dev link text (`DEV_ALL` or a slot). Data for the other side's log, nothing else.
+    pub fn dev(&mut self, to: u8, kind: DevKind, id: u16, part: u8, parts: u8, text: &str) -> Result<(), String> {
+        if !dev_text_ok(text) || parts == 0 || parts > MAX_DEV_PARTS || part >= parts {
+            return Err("not a dev link text".into());
+        }
+        if !self.ready {
+            return Err("not connected".into());
+        }
+        let Some(me) = self.me else { return Err("not connected".into()) };
+        let d = Dev { to, from: me, kind, id, part, parts, text: text.into() };
+        match (self.role, self.host) {
+            (Role::Host, _) if to == DEV_ALL => self.send(BROADCAST, Msg::Dev(d)),
+            (Role::Host, _) if self.peers.get(&to).is_some_and(|p| p.info.is_some()) => self.send(to, Msg::Dev(d)),
+            (Role::Host, _) => return Err("no such player".into()),
+            (Role::Joiner, Some(h)) => self.send(h, Msg::Dev(d)),
+            _ => return Err("no host".into()),
+        }
+        Ok(())
     }
 }
 
@@ -1214,6 +1279,86 @@ mod tests {
         room.s[1].leave();
         room.pump(t + Duration::from_millis(100));
         assert!(room.s[0].take_events().iter().any(|e| matches!(e, Event::Left { slot: 1, .. })));
+    }
+
+    fn devs(ev: Vec<Event>) -> Vec<(String, Dev)> {
+        ev.into_iter().filter_map(|e| if let Event::Dev { name, dev } = e { Some((name, dev)) } else { None }).collect()
+    }
+
+    #[test]
+    fn dev_link_texts_are_relayed_addressed_and_owned_by_their_connection() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);
+        room.pump(t);
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+        });
+        // a note from J reaches H and K, not J again
+        room.s[1].dev(DEV_ALL, DevKind::Note, 1, 0, 1, "hello\nworld").unwrap();
+        room.pump(t);
+        let at_h = devs(room.s[0].take_events());
+        let at_k = devs(room.s[2].take_events());
+        assert_eq!(at_h.len(), 1);
+        assert_eq!((at_h[0].0.as_str(), at_h[0].1.from, at_h[0].1.text.as_str()), ("J", 1, "hello\nworld"));
+        assert_eq!(at_k, at_h, "relayed as it came");
+        assert!(devs(room.s[1].take_events()).is_empty(), "no echo");
+        // addressed: K's answer goes to J only, through the host
+        room.s[2].dev(1, DevKind::Diag, 9, 0, 2, "part one").unwrap();
+        room.pump(t);
+        assert!(devs(room.s[0].take_events()).is_empty(), "the host only relays it");
+        let at_j = devs(room.s[1].take_events());
+        assert_eq!(at_j.len(), 1);
+        assert_eq!((at_j[0].1.from, at_j[0].1.to, at_j[0].1.kind, at_j[0].1.id, at_j[0].1.parts), (2, 1, DevKind::Diag, 9, 2));
+        // the host to one joiner
+        room.s[0].dev(2, DevKind::Build, 0, 0, 1, "Altify MP 0.2.4 protocol 6 dll x").unwrap();
+        room.pump(t);
+        assert_eq!(devs(room.s[2].take_events()).len(), 1);
+        assert!(devs(room.s[1].take_events()).is_empty());
+        // a joiner claiming another sender is put right by the host
+        room.s[1].counter += 1;
+        let forged = Dev { to: DEV_ALL, from: 2, kind: DevKind::Note, id: 1, part: 0, parts: 1, text: "I am K".into() };
+        let plain = encode(&Envelope { session: room.s[1].sid, counter: room.s[1].counter, msg: Msg::Dev(forged) });
+        let mut g = vec![0u8];
+        g.extend_from_slice(&room.s[1].keys.seal(&plain));
+        room.s[1].out.push((true, g));
+        room.pump(t);
+        let at_h = devs(room.s[0].take_events());
+        assert_eq!((at_h[0].0.as_str(), at_h[0].1.from), ("J", 1), "the host says who really sent it");
+        assert_eq!(devs(room.s[2].take_events())[0].1.from, 1);
+        // a bad text or part is refused before it is sent
+        assert!(room.s[1].dev(DEV_ALL, DevKind::Note, 1, 0, 1, "bell\x07").is_err());
+        assert!(room.s[1].dev(DEV_ALL, DevKind::Note, 1, 1, 1, "x").is_err());
+        assert!(room.s[0].dev(7, DevKind::Note, 1, 0, 1, "x").is_err(), "nobody in slot 7");
+    }
+
+    #[test]
+    fn dev_link_flooding_is_dropped_and_counted_per_sender() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.pump(t);
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+        });
+        for i in 0..40 {
+            room.s[1].dev(DEV_ALL, DevKind::Note, i, 0, 1, "spam").unwrap();
+        }
+        room.pump(t);
+        let got = devs(room.s[0].take_events()).len();
+        assert_eq!(got, DEV_BURST as usize, "a burst at once, the rest dropped");
+        assert_eq!(room.s[0].dev_dropped, 40 - DEV_BURST as u32);
+        // a second later, DEV_RATE more get through
+        for i in 0..20 {
+            room.s[1].dev(DEV_ALL, DevKind::Note, i, 0, 1, "spam").unwrap();
+        }
+        room.pump(t + Duration::from_secs(1));
+        assert_eq!(devs(room.s[0].take_events()).len(), DEV_RATE as usize);
+        // and the host's own flood is held by the joiner the same way
+        for i in 0..30 {
+            room.s[0].dev(DEV_ALL, DevKind::Note, i, 0, 1, "spam").unwrap();
+        }
+        room.pump(t + Duration::from_secs(1));
+        assert_eq!(devs(room.s[1].take_events()).len(), DEV_BURST as usize);
+        assert_eq!(room.s[1].dev_dropped, 30 - DEV_BURST as u32);
     }
 
     #[test]

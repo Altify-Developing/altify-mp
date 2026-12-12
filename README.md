@@ -175,6 +175,33 @@ For a strict school or office network, or a fully private setup:
 Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), `/mpcam <slot>`
 (a camera on a player), `/mphurt <slot> <n>`, `/mpshot <file> <w> <h>` (the HUD as a picture).
 
+### Dev link
+
+For the maintainers (and their debugging helpers): text sent through the world's connection
+into a log file beside the plugin, `altify_mp-devlink.log` in the trainer's plugins folder.
+
+- `/mpdev <text>`: a note for every player in the world (the host relays it like chat). Each
+  game writes it to its log and shows `[dev] name: text` in chat.
+- `/mpdiag`: asks every player for a diagnostic snapshot. Each game answers by itself with its
+  build, the trainer core version, its role and links (direct or relay, round trip, loss,
+  bandwidth), its `/mpdebug` text and its last error lines. The snapshots go to the log only (in
+  parts of up to 3000 bytes); chat says `[dev] diag from name saved`. Your own snapshot is saved
+  beside them. A player answers one ask per asker every 10 seconds.
+- On join, the joiner and the host each send one line: `Altify MP <version> protocol <n> dll
+  <first 12 hex digits of the DLL's SHA-256>`. It goes to the log, and to chat when it differs
+  from yours, so mismatched builds show at once.
+
+A log line is the UTC time, the sender's name and slot, the sender's build line as it sent it,
+the kind and the text; a snapshot's lines follow it, indented. The log moves to `.log.old` past
+4 MB.
+
+What arrives is only written down: it is never run, never read as a command and never acted on,
+and control and text direction characters are removed before it reaches the log or the chat. A
+message is at most 3000 bytes and each player may send 5 a second (10 at once); the rest is
+dropped and counted (`dev link dropped` in a snapshot). It works only inside a world. Set
+`devlink=0` to send nothing and ignore everything received. The dev link is a new message type in
+protocol 6: older 0.2.x builds drop it with one line in their log, nothing else.
+
 ## What is shared, and what is not
 
 **Shared:**
@@ -253,6 +280,7 @@ mirror_rate_direct=10  # host: people and traffic updates a second to a joiner o
 mirror_rate_relay=5    # host: the same on a relayed, lossy (over 3 %) or slow (over 250 ms) link
 mirror_budget_kb=16    # host: at most this many KB a second of people and traffic per joiner
 host_pause=1           # host with friends in: script pauses do not pause your game (0: they do)
+devlink=1              # the dev link (/mpdev, /mpdiag, the build line on join); 0: off both ways
 ```
 
 ## Troubleshooting

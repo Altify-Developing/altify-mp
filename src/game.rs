@@ -59,7 +59,8 @@ const PLAYER_BLIP_COLOURS: [u64; 8] = [
     0xA146_C369, // pink
 ];
 const PLAYER_BLIP_CHECK_EVERY: Duration = Duration::from_millis(250);
-/// The hosted game keeps running while the host's pause menu is open.
+/// A host with friends in keeps its game running through script pauses. The game's own pause menu
+/// stops every script (our tick too), so these cannot reach it: seen in game.
 const SET_GAME_PAUSED: u64 = 0xD74E_21B5_0513_F772;
 const SET_THIS_SCRIPT_CAN_BE_PAUSED: u64 = 0x8609_15E7_CDEA_C891;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
@@ -241,9 +242,9 @@ fn host_pause_frame(h: &Host, now: Instant) {
     let on = pause.is_some();
     if PAUSE_GATE.swap(on, Ordering::Relaxed) != on {
         h.log(if on {
-            "Altify MP: a friend is in your world: your pause menu no longer pauses the game (host_pause=0 turns this off)"
+            "Altify MP: a friend is in your world: script pauses no longer pause your game (host_pause=0 turns this off)"
         } else {
-            "Altify MP: your pause menu pauses the game again"
+            "Altify MP: script pauses pause your game again"
         });
     }
 }

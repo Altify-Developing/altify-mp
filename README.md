@@ -103,13 +103,14 @@ To uninstall, delete the DLL. It doesn't change your game files or saves.
 As host you can `/kick <name>` a player; they are told why, their connection is closed, and they
 cannot come back on it (they can `/join` again, so change the pass if you mean it).
 
-When at least one friend is in your world, opening your pause menu does not pause the world for
-them. The menu is on your screen only; the game and the network keep running, whether you opened
-it with Esc, P or a controller. When you close it with Esc or P, remote puppets snap to their
-newest positions instead of catching up slowly; after any pause that did stop the game (a joiner's
-own pause menu, a loading screen) they snap the same way. Once the last friend leaves, your pause
-menu pauses the game again. Set `host_pause=0` in the settings to use the normal single-player
-pause behavior instead.
+When you host and open your pause menu, your friends stay in the world: the connection keeps
+going, they keep seeing and hearing each other, and chat works. Your own game is paused under the
+menu (the game stops every script there), so for them your player, your traffic and the clock
+stand still until you close it. When the menu closes, however it was opened or closed (keyboard
+or controller), every remote puppet snaps to where its player really is instead of catching up
+slowly; a joiner's puppets do the same after the joiner's own pause. While at least one friend is
+in your world, script pauses (such as the M.A.P "game paused" hold) do not pause your game;
+`host_pause=0` in the settings turns that off.
 
 If the host's game crashes or its connection drops, the joiners are told "lost the host" and
 try to rejoin by themselves, 4 times, 6 seconds apart. Host again with the same pass and they
@@ -251,7 +252,7 @@ skin.<world id>=...  # your skin per world (set by /skin)
 mirror_rate_direct=10  # host: people and traffic updates a second to a joiner on a direct link
 mirror_rate_relay=5    # host: the same on a relayed, lossy (over 3 %) or slow (over 250 ms) link
 mirror_budget_kb=16    # host: at most this many KB a second of people and traffic per joiner
-host_pause=1           # host: keep the world running while your pause menu is open (0: normal pause)
+host_pause=1           # host with friends in: script pauses do not pause your game (0: they do)
 ```
 
 ## Troubleshooting

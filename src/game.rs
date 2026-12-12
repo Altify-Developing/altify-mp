@@ -33,7 +33,32 @@ const IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
 const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
 const BLIP_ADD_FOR_ENTITY: u64 = 0x2591_839E_DC08_B3D0;
 const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
+const GET_BLIP_COORDS: u64 = 0x6842_59FC_DFE3_CE68;
+const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
+const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
+const SET_BLIP_SCALE: u64 = 0x84D0_5DA8_2C78_BBE9;
+const BLIP_OVERRIDE_COLOUR: u64 = 0xB812_2E32_2D15_FD34;
 const BLIP_ANCHOR: u64 = 0xEA2B_E367;
+/// The game's friendly style: it shows on the radar and the pause map (not the compass).
+const BLIP_STYLE_FRIENDLY: u64 = 0xFAAB_68A9;
+const BLIP_NPC: u64 = 0xD13F_4C9C;
+const BLIP_CAR: u64 = 0x6825_49AA;
+const BLIP_PLAYER_DOWNED: u64 = 0x94A2_E8BA;
+/// The marker is easier to see than the style's default 0.7, without covering the map.
+const PLAYER_BLIP_SCALE: f32 = 0.8;
+/// GTA VI blip colour modifier keys, measured in the game, in the name-tag order: cyan, yellow,
+/// green, red, purple, teal, amber and pink. These are not COLOR_* name hashes.
+const PLAYER_BLIP_COLOURS: [u64; 8] = [
+    0x33B8_815A, // cyan
+    0x3223_79F4, // yellow
+    0xA232_9CFC, // green
+    0xF85D_CD5A, // red
+    0xFC1D_56E5, // purple (blue tint)
+    0x2E49_F70C, // teal
+    0x3A1F_13CD, // amber
+    0xA146_C369, // pink
+];
+const PLAYER_BLIP_CHECK_EVERY: Duration = Duration::from_millis(250);
 /// The hosted game keeps running while the host's pause menu is open.
 const SET_GAME_PAUSED: u64 = 0xD74E_21B5_0513_F772;
 const SET_THIS_SCRIPT_CAN_BE_PAUSED: u64 = 0x8609_15E7_CDEA_C891;
@@ -82,7 +107,8 @@ const DEAD_ACTION: &str = "play_dead";
 const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
-static PLAYER_BLIPS: Mutex<BTreeMap<u8, (u64, [u64; 2])>> = Mutex::new(BTreeMap::new());
+static PLAYER_BLIPS: Mutex<BTreeMap<u8, PlayerBlip>> = Mutex::new(BTreeMap::new());
+static PLAYER_BLIP_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 static PLAYER_BLIP_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 static PLAYER_CAR_VISIBILITY_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 static PLAYER_CAR_VISIBILITY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
@@ -828,28 +854,64 @@ fn blips_left() -> bool {
     !PLAYER_BLIPS.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
 }
 
-fn player_blip_entity(ped: Puppet, car: Puppet, driving: bool) -> Option<[u64; 2]> {
-    if driving {
-        return match car {
-            Puppet::Live(e) if e[0] != 0 => Some(e),
-            _ => None,
-        };
-    }
-    match ped {
+fn live(e: Puppet) -> Option<[u64; 2]> {
+    match e {
         Puppet::Live(e) if e[0] != 0 => Some(e),
         _ => None,
     }
 }
 
+/// The entity the marker follows: the car while its driver is in it, else the ped. If the game
+/// has not made the car yet, the ped still gives the player's position; and the other way round.
+fn player_blip_entity(ped: Puppet, car: Puppet, driving: bool) -> Option<[u64; 2]> {
+    if driving {
+        live(car).or_else(|| live(ped))
+    } else {
+        live(ped).or_else(|| live(car))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BlipLook {
+    sprite: u64,
+    colour: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlayerBlip {
+    blip: u64,
+    entity: [u64; 2],
+    look: BlipLook,
+}
+
+/// A player's colour matches the name tag and the player list. The car and downed icons make the
+/// state readable on the pause map, where the smaller name tags are not drawn.
+fn player_blip_look(slot: u8, health: Option<u16>, driving: bool) -> BlipLook {
+    let sprite = if health == Some(0) {
+        BLIP_PLAYER_DOWNED
+    } else if driving {
+        BLIP_CAR
+    } else {
+        BLIP_NPC
+    };
+    BlipLook { sprite, colour: PLAYER_BLIP_COLOURS[usize::from(slot) % PLAYER_BLIP_COLOURS.len()] }
+}
+
 #[cfg(test)]
 mod player_blip_tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[derive(Default)]
     struct FakeBlips {
         next: u64,
-        added: Vec<[u64; 2]>,
+        added: Vec<([u64; 2], BlipLook)>,
+        updated: Vec<(u64, BlipLook)>,
         removed: Vec<u64>,
+        existing: BTreeMap<u64, bool>,
+        checks: usize,
+        fail_remove: bool,
+        fail_update: bool,
     }
 
     impl FakeBlips {
@@ -859,63 +921,197 @@ mod player_blip_tests {
     }
 
     impl BlipNatives for FakeBlips {
-        fn add_blip(&mut self, entity: [u64; 2]) -> Option<u64> {
+        fn add_blip(&mut self, entity: [u64; 2], look: BlipLook) -> Option<u64> {
             self.next += 1;
-            self.added.push(entity);
+            self.added.push((entity, look));
+            self.existing.insert(self.next, true);
             Some(self.next)
+        }
+
+        fn update_blip(&mut self, blip: u64, look: BlipLook) -> bool {
+            self.updated.push((blip, look));
+            !self.fail_update
+        }
+
+        fn blip_exists(&mut self, blip: u64) -> bool {
+            self.checks += 1;
+            self.existing.get(&blip).copied().unwrap_or(false)
         }
 
         fn remove_blip(&mut self, blip: u64) -> bool {
             self.removed.push(blip);
+            if self.fail_remove {
+                return false;
+            }
+            self.existing.insert(blip, false);
             true
         }
     }
 
-    fn remote(ped: [u64; 2]) -> Remote {
+    fn state(health: u16, vehicle: u64, ride: u16) -> PlayerState {
+        PlayerState { health, vehicle, ride, ..Default::default() }
+    }
+
+    fn remote(ped: [u64; 2], health: u16) -> Remote {
         let mut r = Remote::new("remote".into(), "jason".into());
         r.puppet = Puppet::Live(ped);
+        r.last = Some(state(health, 0, 0));
         r
     }
 
+    fn sync(ops: &mut FakeBlips, blips: &mut BTreeMap<u8, PlayerBlip>, players: &BTreeMap<u8, Remote>, active: bool) {
+        sync_player_blips(ops, blips, players, active, false);
+    }
+
     #[test]
-    fn one_blip_per_peer_is_created_and_removed_on_join_and_leave() {
+    fn one_blip_per_peer_gets_its_own_colour_and_is_removed_on_leave() {
         let mut players = BTreeMap::new();
-        players.insert(1, remote([10, 1]));
-        players.insert(2, remote([20, 1]));
+        players.insert(1, remote([10, 1], 100));
+        players.insert(2, remote([20, 1], 100));
         let mut blips = BTreeMap::new();
         let mut ops = FakeBlips::new();
 
-        sync_player_blips(&mut ops, &mut blips, &players, true);
-        assert_eq!(ops.added, vec![[10, 1], [20, 1]], "one blip per joined peer");
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.added, vec![([10, 1], player_blip_look(1, Some(100), false)), ([20, 1], player_blip_look(2, Some(100), false))], "one blip per joined peer");
+        assert_ne!(ops.added[0].1.colour, ops.added[1].1.colour, "players get different colours");
         assert_eq!(blips.len(), 2);
-        assert_eq!(blips.get(&1).map(|b| b.1), Some([10, 1]));
-        assert_eq!(blips.get(&2).map(|b| b.1), Some([20, 1]));
+        assert_eq!(blips.get(&1).map(|b| b.entity), Some([10, 1]));
+        assert_eq!(blips.get(&2).map(|b| b.entity), Some([20, 1]));
 
-        sync_player_blips(&mut ops, &mut blips, &players, true);
+        sync(&mut ops, &mut blips, &players, true);
         assert_eq!(ops.added.len(), 2, "a second tick must not add a duplicate blip");
-        assert_eq!(blips.len(), 2);
+        assert!(ops.updated.is_empty(), "a steady player needs no restyle");
 
-        let bob_blip = blips[&2].0;
+        let bob_blip = blips[&2].blip;
         players.remove(&2);
-        sync_player_blips(&mut ops, &mut blips, &players, true);
+        sync(&mut ops, &mut blips, &players, true);
         assert_eq!(ops.removed, vec![bob_blip], "the left peer's blip is removed");
         assert!(!blips.contains_key(&2));
         assert_eq!(blips.len(), 1);
 
-        let ann_blip = blips[&1].0;
-        sync_player_blips(&mut ops, &mut blips, &players, false);
+        let ann_blip = blips[&1].blip;
+        sync(&mut ops, &mut blips, &players, false);
         assert_eq!(ops.removed, vec![bob_blip, ann_blip], "leaving the world removes the last blip");
         assert!(blips.is_empty());
     }
 
     #[test]
-    fn player_blips_follow_the_active_puppet() {
+    fn car_and_downed_icons_change_without_adding_a_second_blip() {
+        let mut r = remote([10, 1], 100);
+        r.car = Puppet::Live([20, 1]);
+        r.last = Some(state(100, 4, 0));
+        let mut players = BTreeMap::new();
+        players.insert(3, r);
+        let mut blips = BTreeMap::new();
+        let mut ops = FakeBlips::new();
+
+        sync(&mut ops, &mut blips, &players, true);
+        let handle = blips[&3].blip;
+        assert_eq!(ops.added[0].1, player_blip_look(3, Some(100), true), "the driver's marker is on the car");
+        assert_eq!(ops.added[0].1.sprite, BLIP_CAR);
+
+        players.get_mut(&3).unwrap().last = Some(state(0, 4, 0));
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.updated, vec![(handle, player_blip_look(3, Some(0), true))], "down updates the same blip");
+        assert_eq!(ops.updated[0].1.sprite, BLIP_PLAYER_DOWNED);
+        assert_eq!(ops.added.len(), 1);
+
+        players.get_mut(&3).unwrap().last = Some(state(100, 0, 0));
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.added.len(), 2, "getting out moves the blip to the ped");
+        assert_eq!(ops.added[1].0, [10, 1]);
+        assert_eq!(ops.added[1].1.sprite, BLIP_NPC);
+        assert_eq!(ops.removed, vec![handle]);
+    }
+
+    #[test]
+    fn a_failed_icon_update_is_retried() {
+        let mut players = BTreeMap::new();
+        players.insert(1, remote([10, 1], 100));
+        let mut blips = BTreeMap::new();
+        let mut ops = FakeBlips::new();
+
+        sync(&mut ops, &mut blips, &players, true);
+        let walking = blips[&1].look;
+        players.get_mut(&1).unwrap().last = Some(state(0, 0, 0));
+        ops.fail_update = true;
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.updated.len(), 1, "the downed icon was tried");
+        assert_eq!(blips[&1].look, walking, "a failed update is not cached as applied");
+
+        ops.fail_update = false;
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.updated.len(), 2, "the icon is tried again on the next tick");
+        assert_eq!(blips[&1].look, player_blip_look(1, Some(0), false));
+        assert_eq!(ops.added.len(), 1, "no duplicate marker");
+    }
+
+    #[test]
+    fn a_failed_removal_is_retried_without_a_duplicate_blip() {
+        let mut r = remote([10, 1], 100);
+        r.car = Puppet::Live([20, 1]);
+        r.last = Some(state(100, 4, 0));
+        let mut players = BTreeMap::new();
+        players.insert(2, r);
+        let mut blips = BTreeMap::new();
+        let mut ops = FakeBlips::new();
+
+        sync(&mut ops, &mut blips, &players, true);
+        let car_blip = blips[&2].blip;
+        players.get_mut(&2).unwrap().last = Some(state(100, 0, 0));
+        ops.fail_remove = true;
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.removed, vec![car_blip], "the old marker's removal was tried");
+        assert_eq!(ops.added.len(), 1, "a failed removal must not leave a duplicate");
+        assert_eq!(blips[&2].entity, [20, 1], "the old marker is kept for the retry");
+
+        ops.fail_remove = false;
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.added.len(), 2, "the retried removal lets the ped marker in");
+        assert_eq!(blips[&2].entity, [10, 1]);
+        assert_eq!(ops.removed, vec![car_blip, car_blip]);
+    }
+
+    #[test]
+    fn a_blip_the_game_removed_is_added_again() {
+        let mut players = BTreeMap::new();
+        players.insert(1, remote([10, 1], 100));
+        let mut blips = BTreeMap::new();
+        let mut ops = FakeBlips::new();
+
+        sync(&mut ops, &mut blips, &players, true);
+        let first = blips[&1].blip;
+        ops.existing.insert(first, false);
+        sync_player_blips(&mut ops, &mut blips, &players, true, true);
+
+        assert_eq!(ops.checks, 1);
+        assert_eq!(ops.added.len(), 2, "the missing blip is made again");
+        assert_ne!(blips[&1].blip, first);
+        assert!(ops.removed.is_empty(), "a blip already gone is not removed again");
+    }
+
+    #[test]
+    fn player_blips_follow_the_active_puppet_with_a_fallback() {
         let ped = Puppet::Live([1, 2]);
         let car = Puppet::Live([3, 4]);
         assert_eq!(player_blip_entity(ped, car, false), Some([1, 2]));
         assert_eq!(player_blip_entity(ped, car, true), Some([3, 4]));
-        assert_eq!(player_blip_entity(ped, Puppet::None, true), None);
-        assert_eq!(player_blip_entity(Puppet::Failed(Instant::now()), car, false), None);
+        assert_eq!(player_blip_entity(ped, Puppet::None, true), Some([1, 2]), "a missing car does not hide the player");
+        assert_eq!(player_blip_entity(Puppet::None, car, false), Some([3, 4]), "a missing ped does not hide the car");
+        assert_eq!(player_blip_entity(Puppet::Failed(Instant::now()), car, false), Some([3, 4]));
+    }
+
+    #[test]
+    fn add_args_use_the_friendly_style_on_the_radar_and_pause_map() {
+        assert_eq!(player_blip_add_args([7, 8]), [BLIP_STYLE_FRIENDLY, 7, 8, BLIP_ANCHOR, 0, 0, 0, 1]);
+        assert_eq!(u64::from(joaat("blip_style_friendly")), BLIP_STYLE_FRIENDLY);
+        assert_eq!(u64::from(joaat("blip_npc")), BLIP_NPC);
+        assert_eq!(u64::from(joaat("blip_car")), BLIP_CAR);
+        assert_eq!(u64::from(joaat("blip_player_downed")), BLIP_PLAYER_DOWNED);
+        assert_eq!(PLAYER_BLIP_COLOURS, [0x33B8_815A, 0x3223_79F4, 0xA232_9CFC, 0xF85D_CD5A, 0xFC1D_56E5, 0x2E49_F70C, 0x3A1F_13CD, 0xA146_C369], "measured VI colour keys");
+        assert_eq!(PLAYER_BLIP_COLOURS.len(), 8);
+        assert!(PLAYER_BLIP_COLOURS.iter().all(|c| *c >= 0x1_0000), "every colour is a game modifier key");
+        assert_eq!(PLAYER_BLIP_COLOURS.iter().copied().collect::<BTreeSet<_>>().len(), 8, "no two players share a colour");
     }
 }
 
@@ -947,30 +1143,69 @@ fn ensure_player_cars_visible(h: &Host, players: &BTreeMap<u8, Remote>, now: Ins
 }
 
 trait BlipNatives {
-    fn add_blip(&mut self, entity: [u64; 2]) -> Option<u64>;
+    fn add_blip(&mut self, entity: [u64; 2], look: BlipLook) -> Option<u64>;
+    fn update_blip(&mut self, blip: u64, look: BlipLook) -> bool;
+    fn blip_exists(&mut self, blip: u64) -> bool;
     fn remove_blip(&mut self, blip: u64) -> bool;
+}
+
+fn player_blip_add_args(entity: [u64; 2]) -> [u64; 8] {
+    let at = v3([0.0; 3]);
+    [BLIP_STYLE_FRIENDLY, entity[0], entity[1], BLIP_ANCHOR, 0, at[0], at[1], 1]
 }
 
 struct GameBlips<'a>(&'a Host);
 
 impl BlipNatives for GameBlips<'_> {
-    fn add_blip(&mut self, entity: [u64; 2]) -> Option<u64> {
-        let at = v3([0.0; 3]);
-        let args = [u64::from(joaat("blip_style_friendly")), entity[0], entity[1], BLIP_ANCHOR, 0, at[0], at[1], 1];
-        match self.0.native(BLIP_ADD_FOR_ENTITY, &args) {
-            Ok(r) if r[0] & 0xffff_ffff != 0 => Some(r[0] & 0xffff_ffff),
+    fn add_blip(&mut self, entity: [u64; 2], look: BlipLook) -> Option<u64> {
+        let blip = match self.0.native(BLIP_ADD_FOR_ENTITY, &player_blip_add_args(entity)) {
+            Ok(r) if r[0] & 0xffff_ffff != 0 => r[0] & 0xffff_ffff,
             _ => {
                 if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
                     self.0.log("error: could not add a multiplayer player-map blip");
                 }
-                None
+                return None;
             }
+        };
+        // Sprite first: setting a sprite clears a colour override.
+        if !self.update_blip(blip, look) {
+            let _ = self.remove_blip(blip);
+            return None;
+        }
+        let _ = self.0.native(SET_BLIP_SCALE, &[blip, f(PLAYER_BLIP_SCALE)]);
+        Some(blip)
+    }
+
+    fn update_blip(&mut self, blip: u64, look: BlipLook) -> bool {
+        let sprite = self.0.native(SET_BLIP_SPRITE, &[blip, look.sprite, 0]).is_ok();
+        // The colour native is unnamed in the native tables; its bool turns the override on.
+        let colour = self.0.native(BLIP_OVERRIDE_COLOUR, &[blip, 1, look.colour]).is_ok();
+        let ok = sprite && colour;
+        if !ok && !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+            self.0.log("error: could not set a multiplayer player-map blip's icon or colour");
+        }
+        ok
+    }
+
+    fn blip_exists(&mut self, blip: u64) -> bool {
+        // DOES_BLIP_EXIST answers first for a blip this script made, even at the world origin and
+        // before its first map update. It can say no for another script's blip, and the tick can
+        // run under more than one, so a live coordinate also counts.
+        match self.0.native(DOES_BLIP_EXIST, &[blip]) {
+            Ok(r) if r[0] & 0xff != 0 => return true,
+            Ok(_) => {}
+            Err(_) => return true, // no answer: keep the known handle rather than add a duplicate
+        }
+        match self.0.native(GET_BLIP_COORDS, &[blip]) {
+            Ok(r) => to_v3(&r).iter().any(|v| *v != 0.0),
+            Err(_) => true, // no answer: keep the known handle rather than add a duplicate
         }
     }
 
     fn remove_blip(&mut self, mut blip: u64) -> bool {
         match self.0.native(REMOVE_BLIP, &[&mut blip as *mut u64 as u64]) {
-            Ok(_) => true,
+            Ok(_) if blip == 0 => true,
+            Ok(_) => false,
             Err(_) => {
                 if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
                     self.0.log("error: could not remove a multiplayer player-map blip");
@@ -981,15 +1216,16 @@ impl BlipNatives for GameBlips<'_> {
     }
 }
 
-/// Keep one friendly map blip per remote player, attached to their car while driving.
+/// Keep one friendly map blip per remote player, attached to their car while driving. The colour
+/// matches their name tag, and the icon shows whether they walk, drive or are down.
 /// The blip and native state are arguments so tests can drive join/leave without a game.
-fn sync_player_blips(ops: &mut impl BlipNatives, blips: &mut BTreeMap<u8, (u64, [u64; 2])>, players: &BTreeMap<u8, Remote>, active: bool) {
-    let wanted: BTreeMap<u8, [u64; 2]> = if active {
+fn sync_player_blips(ops: &mut impl BlipNatives, blips: &mut BTreeMap<u8, PlayerBlip>, players: &BTreeMap<u8, Remote>, active: bool, check: bool) {
+    let wanted: BTreeMap<u8, ([u64; 2], BlipLook)> = if active {
         players
             .iter()
             .filter_map(|(&slot, r)| {
-                let driving = r.last.is_some_and(|p| p.vehicle != 0 && p.ride == 0);
-                player_blip_entity(r.puppet, r.car, driving).map(|e| (slot, e))
+                let (health, driving) = r.last.map_or((None, false), |p| (Some(p.health), p.vehicle != 0 && p.ride == 0));
+                player_blip_entity(r.puppet, r.car, driving).map(|e| (slot, (e, player_blip_look(slot, health, driving))))
             })
             .collect()
     } else {
@@ -997,19 +1233,33 @@ fn sync_player_blips(ops: &mut impl BlipNatives, blips: &mut BTreeMap<u8, (u64, 
     };
     let stale: Vec<(u8, u64)> = blips
         .iter()
-        .filter_map(|(&slot, &(blip, entity))| (wanted.get(&slot) != Some(&entity)).then_some((slot, blip)))
+        .filter_map(|(&slot, b)| wanted.get(&slot).is_none_or(|(entity, _)| *entity != b.entity).then_some((slot, b.blip)))
         .collect();
     for (slot, blip) in stale {
-        if ops.remove_blip(blip) {
+        // A removal can belong to another game script; ask again next tick. If the blip is already
+        // gone, the entry is dropped now instead of leaking it.
+        if ops.remove_blip(blip) || !ops.blip_exists(blip) {
             blips.remove(&slot);
         }
     }
-    for (slot, entity) in wanted {
-        if blips.contains_key(&slot) {
-            continue;
+    for (slot, (entity, look)) in wanted {
+        if let Some(old) = blips.get(&slot).copied() {
+            if old.entity != entity {
+                continue; // its removal failed; do not add a duplicate
+            }
+            if check && !ops.blip_exists(old.blip) {
+                blips.remove(&slot);
+            } else {
+                if old.look != look && ops.update_blip(old.blip, look) {
+                    if let Some(b) = blips.get_mut(&slot) {
+                        b.look = look;
+                    }
+                }
+                continue;
+            }
         }
-        if let Some(blip) = ops.add_blip(entity) {
-            blips.insert(slot, (blip, entity));
+        if let Some(blip) = ops.add_blip(entity, look) {
+            blips.insert(slot, PlayerBlip { blip, entity, look });
         }
     }
 }
@@ -1017,8 +1267,19 @@ fn sync_player_blips(ops: &mut impl BlipNatives, blips: &mut BTreeMap<u8, (u64, 
 /// Keep one friendly map blip per remote player, attached to their car while driving.
 /// Called only from the game's script-thread tick.
 fn update_player_blips(h: &Host, players: &BTreeMap<u8, Remote>, active: bool) {
+    let check = if active {
+        let mut last = PLAYER_BLIP_CHECK.lock().unwrap_or_else(|p| p.into_inner());
+        let check = last.is_none_or(|at| Instant::now().duration_since(at) >= PLAYER_BLIP_CHECK_EVERY);
+        if check {
+            *last = Some(Instant::now());
+        }
+        check
+    } else {
+        *PLAYER_BLIP_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        false
+    };
     let mut blips = PLAYER_BLIPS.lock().unwrap_or_else(|p| p.into_inner());
-    sync_player_blips(&mut GameBlips(h), &mut blips, players, active);
+    sync_player_blips(&mut GameBlips(h), &mut blips, players, active, check);
 }
 
 /// Per frame on the script thread.

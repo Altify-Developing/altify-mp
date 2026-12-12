@@ -25,6 +25,11 @@ Still protocol 6.
 
 ### Added
 
+- Improved player blips on the minimap and the pause map: each player has their own colour, in the
+  same order as the name tags and player list, a car icon while driving, a downed icon at zero health, and a
+  slightly larger marker. A blip falls back to the player's ped or car if the other puppet is not
+  ready, changes icon in place, and is checked every 250 ms and made again if the game removes it.
+  Unit tested; the live minimap and pause-map look is not verified.
 - Automatic revive after a fatal multiplayer hit, by Ggfortnite99: when another player's hit kills you, the game gets 15 seconds to respawn you itself; if you are still dead then, Altify MP restores your full health where you are, trying once a second up to 5 times. Nothing is pending after you leave a world or the plugin unloads. A failed health read is not taken for a death. Unit tested; not verified in a live multiplayer death. The wire protocol is unchanged.
 - While hosting with at least one friend in the world, the game keeps running under the host's
   pause menu. Remote puppets snap to their newest positions when the host closes the menu.

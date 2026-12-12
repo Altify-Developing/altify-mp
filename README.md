@@ -32,6 +32,7 @@ read mostly from the logs ([TESTLOG.md](TESTLOG.md)).
 | Pass handling: made passes, common passes refused, wrong passes refused | seen live with bots |
 | Puppets walking, running, driving, riding, emotes, falling, dying | seen live with bots |
 | Looks (body sliders, clothes), `/skin` | seen live with bots; clothes across body models not handled |
+| Player blips on the minimap and pause map: colours, car and downed icons | unit tested; not seen live |
 | Weapons, aiming, shots on puppets | seen live; some shots do not show, armed puppets fall behind now and then |
 | The host's time, weather, people and traffic | seen live with bots |
 | Shared cars (`/mpcar`) | seen live riding; driving together is not synced |
@@ -209,14 +210,16 @@ Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), 
 
 Altify MP draws only small things over the game, with no background:
 
-- friendly game-map blips for the other players (following their car while driving);
-- colored name tags with approximate range and down/vehicle status (stacked when close together);
+- a friendly blip for each other player on the minimap and the pause map, in the same colour order
+  as the name tags and player list: a car icon while they drive, a downed icon at zero health. A
+  missing blip is checked for every 250 ms and made again;
+- name tags with approximate range and down/vehicle status (stacked when close together);
 - the last chat lines (left);
 - the line you are typing;
 - the player list, for 10 s after `/players`.
 
 It shares the screen with the trainer and other plugins (a HUD layer) and draws nothing while
-the menu is open.
+the menu is open. The game's own pause map still shows the player blips.
 
 A locally modified DLL has a different hash from the official build. The `/join` mod check may
 offer to replace it; accepting that repair removes these local marker changes.

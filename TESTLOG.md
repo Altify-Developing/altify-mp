@@ -1157,3 +1157,15 @@ Round end: game closed unsaved (5 saves blocked), settings.ini and options.ini e
 or watchers left. Installed: `altify_mp.dll` from mp6 (backup of the protocol 4 plugin in F:\gta6-work\round22), bot
 at F:\gta6-work\altify-mp-bot.exe is the mp6 build (protocol 4 bot kept as round22\altify-mp-bot-v4.exe). Plugin tests:
 84 unit, 8 loopback.
+
+## 2026-12-12, 0.2.4 player blips (headless only)
+
+No game was running. The new blip presentation is unit tested only.
+
+- `cargo test --release --locked`: 135 unit tests (7 of them `player_blip_tests`), 4 ignored, 9 loopback; all pass.
+  `cargo build --release --locked` passes.
+- `player_blip_tests` cover one marker per peer with eight distinct measured GTA VI colour keys, the
+  car and downed icons changing in place, a failed icon or removal retry, re-adding a marker the game
+  removed, ped/car fallback, and the friendly style/add arguments.
+- Not seen live: the minimap and pause-map rendering, the measured colour keys through
+  `0xB8122E322D15FD34`, icon sprites, and scale 0.8. No real pause menu was opened.

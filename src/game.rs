@@ -34,6 +34,9 @@ const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
 const BLIP_ADD_FOR_ENTITY: u64 = 0x2591_839E_DC08_B3D0;
 const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
 const BLIP_ANCHOR: u64 = 0xEA2B_E367;
+/// The hosted game keeps running while the host's pause menu is open.
+const SET_GAME_PAUSED: u64 = 0xD74E_21B5_0513_F772;
+const SET_THIS_SCRIPT_CAN_BE_PAUSED: u64 = 0x8609_15E7_CDEA_C891;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
 const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
 const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
@@ -81,6 +84,9 @@ static PLAYER_BLIPS: Mutex<BTreeMap<u8, (u64, [u64; 2])>> = Mutex::new(BTreeMap:
 static PLAYER_BLIP_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 static PLAYER_CAR_VISIBILITY_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 static PLAYER_CAR_VISIBILITY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+static HOST_PAUSE_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+/// `host_pause=0` turns off the forced-unpause behavior.
+pub static HOST_PAUSE: AtomicBool = AtomicBool::new(true);
 const IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
 const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
 const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
@@ -225,6 +231,8 @@ pub struct Remote {
     seated_in: Option<(u16, i8, [u64; 2])>,
     /// The vehicle puppet's shown pose (corrections spread over frames).
     car_smooth: Smooth,
+    /// Put the puppet on the newest sample once, after a local pause.
+    snap: bool,
     /// A killing blow on our puppet was passed on (once per puppet).
     killed: bool,
     /// The player's shot count last seen, the shots our puppet still has to fire, and its last one.
@@ -433,6 +441,8 @@ pub struct Shared {
     pending_hurt: u32,
     /// A fatal multiplayer hit we are waiting to restore, unless the game respawns us first.
     local_respawn: Option<LocalRespawn>,
+    /// The host closed its pause screen: put every remote puppet on its newest state once.
+    snap_remotes: bool,
     /// Hits on remote players' puppets seen by the tick: (slot, amount), sent by the worker.
     hits_out: Vec<(u8, u16)>,
     /// Host: the streamed vehicles' handles by id, and paint hashes read per handle.
@@ -454,6 +464,12 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 pub fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     f(g.get_or_insert_with(Shared::default))
+}
+
+/// Ask the next tick to put every remote puppet on its newest state.
+/// Used when the host closes its pause screen.
+pub fn snap_remotes() {
+    with(|s| s.snap_remotes = true);
 }
 
 /// A scripted camera that keeps a puppet in view: `angle` degrees off its facing, `dist` m away,
@@ -859,6 +875,20 @@ pub fn tick(h: &Host) {
 
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     let s = g.get_or_insert_with(Shared::default);
+    if s.role == Some(Role::Host) && !s.players.is_empty() && HOST_PAUSE.load(Ordering::Relaxed) {
+        // Keep the host's simulation alive under its pause menu. The menu stays on screen; the
+        // world and the network keep going for everyone else.
+        let script = n(SET_THIS_SCRIPT_CAN_BE_PAUSED, &[0]);
+        let game = n(SET_GAME_PAUSED, &[0]);
+        if (script.is_none() || game.is_none()) && !HOST_PAUSE_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+            h.log("error: could not keep the hosted game running while paused");
+        }
+    }
+    if std::mem::take(&mut s.snap_remotes) {
+        for r in s.players.values_mut() {
+            r.snap = true;
+        }
+    }
     if s.own_model_key == 0 {
         s.own_model_key = model;
     }
@@ -1046,7 +1076,12 @@ pub fn tick(h: &Host) {
 
     // puppets of remote players, and their name tags
     for (slot, r) in s.players.iter_mut() {
-        let Some(p) = r.track.at(t) else { continue };
+        let snap = std::mem::take(&mut r.snap);
+        if snap {
+            r.car_smooth.reset();
+        }
+        // A snap goes to the newest sample, not the delay-buffered one we normally follow.
+        let Some(p) = (if snap { r.track.newest().map(|(_, p)| p) } else { r.track.at(t) }) else { continue };
         let riding = r.last.is_some_and(|l| l.ride != 0);
         let driving = r.last.is_some_and(|l| l.vehicle != 0) && !riding;
         if let (Puppet::Live(c), true) = (r.car, driving) {
@@ -1122,6 +1157,12 @@ pub fn tick(h: &Host) {
                     r.puppet_model.clear();
                 }
             }
+        }
+        if snap && !riding && !driving && !r.dead && let Puppet::Live(e) = r.puppet {
+            // a pause can leave the interpolation far behind: put the puppet on the newest state
+            h.place_entity(e, p.pos, p.heading, Some(p.vel));
+            let (snaps, lifts, paced_by) = (r.walk.snaps, r.walk.lifts, r.walk.paced_by);
+            r.walk = Walk { at: p.pos, snaps, lifts, paced_by, ..Walk::default() };
         }
         // the tag over the puppet where it really is (it walks a little behind or ahead of the target)
         let base = if r.walk.at != [0.0; 3] { r.walk.at } else { p.pos };
@@ -2221,7 +2262,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, shots_noted: None, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
+                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), snap: false, killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, shots_noted: None, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));

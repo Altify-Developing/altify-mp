@@ -99,8 +99,13 @@ To uninstall, delete the DLL. It doesn't change your game files or saves.
    and traffic back. There is no host migration. To carry on, someone else hosts with a new
    pass and the others join them.
 
-As host you can `/kick <name>` a player; they are told why, their connection is closed, and
-they cannot come back on it (they can `/join` again, so change the pass if you mean it).
+As host you can `/kick <name>` a player; they are told why, their connection is closed, and they
+cannot come back on it (they can `/join` again, so change the pass if you mean it).
+
+When at least one friend is in your world, opening your pause menu does not pause the world for
+them. The menu is on your screen only; the game and the network keep running. When you close it,
+remote puppets snap to their newest positions instead of catching up slowly. Set `host_pause=0`
+in the settings to use the normal single-player pause behavior instead.
 
 If the host's game crashes or its connection drops, the joiners are told "lost the host" and
 try to rejoin by themselves, 4 times, 6 seconds apart. Host again with the same pass and they
@@ -240,6 +245,7 @@ skin.<world id>=...  # your skin per world (set by /skin)
 mirror_rate_direct=10  # host: people and traffic updates a second to a joiner on a direct link
 mirror_rate_relay=5    # host: the same on a relayed, lossy (over 3 %) or slow (over 250 ms) link
 mirror_budget_kb=16    # host: at most this many KB a second of people and traffic per joiner
+host_pause=1           # host: keep the world running while your pause menu is open (0: normal pause)
 ```
 
 ## Troubleshooting

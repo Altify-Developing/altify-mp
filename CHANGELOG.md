@@ -28,6 +28,9 @@ two real routers is untested.
 - After a fatal multiplayer hit, wait five seconds for the game's own respawn, then restore the
   local player to full health if needed. Unit tested; not verified in a live multiplayer death.
   No wire protocol change.
+- While hosting with at least one friend in the world, the game keeps running under the host's
+  pause menu. Remote puppets snap to their newest positions when the host closes the menu.
+  `host_pause=0` restores the normal pause. Not verified in a live pause-menu test.
 
 ### Fixed
 

@@ -199,6 +199,13 @@ fn pause_held() -> bool {
 /// When our tick last ran (every frame of the game script thread it runs on).
 static TICK_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Whether the game runs no scripts right now (a pause menu, a loading screen): our tick has
+/// not run for `PAUSE_GAP`. The worker then leaves out what waits for the script thread
+/// (spawns, reads), so the connection keeps going and friends are not dropped meanwhile.
+fn scripts_stopped(seen: Option<Instant>, now: Instant) -> bool {
+    seen.is_some_and(|t| now.saturating_duration_since(t) >= PAUSE_GAP)
+}
+
 /// The time since our tick's last frame. A long gap (the game paused its scripts: any pause
 /// menu, however it was opened or closed, a joiner's own pause, a loading screen) asks for one
 /// snap of every remote puppet. Without remote players the pause key state is forgotten.
@@ -2474,8 +2481,10 @@ impl Worker {
             self.sent_model = real;
             let _ = c.set_skin(&format!("{real:016x}"));
         }
+        // the game runs no scripts (paused): only the network, nothing that waits for the game
+        let stopped = scripts_stopped(*TICK_SEEN.lock().unwrap_or_else(|p| p.into_inner()), now);
         // our look, every few seconds: sent when it changed
-        if self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
+        if !stopped && self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
             self.last_look = Some(now);
             if let Some(l) = h.player_look() {
                 c.set_look(&l);
@@ -2496,6 +2505,9 @@ impl Worker {
         {
             self.last_world = now;
             c.send_world(hh, mm, ss, w);
+        }
+        if stopped {
+            return;
         }
         // hits on puppets go to their players; the host's paint reads; seats; shared cars
         let (hits, paint_job, requests) = with(|s| {
@@ -3508,6 +3520,16 @@ mod tests {
         let mut p = PauseRecorder { script: true, game: true, thread: None, ..PauseRecorder::default() };
         assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true), Some(false), "no thread id, no hold");
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_worker_knows_when_the_game_runs_no_scripts() {
+        let now = Instant::now();
+        assert!(!scripts_stopped(None, now), "before the first tick the worker works as before");
+        assert!(!scripts_stopped(Some(now), now));
+        assert!(!scripts_stopped(Some(now), now + Duration::from_millis(100)));
+        assert!(scripts_stopped(Some(now), now + PAUSE_GAP));
+        assert!(!scripts_stopped(Some(now + PAUSE_GAP), now), "a tick newer than now is not a pause");
     }
 
     #[test]

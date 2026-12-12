@@ -147,8 +147,16 @@ struct LocalRespawn {
 impl LocalRespawn {
     fn new(now: Instant) -> Self {
         let due = now + LOCAL_RESPAWN_DELAY;
-        Self { due, next_attempt: due, attempts: 0 }
+        Self {
+            due,
+            next_attempt: due,
+            attempts: 0,
+        }
     }
+}
+
+fn clear_local_respawn(s: &mut Shared) {
+    s.local_respawn = None;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -872,7 +880,11 @@ pub fn tick(h: &Host) {
             }
         }
     }
-    let (respawn, step) = local_respawn_step(s.local_respawn, now, u32::from(health));
+    let (respawn, step) = if s.role.is_some() {
+        local_respawn_step(s.local_respawn, now, u32::from(health))
+    } else {
+        (None, LocalRespawnStep::Wait)
+    };
     s.local_respawn = respawn;
     match step {
         LocalRespawnStep::Revive(attempt) => {
@@ -2157,7 +2169,7 @@ impl Worker {
             s.hits_out.clear();
             s.car_requests.clear();
             s.pending_hurt = 0;
-            s.local_respawn = None;
+            clear_local_respawn(s);
             s.test_hurt = None;
             s.test_boom = None;
             s.list_until = None;
@@ -2749,6 +2761,7 @@ pub fn unloading(h: &Host) {
     // the tick (still running) gives the weather, the clock and the test camera back
     let held = with(|s| {
         s.role = None;
+        clear_local_respawn(s);
         if let Some(c) = s.cam.as_mut() {
             c.off = true;
         }
@@ -2813,6 +2826,14 @@ mod tests {
         }
         let retry_at = next.unwrap().next_attempt;
         assert_eq!(local_respawn_step(next, retry_at, 0), (None, LocalRespawnStep::GiveUp));
+    }
+
+    #[test]
+    fn ending_a_session_clears_a_pending_respawn() {
+        let mut shared = Shared::default();
+        shared.local_respawn = Some(LocalRespawn::new(Instant::now()));
+        clear_local_respawn(&mut shared);
+        assert!(shared.local_respawn.is_none());
     }
 
     #[test]

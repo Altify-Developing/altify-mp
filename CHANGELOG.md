@@ -26,7 +26,8 @@ two real routers is untested.
 - Friendly map blips for remote players, colored name tags, approximate distances, and down/vehicle
   status. The wire protocol is unchanged.
 - After a fatal multiplayer hit, wait five seconds for the game's own respawn, then restore the
-  local player to full health if needed. No wire protocol change.
+  local player to full health if needed. Unit tested; not verified in a live multiplayer death.
+  No wire protocol change.
 
 ### Fixed
 

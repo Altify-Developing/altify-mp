@@ -26,6 +26,15 @@ Still protocol 6.
 ### Added
 
 - Automatic revive after a fatal multiplayer hit, by Ggfortnite99: when another player's hit kills you, the game gets 15 seconds to respawn you itself; if you are still dead then, Altify MP restores your full health where you are, trying once a second up to 5 times. Nothing is pending after you leave a world or the plugin unloads. A failed health read is not taken for a death. Unit tested; not verified in a live multiplayer death. The wire protocol is unchanged.
+- While hosting with at least one friend in the world, the game keeps running under the host's
+  pause menu. Remote puppets snap to their newest positions when the host closes the menu.
+  `host_pause=0` restores the normal pause. The gate, key state and snap bookkeeping are release
+  tested; the live pause menu is not.
+
+### Fixed
+
+- Periodically restore visibility on live remote-player car puppets if the game hides them. Unit
+  tested; not verified in a live multiplayer session.
 
 ## [0.2.3] - unreleased
 

@@ -25,21 +25,34 @@ Still protocol 6.
 
 ### Added
 
-- Improved player blips on the minimap and the pause map: each player has their own colour, in the
+- Improved player blips on the minimap and the pause map, by Ggfortnite99: each player has their own colour, in the
   same order as the name tags and player list, a car icon while driving, a downed icon at zero health, and a
   slightly larger marker. A blip falls back to the player's ped or car if the other puppet is not
   ready, changes icon in place, and is checked every 250 ms and made again if the game removes it.
-  Unit tested; the live minimap and pause-map look is not verified.
+  Seen live: the car icon and the walking player's marker on the minimap and the pause map. The
+  per-player colours did not show in game (every marker kept the default friendly blue) and are
+  still open; the downed icon is not verified live.
 - Automatic revive after a fatal multiplayer hit, by Ggfortnite99: when another player's hit kills you, the game gets 15 seconds to respawn you itself; if you are still dead then, Altify MP restores your full health where you are, trying once a second up to 5 times. Nothing is pending after you leave a world or the plugin unloads. A failed health read is not taken for a death. Unit tested; not verified in a live multiplayer death. The wire protocol is unchanged.
-- While hosting with at least one friend in the world, the game keeps running under the host's
-  pause menu. Remote puppets snap to their newest positions when the host closes the menu.
-  `host_pause=0` restores the normal pause. The gate, key state and snap bookkeeping are release
-  tested; the live pause menu is not.
+- Host pause, by Ggfortnite99: while you host with at least one friend in the world, a script pause
+  (`SET_GAME_PAUSED`, for example the Altify M.A.P "game paused" hold) no longer pauses the shared
+  world, and remote puppets snap to where their players really are when you close your pause menu
+  (Esc or P) instead of catching up slowly. `host_pause=0` turns the forced unpause off (not verified live). The
+  game's own pause menu still stops your game: it stops every script, so no native can keep your
+  traffic, clock and own player moving under it (seen live, see below).
 
 ### Fixed
 
-- Periodically restore visibility on live remote-player car puppets if the game hides them. Unit
-  tested; not verified in a live multiplayer session.
+- A paused host no longer drops its friends. While the game runs no scripts (your pause menu, a
+  loading screen) Altify MP keeps only the network going and leaves out spawns and reads that
+  wait for the game; before, a puppet spawn under the pause menu held the connection up to 10 s
+  and the joiners left with "the host went quiet" and rejoined over and over. Seen live: two bots
+  stayed in the world through a 95 s host pause, chatting and seeing each other move.
+- Remote puppets snap to their newest state after any pause that stopped the game (a gap of 0.75 s
+  in the script tick), however the menu was opened or closed (by design also a controller's Options button; seen live with the keyboard), on the host and on a joiner. Seen live: "snapped 2 remote players" on closing.
+- Host pause: the game script thread made unpausable gets its pause back as soon as the last
+  friend leaves, you leave the world, or the plugin unloads (unload waits for it); it runs every
+  frame before the tick throttle; Esc that closes the trainer menu or another overlay no longer
+  counts as a pause key; `/mpdebug` shows the host pause state.
 
 ## [0.2.3] - unreleased
 

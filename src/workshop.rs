@@ -225,6 +225,25 @@ mod tests {
         assert_eq!(l[0].file, "altify_map.dll");
     }
 
+    /// Against the live GitHub list: run with `cargo test --release --lib -- --ignored live_`.
+    #[test]
+    #[ignore]
+    fn live_list_downloads_and_installs_every_plugin() {
+        let d = std::env::temp_dir().join(format!("amp-live-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("altify_map.dll"), b"old build").unwrap();
+        let list = parse(&fetch_text(LIST_URL, &d).unwrap());
+        assert_eq!(list.len(), 3, "three official plugins: {list:?}");
+        let miss = missing(&list, &d);
+        assert_eq!(miss.len(), 3);
+        for m in &miss {
+            install(m, &d).unwrap();
+        }
+        assert!(missing(&list, &d).is_empty());
+        assert_eq!(std::fs::read(d.join("altify_map.dll.old")).unwrap(), b"old build");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_plugin_with_the_listed_hash_is_not_missing() {
         let d = std::env::temp_dir().join(format!("amp-ws-{}", std::process::id()));

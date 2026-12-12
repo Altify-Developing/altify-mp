@@ -25,6 +25,8 @@ Still protocol 6.
 
 ### Added
 
+- Actions started with `/act` now play on the other players' puppets too, like `/e` and `/anim`.
+  The action still runs on your own game; `/act` is not taken over. Unit tested.
 - Improved player blips on the minimap and the pause map: each player has their own colour, in the
   same order as the name tags and player list, a car icon while driving, a downed icon at zero health, and a
   slightly larger marker. A blip falls back to the player's ped or car if the other puppet is not

@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "altify-mp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "bytes",
@@ -73,6 +73,7 @@ dependencies = [
  "iroh",
  "iroh-mainline-address-lookup",
  "iroh-mdns-address-lookup",
+ "sha2",
  "tokio",
  "url",
  "windows-sys 0.61.2",
@@ -598,6 +599,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.2",
+ "const-oid",
  "crypto-common 0.2.2",
 ]
 

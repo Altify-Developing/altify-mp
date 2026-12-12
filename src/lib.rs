@@ -16,6 +16,7 @@ pub mod net;
 pub mod overlay;
 pub mod proto;
 pub mod session;
+pub mod workshop;
 pub mod world;
 pub mod ws_api;
 
@@ -180,6 +181,12 @@ pub fn verb(line: &str) -> Option<String> {
             if let Err(e) = crypto::check_pass(pass) {
                 return Some(format!("/join <pass> [ip[:port]]: {e}"));
             }
+            // the official mod check first, unless mod_check=0 (see workshop.rs)
+            if h.is_some_and(|h| h.setting("mod_check").is_none_or(|v| v.trim() != "0"))
+                && let Some(r) = workshop::on_join(pass, addr, ws_say, ws_join)
+            {
+                return Some(r);
+            }
             game::queue(game::Cmd::Join(pass.to_string(), addr));
             "joining...".into()
         }
@@ -242,6 +249,17 @@ pub fn verb(line: &str) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+fn ws_say(text: &str) {
+    if let Some(h) = host() {
+        h.say(&format!("[MP] {text}"));
+        h.log(&format!("chat: {text}"));
+    }
+}
+
+fn ws_join(pass: String, addr: Option<std::net::SocketAddr>) {
+    game::queue(game::Cmd::Join(pass, addr));
 }
 
 unsafe extern "C" fn on_verb(_: *mut c_void, line: Str, sink: Sink, ctx: *mut c_void) -> i32 {

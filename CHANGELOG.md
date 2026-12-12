@@ -21,6 +21,14 @@ two real routers is untested.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+Still protocol 6: plays with 0.2.0.
+
+### Added
+
+- `/join <pass>` first checks the plugins folder against the official list (`mods.txt` in Altify-Developing/altify-mods). Missing or different plugins are named with their GitHub repository, and the same `/join <pass>` again within 5 minutes downloads them all, checks each SHA-256 and joins. Only addresses under github.com/Altify-Developing are accepted. Without GitHub the join goes on as before; `mod_check=0` turns the check off. Unit tested; the download was tested against the live GitHub list outside the game.
+
 ## [0.2.0] - 2026-12-11
 
 Protocol 6. A protocol 5 player cannot join a protocol 6 party, so every player updates together.

@@ -2485,6 +2485,14 @@ fn joiner_share_gone(s: &mut Shared, id: u16) {
     }
 }
 
+/// The look a puppet is given. `K=` with no kits says nothing about clothes (the trainer reads
+/// no kits on many bodies, a Play-as model such as "mandy" among them), but the trainer takes it
+/// as "wear nothing" and undresses the puppet: it is left out, so the puppet keeps the clothes
+/// its model spawned with. The sizes (`S=`) still go.
+fn puppet_look(look: &str) -> String {
+    look.split(';').filter(|part| part.trim() != "K=").collect::<Vec<_>>().join(";")
+}
+
 /// One of our own vehicle spawns (puppets, mirrors): the trainer journal it writes is not a car
 /// the player made. Marked for the whole spawn and SHARE_QUIET after it.
 fn own_vehicle_spawn<R>(spawn: impl FnOnce() -> R) -> R {
@@ -2583,6 +2591,7 @@ fn car_share_tick(h: &Host, s: &mut Shared, now: Instant) {
             }
         } else if now > until {
             s.carpool.pending = None;
+            h.log(&format!("Altify MP: the trainer made a {model:016x}, but no new car of it was found within {} m: not shared", crate::carpool::REACH));
         }
     }
     // Keep the previous scan as the baseline. A car seen a moment before the journal is in
@@ -2932,8 +2941,14 @@ impl Worker {
         let out = with(|s| std::mem::take(&mut s.carpool.out));
         for o in out {
             match o {
-                ShareOut::Share { id, model, pos, heading } => c.request(crate::proto::Request::ShareCar { id, model, pos, heading }),
-                ShareOut::Gone(id) => c.request(crate::proto::Request::UnshareCar { id }),
+                ShareOut::Share { id, model, pos, heading } => {
+                    h.log(&format!("Altify MP: sharing our trainer car {model:016x} as #{id} at {pos:?}"));
+                    c.request(crate::proto::Request::ShareCar { id, model, pos, heading })
+                }
+                ShareOut::Gone(id) => {
+                    h.log(&format!("Altify MP: our shared car #{id} is gone, in use or removed: withdrawn"));
+                    c.request(crate::proto::Request::UnshareCar { id })
+                }
             }
         }
         for (slot, id) in gone {
@@ -3641,7 +3656,7 @@ impl Worker {
             })
         });
         if let Some((e, l)) = look {
-            h.ped_look(e, &l);
+            h.ped_look(e, &puppet_look(&l));
         }
         // outfits: a puppet wears what its player wears (one change per step, it blocks a while)
         let dress = with(|s| {
@@ -3750,6 +3765,7 @@ impl Worker {
                     }
                     h.delete_entity(o);
                 }
+                h.log(&format!("Altify MP: made a copy of #{slot}'s car {model:016x} (share #{id})"));
             }
             Err(_) => h.log(&format!("error: shared car {model:016x} from #{slot} could not spawn")),
         }
@@ -3907,7 +3923,7 @@ pub fn debug_text() -> String {
             s.host_pause_open
         ));
         for (slot, r) in &s.players {
-            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} pace kept walk {:.2} run {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, ratio(r.walk.paced_by[0]), ratio(r.walk.paced_by[1]), r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
+            out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} pace kept walk {:.2} run {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm look {:?}", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, ratio(r.walk.paced_by[0]), ratio(r.walk.paced_by[1]), r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0, r.look.chars().take(120).collect::<String>()));
         }
         s.players.values_mut().for_each(|r| r.car_lurch = 0.0);
         let live = |veh: bool| s.mirrors.values().filter(|m| m.vehicle == veh && matches!(m.puppet, Puppet::Live(_))).count();
@@ -4207,6 +4223,14 @@ mod tests {
         assert!(p.is_file(), "{p:?}");
         assert_eq!(crate::workshop::plugins_dir(), p.parent().map(std::path::Path::to_path_buf));
         assert!(own_build().contains(&crate::workshop::sha256_file(&p).unwrap()[..12]));
+    }
+
+    #[test]
+    fn an_empty_kit_list_does_not_undress_a_puppet() {
+        assert_eq!(puppet_look("S=d0f4444;K="), "S=d0f4444", "no kits read: clothes kept");
+        assert_eq!(puppet_look("K="), "");
+        assert_eq!(puppet_look("S=d0f4444;K=49400ca6:44e21c90,5d8591e"), "S=d0f4444;K=49400ca6:44e21c90,5d8591e", "kits go as they came");
+        assert_eq!(puppet_look("S=;K=1:2"), "S=;K=1:2");
     }
 
     #[test]

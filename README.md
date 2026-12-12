@@ -214,7 +214,7 @@ protocol 6: older 0.2.x builds drop it with one line in their log, nothing else.
 - **Your look:** body and face sliders and the clothes you wear, item by item, including clothes
   you take off. Your puppet gets them, and other people of that model in their world are not
   changed.
-- **Emotes and actions:** `/e` and `/anim`.
+- **Emotes and actions:** `/e`, `/act` and `/anim`.
 - **Damage:** shooting or hitting someone's puppet hurts them in their own game. A dead player's
   puppet lies down and gets up when they respawn. A fatal multiplayer hit gives the game 15
   seconds to respawn you naturally; if it does not, Altify MP restores your health at your current
@@ -293,6 +293,8 @@ devlink=1              # the dev link (/mpdev, /mpdiag, the build line on join);
 | `/players` shows `relay` with a high round trip | Your routers don't allow a direct link. It still works, a little slower. The host can allow the game through the firewall, or use a VPN |
 | "the party is full (8 players)" | The world has 8 players. Someone has to leave |
 | Joined, but you can't see anyone | Stand near the host: people and traffic are streamed within 150 m. Check `/players` |
+| A car I spawned is not on my friend's screen | The car you are in syncs automatically. An empty car stays in your game: use `/mpcar [model]` to put one in everyone's world. |
+| My action is not on my friend's screen | Use `/e <action>`, `/act <action>` or `/anim <action>`. Actions started from the trainer menu are not sent. |
 | No name tags or chat on screen | The HUD shows only while the game window has the focus and the menu is closed |
 | Windows Firewall prompt | Allow on private networks (see [Host a world](#host-a-world)) |
 | Antivirus warning | See [below](#why-antivirus-may-flag-this-and-how-to-verify-the-build) |

@@ -2680,8 +2680,10 @@ impl Worker {
                 None => say(h, "not in a world"),
             },
             Cmd::Emote(name) => {
-                if let Some(c) = self.client.as_mut() {
-                    let _ = c.set_anim(&name);
+                if let Some(c) = self.client.as_mut()
+                    && let Err(e) = c.set_anim(&name)
+                {
+                    say(h, &e);
                 }
             }
             Cmd::DevNote(text) => {

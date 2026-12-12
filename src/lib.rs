@@ -154,6 +154,29 @@ fn split(line: &str) -> (String, &str) {
     }
 }
 
+/// The action an `/e`, `/emote` or `/act` line sends to the others. `list` asks for the trainer's
+/// list; stop, c and cancel clear the action. No world or no name sends nothing.
+fn action_for_others(active: bool, rest: &str) -> Option<String> {
+    if !active {
+        return None;
+    }
+    let mut words = rest.split_whitespace();
+    let first = words.next()?;
+    if first == "list" {
+        return None;
+    }
+    if matches!(first, "stop" | "c" | "cancel") {
+        return Some(String::new());
+    }
+    // /act <action> all plays on everyone nearby in the trainer; the remote puppet gets the action
+    let name = match (words.next(), words.next()) {
+        (None, _) => first,
+        (Some("all"), None) => first,
+        _ => return None,
+    };
+    (proto::anim_ok(name) && name.len() <= proto::MAX_ANIM).then(|| name.to_string())
+}
+
 /// A verb line: the reply.
 pub fn verb(line: &str) -> Option<String> {
     let (verb, rest) = split(line);
@@ -242,11 +265,9 @@ pub fn verb(line: &str) -> Option<String> {
             game::queue(game::Cmd::Kick(rest.to_string()));
             String::new()
         }
-        // an /e line: noted for the others, then left to the trainer to play here
-        "e" | "emote" => {
-            let first = rest.split_whitespace().next().unwrap_or("");
-            if game::with(|s| s.role.is_some()) && !rest.is_empty() && first != "list" {
-                let name = if matches!(first, "stop" | "c" | "cancel") { String::new() } else { rest.to_string() };
+        // /e and /act: noted for the others, then left to the trainer to play here
+        "e" | "emote" | "act" => {
+            if let Some(name) = action_for_others(game::with(|s| s.role.is_some()), rest) {
                 game::queue(game::Cmd::Emote(name));
             }
             return None;
@@ -310,6 +331,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("kick", "<name>: remove a player from your world (host)"),
         ("e", ""),
         ("emote", ""),
+        ("act", "the action also plays on the other players' puppets"),
         ("mpcar", "[model key]: a car for everyone, from the host's world"),
         ("mpdebug", "puppets and placement, for testing"),
         ("mpdev", "<text>: a note for every player's dev link log (devlink=0 turns it off)"),
@@ -319,8 +341,8 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),
         ("mpshot", "<file.bmp>: the HUD as a picture, for screenshots"),
     ] {
-        // e / emote only watch: the trainer's own /e must still run (chat only, no help line of ours)
-        let flags = if matches!(v, "e" | "emote") { VERB_CHAT } else { VERB_CHAT | VERB_DEVCMD };
+        // e / emote / act only watch: the trainer's own command must still run (chat only, no help line of ours)
+        let flags = if matches!(v, "e" | "emote" | "act") { VERB_CHAT } else { VERB_CHAT | VERB_DEVCMD };
         h.add_verb(v, flags, help, on_verb, std::ptr::null_mut());
     }
     *WORKER.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::thread::spawn(|| {
@@ -372,6 +394,19 @@ mod tests {
     #[test]
     fn the_shown_version_names_the_wire_protocol() {
         assert_eq!(VERSION_TEXT, format!("{} (protocol {})", env!("CARGO_PKG_VERSION"), proto::VERSION));
+    }
+
+    #[test]
+    fn action_lines_are_named_for_the_others() {
+        assert_eq!(action_for_others(true, "wave"), Some("wave".into()));
+        assert_eq!(action_for_others(true, "wave all"), Some("wave".into()));
+        assert_eq!(action_for_others(true, "twerk:2"), Some("twerk:2".into()));
+        assert_eq!(action_for_others(true, "stop"), Some(String::new()));
+        assert_eq!(action_for_others(true, "list"), None);
+        assert_eq!(action_for_others(true, "wave extra"), None);
+        assert_eq!(action_for_others(true, "a name"), None);
+        assert_eq!(action_for_others(false, "wave"), None);
+        assert_eq!(action_for_others(true, ""), None);
     }
 
     #[test]

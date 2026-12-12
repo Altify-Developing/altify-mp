@@ -31,6 +31,8 @@ Still protocol 6.
   3000 bytes a message and 5 a second per player, `devlink=0` turns it off. A new message type in
   protocol 6 (no protocol change): older builds drop it with one log line. Unit and loopback
   tested; not yet seen live.
+- Actions started with `/act` now play on the other players' puppets too, like `/e` and `/anim`, by
+  Ggfortnite99. The action still runs on your own game; `/act` is not taken over. Unit tested.
 - Improved player blips on the minimap and the pause map, by Ggfortnite99: each player has their own colour, in the
   same order as the name tags and player list, a car icon while driving, a downed icon at zero health, and a
   slightly larger marker. A blip falls back to the player's ped or car if the other puppet is not

@@ -1428,6 +1428,22 @@ mod tests {
     }
 
     #[test]
+    fn actions_reach_the_other_players() {
+        let t = Instant::now();
+        let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t)], t);
+        room.pump(t);
+        room.s.iter_mut().for_each(|s| {
+            s.take_events();
+        });
+        room.s[0].set_anim("wave").unwrap();
+        room.pump(t);
+        assert!(room.s[1].take_events().contains(&Event::Anim { slot: 0, name: "wave".into() }));
+        room.s[1].set_anim("twerk:2").unwrap();
+        room.pump(t);
+        assert!(room.s[0].take_events().contains(&Event::Anim { slot: 1, name: "twerk:2".into() }));
+    }
+
+    #[test]
     fn hits_reach_the_player_hit() {
         let t = Instant::now();
         let mut room = Room::new(vec![Session::new(keys(), Role::Host, "H", "jason", t), Session::new(keys(), Role::Joiner, "J", "jason", t), Session::new(keys(), Role::Joiner, "K", "jason", t)], t);

@@ -59,7 +59,8 @@ const PLAYER_BLIP_COLOURS: [u64; 8] = [
     0xA146_C369, // pink
 ];
 const PLAYER_BLIP_CHECK_EVERY: Duration = Duration::from_millis(250);
-/// The hosted game keeps running while the host's pause menu is open.
+/// A host with friends in keeps its game running through script pauses. The game's own pause menu
+/// stops every script (our tick too), so these cannot reach it: seen in game.
 const SET_GAME_PAUSED: u64 = 0xD74E_21B5_0513_F772;
 const SET_THIS_SCRIPT_CAN_BE_PAUSED: u64 = 0x8609_15E7_CDEA_C891;
 const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
@@ -131,8 +132,10 @@ pub fn host_pause_keeps_world_running(role: Option<Role>, peers: usize, enabled:
     role == Some(Role::Host) && peers > 0 && enabled
 }
 
-/// The two native calls that keep the hosted game running. Tests use a recorder in their place.
+/// The native calls that keep the hosted game running. Tests use a recorder in their place.
 trait PauseNatives {
+    /// The game script thread our tick runs on (the host elects one; it can change).
+    fn thread_id(&mut self) -> Option<u64>;
     fn set_script_pausable(&mut self, pausable: bool) -> bool;
     fn set_game_paused(&mut self, paused: bool) -> bool;
 }
@@ -140,6 +143,10 @@ trait PauseNatives {
 struct GamePauseNatives<'a>(&'a Host);
 
 impl PauseNatives for GamePauseNatives<'_> {
+    fn thread_id(&mut self) -> Option<u64> {
+        self.0.native(GET_ID_OF_THIS_THREAD, &[]).ok().map(|r| u64::from(r[0] as u32))
+    }
+
     fn set_script_pausable(&mut self, pausable: bool) -> bool {
         self.0.native(SET_THIS_SCRIPT_CAN_BE_PAUSED, &[u64::from(pausable)]).is_ok()
     }
@@ -149,16 +156,101 @@ impl PauseNatives for GamePauseNatives<'_> {
     }
 }
 
+const GET_ID_OF_THIS_THREAD: u64 = 0x9410_969F_AAAD_A3CB;
+/// The game script threads we made unpausable (our tick runs on one of them); each gets its pause
+/// back as soon as the gate is off and our tick runs on it again (unload waits for that).
+static PAUSE_HELD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// The gate as last applied, for one log line per change.
+static PAUSE_GATE: AtomicBool = AtomicBool::new(false);
+/// A gap between two frames of our tick longer than this means the game stopped running
+/// scripts (a pause, a loading screen): remote puppets snap to their newest state after it.
+const PAUSE_GAP: Duration = Duration::from_millis(750);
+
 /// `Some(true/false)` means the gate applied and the native calls succeeded/failed. `None` means
-/// the gate is off: normal pause behavior, and no native call.
-fn enforce_host_pause(ops: &mut impl PauseNatives, role: Option<Role>, peers: usize, enabled: bool) -> Option<bool> {
+/// the gate is off: normal pause behavior; the only native call then gives a thread we held its
+/// pause back. `held` is the list of threads we made unpausable.
+fn enforce_host_pause(ops: &mut impl PauseNatives, held: &mut Vec<u64>, role: Option<Role>, peers: usize, enabled: bool) -> Option<bool> {
     if !host_pause_keeps_world_running(role, peers, enabled) {
+        if !held.is_empty()
+            && let Some(id) = ops.thread_id()
+            && let Some(i) = held.iter().position(|&t| t == id)
+            && ops.set_script_pausable(true)
+        {
+            held.remove(i);
+        }
         return None;
     }
-    // false keeps this script ticking through a pause, and false unpauses the game.
-    let script = ops.set_script_pausable(false);
+    // false keeps this script ticking through a pause (once per thread), and false unpauses the game
+    let script = match ops.thread_id() {
+        Some(id) if held.contains(&id) => true,
+        Some(id) => {
+            let ok = ops.set_script_pausable(false);
+            if ok {
+                held.push(id);
+            }
+            ok
+        }
+        None => false,
+    };
     let game = ops.set_game_paused(false);
     Some(script && game)
+}
+
+/// Whether a thread still waits for its pause back (unload waits for the tick to give it).
+fn pause_held() -> bool {
+    !PAUSE_HELD.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
+/// When our tick last ran (every frame of the game script thread it runs on).
+static TICK_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the game runs no scripts right now (a pause menu, a loading screen): our tick has
+/// not run for `PAUSE_GAP`. The worker then leaves out what waits for the script thread
+/// (spawns, reads), so the connection keeps going and friends are not dropped meanwhile.
+fn scripts_stopped(seen: Option<Instant>, now: Instant) -> bool {
+    seen.is_some_and(|t| now.saturating_duration_since(t) >= PAUSE_GAP)
+}
+
+/// The time since our tick's last frame. A long gap (the game paused its scripts: any pause
+/// menu, however it was opened or closed, a joiner's own pause, a loading screen) asks for one
+/// snap of every remote puppet. Without remote players the pause key state is forgotten.
+fn note_tick_gap(s: &mut Shared, gap: Option<Duration>) {
+    if s.players.is_empty() {
+        s.host_pause_open = false;
+        s.host_pause_key_down = false;
+    } else if gap.is_some_and(|g| g >= PAUSE_GAP) && s.role.is_some() {
+        s.snap_remotes = true;
+        s.host_pause_open = false;
+        s.pause_gaps += 1;
+    }
+}
+
+/// Every frame of our tick, before its throttle: the host pause gate, and a snap of the remote
+/// puppets after the game stopped running scripts for a while.
+fn host_pause_frame(h: &Host, now: Instant) {
+    let gap = TICK_SEEN.lock().unwrap_or_else(|p| p.into_inner()).replace(now).map(|t| now.duration_since(t));
+    let (role, peers) = with(|s| {
+        note_tick_gap(s, gap);
+        (s.role, s.players.len())
+    });
+    let enabled = HOST_PAUSE.load(Ordering::Relaxed);
+    let mut held = PAUSE_HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if role.is_none() && held.is_empty() && !PAUSE_GATE.load(Ordering::Relaxed) {
+        return;
+    }
+    let pause = enforce_host_pause(&mut GamePauseNatives(h), &mut held, role, peers, enabled);
+    drop(held);
+    if pause == Some(false) && !HOST_PAUSE_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+        h.log("error: could not keep the hosted game running while paused");
+    }
+    let on = pause.is_some();
+    if PAUSE_GATE.swap(on, Ordering::Relaxed) != on {
+        h.log(if on {
+            "Altify MP: a friend is in your world: script pauses no longer pause your game (host_pause=0 turns this off)"
+        } else {
+            "Altify MP: script pauses pause your game again"
+        });
+    }
 }
 
 const IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
@@ -586,6 +678,9 @@ pub struct Shared {
     host_pause_open: bool,
     /// The pause key is held. Repeats do not toggle the state again.
     host_pause_key_down: bool,
+    /// Script pauses seen (gaps in our tick) and snaps done after a pause, for /mpdebug.
+    pause_gaps: u32,
+    pause_snaps: u32,
     /// Hits on remote players' puppets seen by the tick: (slot, amount), sent by the worker.
     hits_out: Vec<(u8, u16)>,
     /// Host: the streamed vehicles' handles by id, and paint hashes read per handle.
@@ -764,6 +859,9 @@ pub enum Cmd {
     Kick(String),
     /// An `/e` line the player typed (the trainer plays it here; the others see it on our puppet).
     Emote(String),
+    /// `/mpdev <text>` (cleaned), `/mpdiag`: the dev link.
+    DevNote(String),
+    DevDiag,
 }
 
 pub static CMDS: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -1348,6 +1446,7 @@ fn update_player_blips(h: &Host, players: &BTreeMap<u8, Remote>, active: bool) {
 /// Per frame on the script thread.
 pub fn tick(h: &Host) {
     let now = Instant::now();
+    host_pause_frame(h, now);
     // the host's world has no people or traffic of our own. These are this-frame natives: on
     // every frame, before the throttle below (a skipped frame would let the game spawn its own)
     if JOINED.load(Ordering::Relaxed) {
@@ -1389,15 +1488,11 @@ pub fn tick(h: &Host) {
 
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     let s = g.get_or_insert_with(Shared::default);
-    if s.players.is_empty() {
-        s.host_pause_open = false;
-        s.host_pause_key_down = false;
+    let snapped = apply_snap_requests(s);
+    if snapped > 0 {
+        s.pause_snaps += 1;
+        h.log(&format!("Altify MP: snapped {snapped} remote player{} to where they are now after a pause", if snapped == 1 { "" } else { "s" }));
     }
-    let pause = enforce_host_pause(&mut GamePauseNatives(h), s.role, s.players.len(), HOST_PAUSE.load(Ordering::Relaxed));
-    if pause == Some(false) && !HOST_PAUSE_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
-        h.log("error: could not keep the hosted game running while paused");
-    }
-    apply_snap_requests(s);
     if s.own_model_key == 0 {
         s.own_model_key = model;
     }
@@ -2510,6 +2605,78 @@ pub struct Worker {
     rejoin: Option<(Instant, u8)>,
     /// Joiner: the instance number of the hosting we were in (0: none yet).
     party: u64,
+    /// The dev link: what we send (paced), our snapshot counter, when we last answered each
+    /// asker, and the build line each player sent (shown as they sent it, never parsed).
+    dev_out: crate::devlink::Outbox,
+    dev_id: u16,
+    dev_answered: BTreeMap<u8, Instant>,
+    dev_builds: BTreeMap<u8, String>,
+}
+
+/// `devlink=0` turns the dev link off: nothing sent, everything received ignored.
+pub static DEVLINK: AtomicBool = AtomicBool::new(true);
+
+/// Our build line (the DLL hash is read once).
+fn own_build() -> String {
+    static SHA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let sha = SHA.get_or_init(|| crate::workshop::plugins_dir().and_then(|d| crate::workshop::sha256_file(&d.join("altify_mp.dll"))));
+    crate::devlink::build_line(env!("CARGO_PKG_VERSION"), crate::proto::VERSION, sha.as_deref())
+}
+
+/// Appends to the dev link log; a failure is logged once.
+fn dev_log(entry: &str) {
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if let Err(e) = crate::devlink::append(&crate::devlink::log_dir(), entry)
+        && !FAILED.swap(true, Ordering::Relaxed)
+        && let Some(h) = crate::ws_api::host()
+    {
+        h.log(&format!("error: could not write the dev link log: {e}"));
+    }
+}
+
+/// `/mpdev <text>`.
+pub fn dev_verb(rest: &str) -> String {
+    if !DEVLINK.load(Ordering::Relaxed) {
+        return "the dev link is off (devlink=0)".into();
+    }
+    let text = crate::devlink::sanitize_text(rest.trim());
+    if text.trim().is_empty() {
+        return "mpdev <text>: a note for every player's dev link log".into();
+    }
+    if with(|s| s.role.is_none()) {
+        return "not in a world".into();
+    }
+    queue(Cmd::DevNote(text));
+    String::new()
+}
+
+/// `/mpdiag`.
+pub fn diag_verb() -> String {
+    if !DEVLINK.load(Ordering::Relaxed) {
+        return "the dev link is off (devlink=0)".into();
+    }
+    if with(|s| s.role.is_none()) {
+        return "not in a world".into();
+    }
+    queue(Cmd::DevDiag);
+    "asking every player for a diagnostic snapshot (saved to the dev link log)".into()
+}
+
+/// Our diagnostic snapshot: build, core, role and links, /mpdebug, the last error lines.
+fn diag_text(h: &Host, dropped: (u32, u32)) -> String {
+    let (role, me, paths) = with(|s| (s.role, s.me, s.paths.clone()));
+    let mut out = format!("{}\ncore worldsmith {}\nrole {:?} slot {:?}\ndev link dropped: received over rate {}, not sent (queue full) {}", own_build(), h.host_version(), role, me, dropped.0, dropped.1);
+    for (slot, p) in &paths {
+        out.push_str(&format!("\nlink #{slot} {p}"));
+    }
+    out.push_str("\n--- /mpdebug\n");
+    out.push_str(&debug_text());
+    let errors = crate::devlink::recent_errors();
+    out.push_str(&format!("\n--- last error lines ({})", errors.len()));
+    for e in errors {
+        out.push_str(&format!("\n{e}"));
+    }
+    crate::devlink::sanitize_text(&out)
 }
 
 fn say(h: &Host, text: &str) {
@@ -2526,7 +2693,7 @@ impl Default for Worker {
 
 impl Worker {
     pub fn new() -> Self {
-        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), last_journal: None, skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0 }
+        Worker { client: None, last_state: Instant::now(), last_world: Instant::now(), last_redraw: Instant::now(), last_look: None, room: String::new(), last_journal: None, skin_chosen: false, sent_model: 0, joined_with: None, was_ready: false, rejoin: None, party: 0, dev_out: Default::default(), dev_id: 0, dev_answered: BTreeMap::new(), dev_builds: BTreeMap::new() }
     }
 
     /// Every few ms on the plugin's own thread.
@@ -2590,8 +2757,10 @@ impl Worker {
             self.sent_model = real;
             let _ = c.set_skin(&format!("{real:016x}"));
         }
+        // the game runs no scripts (paused): only the network, nothing that waits for the game
+        let stopped = scripts_stopped(*TICK_SEEN.lock().unwrap_or_else(|p| p.into_inner()), now);
         // our look, every few seconds: sent when it changed
-        if self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
+        if !stopped && self.last_look.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY) {
             self.last_look = Some(now);
             if let Some(l) = h.player_look() {
                 c.set_look(&l);
@@ -2612,6 +2781,15 @@ impl Worker {
         {
             self.last_world = now;
             c.send_world(hh, mm, ss, w);
+        }
+        // the dev link: one message every 200 ms (network only, so also while the game is paused)
+        if let Some(o) = self.dev_out.due(now)
+            && let Err(e) = c.dev(o.to, o.kind, o.id, o.part, o.parts, &o.text)
+        {
+            h.log(&format!("dev link: not sent: {e}"));
+        }
+        if stopped {
+            return;
         }
         // hits on puppets go to their players; the host's paint reads; seats; shared cars
         let (hits, paint_job, requests, shares, gone) = with(|s| {
@@ -2720,6 +2898,31 @@ impl Worker {
                 {
                     say(h, &e);
                 }
+            }
+            Cmd::DevNote(text) => {
+                if self.client.is_none() {
+                    return say(h, "not in a world");
+                }
+                self.dev_id = self.dev_id.wrapping_add(1);
+                if self.dev_out.push(crate::proto::DEV_ALL, crate::proto::DevKind::Note, self.dev_id, &text) {
+                    let (name, me) = with(|s| (s.my_name.clone(), s.me.unwrap_or(0)));
+                    dev_log(&crate::devlink::log_entry(&crate::devlink::utc_stamp(std::time::SystemTime::now()), &format!("{name} (you)"), me, Some(&own_build()), crate::proto::DevKind::Note, (0, 1), &text));
+                    say(h, "[dev] note sent and saved");
+                } else {
+                    say(h, "[dev] too much waiting to go out: not sent");
+                }
+            }
+            Cmd::DevDiag => {
+                if self.client.is_none() {
+                    return say(h, "not in a world");
+                }
+                self.dev_id = self.dev_id.wrapping_add(1);
+                self.dev_out.push(crate::proto::DEV_ALL, crate::proto::DevKind::Ask, self.dev_id, "");
+                // our own snapshot beside theirs, for comparing
+                let dropped = (self.client.as_ref().map_or(0, |c| c.session().dev_dropped), self.dev_out.dropped);
+                let text = diag_text(h, dropped);
+                let (name, me) = with(|s| (s.my_name.clone(), s.me.unwrap_or(0)));
+                dev_log(&crate::devlink::log_entry(&crate::devlink::utc_stamp(std::time::SystemTime::now()), &format!("{name} (you)"), me, Some(&own_build()), crate::proto::DevKind::Diag, (0, 1), &text));
             }
             Cmd::Car(model) => {
                 let Some(c) = self.client.as_mut() else { return say(h, "not in a world") };
@@ -2849,6 +3052,9 @@ impl Worker {
         if let Some(mut c) = self.client.take() {
             c.leave();
         }
+        self.dev_out.clear();
+        self.dev_answered.clear();
+        self.dev_builds.clear();
         JOINED.store(false, Ordering::Relaxed);
         with(|s| {
             s.role = None;
@@ -2915,6 +3121,27 @@ impl Worker {
         // chat lines are said after the lock is let go (the script thread waits on it every frame)
         let mut lines: Vec<String> = Vec::new();
         let ready = matches!(e, Event::Ready { .. });
+        let e = match e {
+            Event::Dev { name, dev } => return self.dev_event(h, &name, dev, now),
+            e => e,
+        };
+        // the build line, once each way: a joiner to everyone when it is in, the host to a newcomer
+        if DEVLINK.load(Ordering::Relaxed) {
+            let host = with(|s| s.role) == Some(Role::Host);
+            match &e {
+                Event::Ready { .. } if !host => {
+                    self.dev_out.push(crate::proto::DEV_ALL, crate::proto::DevKind::Build, 0, &own_build());
+                }
+                Event::Joined(r) if host => {
+                    self.dev_out.push(r.slot, crate::proto::DevKind::Build, 0, &own_build());
+                }
+                Event::Left { slot, .. } => {
+                    self.dev_builds.remove(slot);
+                    self.dev_answered.remove(slot);
+                }
+                _ => {}
+            }
+        }
         with(|s| match e {
             Event::Ready { slot } => {
                 s.me = Some(slot);
@@ -3037,7 +3264,8 @@ impl Worker {
             }
             Event::Note(n) => h.log(&n),
             Event::Notice(n) => lines.push(n),
-            Event::Closed(_) => {}
+            // handled above (dev_event)
+            Event::Dev { .. } | Event::Closed(_) => {}
         });
         if ready && with(|s| s.role) == Some(Role::Joiner) {
             let (host, n) = with(|s| (s.players.get(&0).map(|r| r.name.clone()), s.players.len() + 1));
@@ -3048,6 +3276,53 @@ impl Worker {
         }
         for l in lines {
             say(h, &l);
+        }
+    }
+
+    /// A dev link text for us. Written to the log and said in one chat line; never run, never read
+    /// as a command. The only answer is our own snapshot to an `Ask`, at most once per asker in
+    /// ANSWER_EVERY, whatever the ask said.
+    fn dev_event(&mut self, h: &Host, name: &str, dev: crate::proto::Dev, now: Instant) {
+        use crate::devlink::{ANSWER_EVERY, CHAT_MAX, log_entry, sanitize_line, utc_stamp};
+        use crate::proto::DevKind;
+        if !DEVLINK.load(Ordering::Relaxed) || with(|s| s.role.is_none()) {
+            return;
+        }
+        let stamp = utc_stamp(std::time::SystemTime::now());
+        let build = self.dev_builds.get(&dev.from).cloned();
+        if dev.kind == DevKind::Build {
+            let text = sanitize_line(&dev.text, 120);
+            dev_log(&log_entry(&stamp, name, dev.from, Some(&text), dev.kind, (dev.part, dev.parts), &dev.text));
+            let ours = own_build();
+            if text != ours {
+                say(h, &sanitize_line(&format!("[dev] {name} runs {text} (you run {ours})"), CHAT_MAX + 80));
+            }
+            self.dev_builds.insert(dev.from, text);
+            return;
+        }
+        dev_log(&log_entry(&stamp, name, dev.from, build.as_deref(), dev.kind, (dev.part, dev.parts), &dev.text));
+        match dev.kind {
+            DevKind::Note => {
+                let line = sanitize_line(&dev.text.replace('\n', " / "), CHAT_MAX);
+                with(|s| push_chat(s, &format!("[dev] {}", sanitize_line(name, 32)), &line));
+                say(h, &format!("[dev] {}: {line}", sanitize_line(name, 32)));
+            }
+            DevKind::Diag => {
+                if dev.part + 1 == dev.parts {
+                    say(h, &format!("[dev] diag from {} saved", sanitize_line(name, 32)));
+                }
+            }
+            DevKind::Ask => {
+                if self.dev_answered.get(&dev.from).is_some_and(|t| now.duration_since(*t) < ANSWER_EVERY) {
+                    return;
+                }
+                self.dev_answered.insert(dev.from, now);
+                let dropped = (self.client.as_ref().map_or(0, |c| c.session().dev_dropped), self.dev_out.dropped);
+                let text = diag_text(h, dropped);
+                self.dev_id = self.dev_id.wrapping_add(1);
+                self.dev_out.push(dev.from, DevKind::Diag, self.dev_id, &text);
+            }
+            DevKind::Build => {}
         }
     }
 
@@ -3490,6 +3765,15 @@ pub fn debug_text() -> String {
     with(|s| {
         let mut out = format!("own {:?} air {:?} health {:?} key {:016x} placed ok {} last err {} shared cars {} lost {} kept {} to delete {}", s.own.map(|o| o.pos), s.own_air, s.own.map(|o| o.health), s.own_model_key, s.placed.0, s.placed.1, s.shared_cars.len(), s.lost, s.kept.len(), s.to_delete.len());
         s.placed = (0, 0);
+        out.push_str(&format!(
+            "\n  host pause: world kept running {} (host_pause={}), held script threads {:?}, script pauses seen {}, snaps after a pause {}, pause key says menu open {}",
+            PAUSE_GATE.load(Ordering::Relaxed),
+            u8::from(HOST_PAUSE.load(Ordering::Relaxed)),
+            PAUSE_HELD.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            s.pause_gaps,
+            s.pause_snaps,
+            s.host_pause_open
+        ));
         for (slot, r) in &s.players {
             out.push_str(&format!("\n  #{slot} {} ride {:?} model {} puppet {:?} car {:?} {:016x} last {:?} screen {:?} walk pace {} error {:.2} worst {:.2} pace kept walk {:.2} run {:.2} snaps {} height blends {} at {:?} outfit {:08x} worn {:08x} delay {:.0} ms shots {} refused {} forgot {} owed {} shooting {} bullets {} car lurch {:.1} cm", r.name, r.seated_in, r.model, r.puppet, r.car, r.car_model, r.last.map(|l| l.pos), r.screen, r.walk.pace, r.walk.error, r.walk.worst, ratio(r.walk.paced_by[0]), ratio(r.walk.paced_by[1]), r.walk.snaps, r.walk.lifts, r.walk.at, r.last.map_or(0, |l| l.outfit), r.outfit_applied, r.track.delay() * 1000.0, r.shots_fired, r.shots_refused, r.shots_forgot, r.shots_due, r.seen_shooting, r.seen_bullets, r.car_lurch * 100.0));
         }
@@ -3527,6 +3811,43 @@ pub fn players_text() -> String {
     })
 }
 
+/// `/tp` target: `query` empty picks the nearest player, else the first whose name starts with
+/// it (case ignored), or failing that contains it. Players without a position yet are skipped.
+pub fn pick_tp(own: Option<[f32; 3]>, players: &[(String, [f32; 3])], query: &str) -> Result<(String, [f32; 3]), String> {
+    let known: Vec<&(String, [f32; 3])> = players.iter().filter(|(_, p)| p.iter().all(|c| c.is_finite())).collect();
+    if known.is_empty() {
+        return Err("no other player to teleport to yet".into());
+    }
+    let q = query.trim().trim_matches('"').to_lowercase();
+    if q.is_empty() {
+        let Some(me) = own else { return Ok(known[0].clone()) };
+        let d = |p: &[f32; 3]| (p[0] - me[0]).hypot(p[1] - me[1]).hypot(p[2] - me[2]);
+        return Ok(known.iter().min_by(|a, b| d(&a.1).total_cmp(&d(&b.1))).map(|x| (*x).clone()).expect("not empty"));
+    }
+    known
+        .iter()
+        .find(|(n, _)| n.to_lowercase().starts_with(&q))
+        .or_else(|| known.iter().find(|(n, _)| n.to_lowercase().contains(&q)))
+        .map(|x| (*x).clone())
+        .ok_or_else(|| format!("no player called {query}"))
+}
+
+/// `/tp [name]`: where to go (beside the player, not inside them) and what to say. `None` when not
+/// in a world, so the trainer's own /tp answers.
+pub fn tp_verb(query: &str) -> Option<(String, [f32; 3])> {
+    let (own, players) = with(|s| {
+        s.role?;
+        Some((s.own.map(|o| o.pos), s.players.values().filter_map(|r| r.last.map(|l| (r.name.clone(), l.pos))).collect::<Vec<_>>()))
+    })?;
+    Some(match pick_tp(own, &players, query) {
+        Ok((name, p)) => {
+            let away = own.map_or(0.0, |o| (p[0] - o[0]).hypot(p[1] - o[1]));
+            (format!("teleporting to {name} ({away:.0} m)"), [p[0] + 2.0, p[1] + 2.0, p[2] + 0.5])
+        }
+        Err(e) => (e, [f32::NAN; 3]),
+    })
+}
+
 /// Unload while the script thread still runs: everything we spawned goes.
 pub fn unloading(h: &Host) {
     STOP.store(true, Ordering::SeqCst);
@@ -3541,12 +3862,12 @@ pub fn unloading(h: &Host) {
         if let Some(c) = s.cam.as_mut() {
             c.off = true;
         }
-        // and removes the player map blips
-        s.weather_held || s.world_saved.is_some() || s.cam.is_some() || blips_left()
+        // and removes the player map blips, and gives the game script its pause back
+        s.weather_held || s.world_saved.is_some() || s.cam.is_some() || blips_left() || pause_held()
     });
     if held && !h.on_script_thread() {
         let end = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < end && (with(|s| s.weather_held || s.world_saved.is_some() || s.cam.is_some()) || blips_left()) {
+        while Instant::now() < end && (with(|s| s.weather_held || s.world_saved.is_some() || s.cam.is_some()) || blips_left() || pause_held()) {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -3570,6 +3891,17 @@ pub fn unloading(h: &Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tp_picks_the_nearest_or_the_named_player() {
+        let ps = vec![("Ggfortnite99".to_string(), [100.0, 0.0, 0.0]), ("DriverBot".to_string(), [10.0, 0.0, 0.0]), ("Ghost".to_string(), [f32::NAN, 0.0, 0.0])];
+        assert_eq!(pick_tp(Some([0.0; 3]), &ps, "").unwrap().0, "DriverBot");
+        assert_eq!(pick_tp(Some([95.0, 0.0, 0.0]), &ps, "").unwrap().0, "Ggfortnite99");
+        assert_eq!(pick_tp(None, &ps, "ggf").unwrap().0, "Ggfortnite99");
+        assert_eq!(pick_tp(None, &ps, "\"bot\"").unwrap().0, "DriverBot");
+        assert!(pick_tp(None, &ps, "ghost").is_err(), "a player with no position yet is skipped");
+        assert!(pick_tp(None, &[], "").is_err());
+    }
 
     #[test]
     fn multiplayer_damage_schedules_only_lethal_respawns() {
@@ -3609,9 +3941,14 @@ mod tests {
         calls: Vec<(&'static str, bool)>,
         script: bool,
         game: bool,
+        thread: Option<u64>,
     }
 
     impl PauseNatives for PauseRecorder {
+        fn thread_id(&mut self) -> Option<u64> {
+            self.thread
+        }
+
         fn set_script_pausable(&mut self, pausable: bool) -> bool {
             self.calls.push(("script", pausable));
             self.script
@@ -3632,17 +3969,113 @@ mod tests {
         s
     }
 
+    fn recorder() -> PauseRecorder {
+        PauseRecorder { script: true, game: true, thread: Some(7), ..PauseRecorder::default() }
+    }
+
     #[test]
     fn hosting_with_a_live_peer_keeps_the_script_and_world_running() {
-        let mut p = PauseRecorder { script: true, game: true, ..PauseRecorder::default() };
-        assert_eq!(enforce_host_pause(&mut p, Some(Role::Host), 1, true), Some(true));
+        let mut p = recorder();
+        let mut held = Vec::new();
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true), Some(true));
         assert_eq!(p.calls, vec![("script", false), ("game", false)], "both natives must unpause, never pause");
+        assert_eq!(held, vec![7]);
+        // the script thread is made unpausable once; the game is unpaused every frame
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true), Some(true));
+        assert_eq!(p.calls[2..], [("game", false)]);
+        assert_eq!(held, vec![7]);
+    }
+
+    #[test]
+    fn the_script_thread_gets_its_pause_back_when_the_gate_closes() {
+        let mut p = recorder();
+        let mut held = Vec::new();
+        enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true);
+        p.calls.clear();
+        // the last friend left (or we left the world, or the plugin unloads): pausable again
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 0, true), None);
+        assert_eq!(p.calls, vec![("script", true)], "never SET_GAME_PAUSED when giving the pause back");
+        assert!(held.is_empty());
+        assert_eq!(enforce_host_pause(&mut p, &mut held, None, 0, true), None);
+        assert_eq!(p.calls.len(), 1, "nothing more to give back");
+    }
+
+    #[test]
+    fn a_held_thread_gets_its_pause_back_only_on_itself() {
+        let mut p = recorder();
+        let mut held = Vec::new();
+        enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true);
+        // the host moved our tick to another script thread: that one is made unpausable too
+        p.thread = Some(9);
+        enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true);
+        assert_eq!(held, vec![7, 9]);
+        p.calls.clear();
+        assert_eq!(enforce_host_pause(&mut p, &mut held, None, 0, true), None);
+        assert_eq!(p.calls, vec![("script", true)]);
+        assert_eq!(held, vec![7], "SET_THIS_SCRIPT_CAN_BE_PAUSED only reaches the running thread");
+        p.thread = Some(7);
+        enforce_host_pause(&mut p, &mut held, None, 0, true);
+        assert!(held.is_empty());
+        // a failed call keeps it held, to try again next frame
+        let mut failing = PauseRecorder { script: false, game: true, thread: Some(3), ..PauseRecorder::default() };
+        let mut held = vec![3];
+        enforce_host_pause(&mut failing, &mut held, None, 0, true);
+        assert_eq!(held, vec![3]);
+    }
+
+    #[test]
+    fn a_failed_pause_native_is_reported_and_not_held() {
+        let mut p = PauseRecorder { script: false, game: true, thread: Some(7), ..PauseRecorder::default() };
+        let mut held = Vec::new();
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true), Some(false));
+        assert!(held.is_empty());
+        let mut p = PauseRecorder { script: true, game: true, thread: None, ..PauseRecorder::default() };
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 1, true), Some(false), "no thread id, no hold");
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_worker_knows_when_the_game_runs_no_scripts() {
+        let now = Instant::now();
+        assert!(!scripts_stopped(None, now), "before the first tick the worker works as before");
+        assert!(!scripts_stopped(Some(now), now));
+        assert!(!scripts_stopped(Some(now), now + Duration::from_millis(100)));
+        assert!(scripts_stopped(Some(now), now + PAUSE_GAP));
+        assert!(!scripts_stopped(Some(now + PAUSE_GAP), now), "a tick newer than now is not a pause");
+    }
+
+    #[test]
+    fn a_long_gap_in_the_tick_snaps_the_remotes_once() {
+        let mut s = host_with_peers(2);
+        note_tick_gap(&mut s, Some(Duration::from_millis(16)));
+        assert!(!s.snap_remotes, "an ordinary frame does not snap");
+        note_tick_gap(&mut s, None);
+        assert!(!s.snap_remotes, "the first frame does not snap");
+        s.host_pause_open = true;
+        note_tick_gap(&mut s, Some(PAUSE_GAP * 4));
+        assert!(s.snap_remotes);
+        assert!(!s.host_pause_open, "after a real pause the pause key starts over");
+        assert_eq!(s.pause_gaps, 1);
+        assert_eq!(apply_snap_requests(&mut s), 2);
+        // a joiner snaps its puppets after its own pause too
+        s.role = Some(Role::Joiner);
+        note_tick_gap(&mut s, Some(PAUSE_GAP));
+        assert!(s.snap_remotes);
+        // nobody to snap: nothing asked, and the pause key state is dropped
+        let mut alone = host_with_peers(0);
+        alone.host_pause_open = true;
+        note_tick_gap(&mut alone, Some(PAUSE_GAP * 4));
+        assert!(!alone.snap_remotes && !alone.host_pause_open);
+        let mut out = host_with_peers(1);
+        out.role = None;
+        note_tick_gap(&mut out, Some(PAUSE_GAP * 4));
+        assert!(!out.snap_remotes, "not in a world");
     }
 
     #[test]
     fn host_pause_opt_out_restores_normal_pause() {
-        let mut p = PauseRecorder { script: true, game: true, ..PauseRecorder::default() };
-        assert_eq!(enforce_host_pause(&mut p, Some(Role::Host), 1, false), None);
+        let mut p = recorder();
+        assert_eq!(enforce_host_pause(&mut p, &mut Vec::new(), Some(Role::Host), 1, false), None);
         assert!(p.calls.is_empty(), "host_pause=0 makes no native pause calls: {:?}", p.calls);
         assert!(!host_pause_setting(Some("0")));
         assert!(!host_pause_setting(Some("off")));
@@ -3652,10 +4085,11 @@ mod tests {
 
     #[test]
     fn host_pause_gate_needs_a_host_and_a_remote_player() {
-        let mut p = PauseRecorder { script: true, game: true, ..PauseRecorder::default() };
-        assert_eq!(enforce_host_pause(&mut p, Some(Role::Host), 0, true), None);
-        assert_eq!(enforce_host_pause(&mut p, Some(Role::Joiner), 1, true), None);
-        assert_eq!(enforce_host_pause(&mut p, None, 1, true), None);
+        let mut p = recorder();
+        let mut held = Vec::new();
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Host), 0, true), None);
+        assert_eq!(enforce_host_pause(&mut p, &mut held, Some(Role::Joiner), 1, true), None);
+        assert_eq!(enforce_host_pause(&mut p, &mut held, None, 1, true), None);
         assert!(p.calls.is_empty());
     }
 

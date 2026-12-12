@@ -104,10 +104,14 @@ To uninstall, delete the DLL. It doesn't change your game files or saves.
 As host you can `/kick <name>` a player; they are told why, their connection is closed, and they
 cannot come back on it (they can `/join` again, so change the pass if you mean it).
 
-When at least one friend is in your world, opening your pause menu does not pause the world for
-them. The menu is on your screen only; the game and the network keep running. When you close it,
-remote puppets snap to their newest positions instead of catching up slowly. Set `host_pause=0`
-in the settings to use the normal single-player pause behavior instead.
+When you host and open your pause menu, your friends stay in the world: the connection keeps
+going, they keep seeing and hearing each other, and chat works. Your own game is paused under the
+menu (the game stops every script there), so for them your player, your traffic and the clock
+stand still until you close it. When the menu closes, however it was opened or closed (keyboard
+or controller), every remote puppet snaps to where its player really is instead of catching up
+slowly; a joiner's puppets do the same after the joiner's own pause. While at least one friend is
+in your world, script pauses (such as the M.A.P "game paused" hold) do not pause your game;
+`host_pause=0` in the settings turns that off.
 
 If the host's game crashes or its connection drops, the joiners are told "lost the host" and
 try to rejoin by themselves, 4 times, 6 seconds apart. Host again with the same pass and they
@@ -173,6 +177,33 @@ A car you spawn from the trainer menu is shared automatically when the trainer's
 
 Testing helpers (you don't need these to play): `/mpdebug` (puppets and links), `/mpcam <slot>`
 (a camera on a player), `/mphurt <slot> <n>`, `/mpshot <file> <w> <h>` (the HUD as a picture).
+
+### Dev link
+
+For the maintainers (and their debugging helpers): text sent through the world's connection
+into a log file beside the plugin, `altify_mp-devlink.log` in the trainer's plugins folder.
+
+- `/mpdev <text>`: a note for every player in the world (the host relays it like chat). Each
+  game writes it to its log and shows `[dev] name: text` in chat.
+- `/mpdiag`: asks every player for a diagnostic snapshot. Each game answers by itself with its
+  build, the trainer core version, its role and links (direct or relay, round trip, loss,
+  bandwidth), its `/mpdebug` text and its last error lines. The snapshots go to the log only (in
+  parts of up to 3000 bytes); chat says `[dev] diag from name saved`. Your own snapshot is saved
+  beside them. A player answers one ask per asker every 10 seconds.
+- On join, the joiner and the host each send one line: `Altify MP <version> protocol <n> dll
+  <first 12 hex digits of the DLL's SHA-256>`. It goes to the log, and to chat when it differs
+  from yours, so mismatched builds show at once.
+
+A log line is the UTC time, the sender's name and slot, the sender's build line as it sent it,
+the kind and the text; a snapshot's lines follow it, indented. The log moves to `.log.old` past
+4 MB.
+
+What arrives is only written down: it is never run, never read as a command and never acted on,
+and control and text direction characters are removed before it reaches the log or the chat. A
+message is at most 3000 bytes and each player may send 5 a second (10 at once); the rest is
+dropped and counted (`dev link dropped` in a snapshot). It works only inside a world. Set
+`devlink=0` to send nothing and ignore everything received. The dev link is a new message type in
+protocol 7: older builds drop it with one line in their log, nothing else.
 
 ## What is shared, and what is not
 
@@ -251,7 +282,8 @@ skin.<world id>=...  # your skin per world (set by /skin)
 mirror_rate_direct=10  # host: people and traffic updates a second to a joiner on a direct link
 mirror_rate_relay=5    # host: the same on a relayed, lossy (over 3 %) or slow (over 250 ms) link
 mirror_budget_kb=16    # host: at most this many KB a second of people and traffic per joiner
-host_pause=1           # host: keep the world running while your pause menu is open (0: normal pause)
+host_pause=1           # host with friends in: script pauses do not pause your game (0: they do)
+devlink=1              # the dev link (/mpdev, /mpdiag, the build line on join); 0: off both ways
 ```
 
 ## Troubleshooting

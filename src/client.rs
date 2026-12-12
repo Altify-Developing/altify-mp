@@ -107,6 +107,12 @@ impl Client {
         self.flush();
         r
     }
+    /// A dev link text (see `Session::dev`).
+    pub fn dev(&mut self, to: u8, kind: crate::proto::DevKind, id: u16, part: u8, parts: u8, text: &str) -> Result<(), String> {
+        let r = self.sess.dev(to, kind, id, part, parts, text);
+        self.flush();
+        r
+    }
     pub fn set_skin(&mut self, model: &str) -> Result<(), String> {
         let r = self.sess.set_skin(model);
         self.flush();

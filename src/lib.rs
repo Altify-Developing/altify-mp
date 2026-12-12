@@ -9,6 +9,7 @@
 pub mod carpool;
 pub mod client;
 pub mod crypto;
+pub mod devlink;
 pub mod game;
 pub mod interp;
 pub mod lan;
@@ -105,8 +106,10 @@ fn key(vk: u16, down: bool) -> bool {
         let ui = h.ui_state();
         let free = ui & (UI_MENU_OPEN | UI_CHAT_TYPING | UI_OTHER_OVERLAY) == 0 && ui & UI_GAME_FOCUSED != 0;
         let connected = game::with(|s| s.role.is_some());
-        // First Esc opens the host's pause screen; the next one closes it and snaps the remotes.
-        if u32::from(vk) == 0x1b && ui & UI_OTHER_OVERLAY == 0 {
+        // First Esc (or P) opens the host's pause screen; the next one closes it and snaps the
+        // remotes. Never taken from the game, and not while the trainer menu or another overlay
+        // has the keys (their Esc closes them, not the pause menu).
+        if matches!(vk, 0x1b | 0x50) && ui & (UI_MENU_OPEN | UI_OTHER_OVERLAY) == 0 {
             game::with(|s| game::host_pause_key(s, down));
         }
         if down && connected && free && u32::from(vk) == CHAT_KEY.load(Ordering::Relaxed) {
@@ -225,6 +228,8 @@ pub fn verb(line: &str) -> Option<String> {
         }
         "players" => game::players_text(),
         "mpdebug" => game::debug_text(),
+        "mpdev" => game::dev_verb(rest),
+        "mpdiag" => game::diag_verb(),
         "mphurt" if !rest.is_empty() => game::hurt_verb(rest),
         "mpboom" if !rest.is_empty() => game::boom_verb(rest),
         "mpcar" => {
@@ -268,6 +273,20 @@ pub fn verb(line: &str) -> Option<String> {
             }
             return None;
         }
+        // /tp (nearest player) or /tp <name>; /tp x y z stays the trainer's own
+        "tp" | "teleport" => {
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if first.parse::<f32>().is_ok() {
+                return None;
+            }
+            let (text, at) = game::tp_verb(rest)?;
+            if at.iter().all(|c| c.is_finite())
+                && let Some(h) = h
+            {
+                h.teleport_async(at, true, None, std::ptr::null_mut());
+            }
+            text
+        }
         "mpname" | "name" if !rest.is_empty() => {
             let n = session::clean_name(rest);
             h?.set_setting("name", &n);
@@ -306,6 +325,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     }
     let Some(h) = host() else { return std::ptr::null() };
     game::STOP.store(false, Ordering::SeqCst);
+    game::DEVLINK.store(h.setting("devlink").is_none_or(|v| v.trim() != "0"), Ordering::Relaxed);
     game::HOST_PAUSE.store(game::host_pause_setting(h.setting("host_pause").as_deref()), Ordering::Relaxed);
     if let Some(k) = h.setting("chat_key").and_then(|k| u32::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok()) {
         CHAT_KEY.store(k, Ordering::Relaxed);
@@ -324,11 +344,15 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("mpname", "<name>: your name in worlds"),
         ("name", "<name>: your name in worlds (saved)"),
         ("kick", "<name>: remove a player from your world (host)"),
+        ("tp", "[name]: to the nearest player, or the one named (x y z: the trainer's own)"),
+        ("teleport", ""),
         ("e", ""),
         ("emote", ""),
         ("act", "the action also plays on the other players' puppets"),
         ("mpcar", "[model key]: a car for everyone, from the host's world"),
         ("mpdebug", "puppets and placement, for testing"),
+        ("mpdev", "<text>: a note for every player's dev link log (devlink=0 turns it off)"),
+        ("mpdiag", "ask every player for a diagnostic snapshot, saved to the dev link log"),
         ("mphurt", "<slot> <amount>: damage a puppet, for testing"),
         ("mpboom", "<slot>: blow up a player's car puppet (0: yours), for testing"),
         ("mpcam", "<slot> [angle dist height] | off: a camera on a player, for testing"),

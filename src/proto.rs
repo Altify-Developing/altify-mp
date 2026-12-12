@@ -263,6 +263,61 @@ pub enum Msg {
     LookOf { slot: u8, look: String },
     /// Host to a joiner: the shared car `id` is gone, so the joiner's own copy goes too.
     SharedCarGone { id: u16 },
+    /// The dev link (`/mpdev`, `/mpdiag`, the build line on join): text for the maintainers'
+    /// logs, relayed by the host. Never a command: the receiver only writes it down. A new type
+    /// (28) in protocol 7: an older build refuses it as an unknown type and logs one line.
+    Dev(Dev),
+}
+
+/// What a dev link message is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevKind {
+    /// `/mpdev <text>`: a note for everyone's dev link log.
+    Note = 1,
+    /// `/mpdiag`: please send me your diagnostic snapshot.
+    Ask = 2,
+    /// A part of a diagnostic snapshot (answer to `Ask`).
+    Diag = 3,
+    /// On join: the sender's build (version, protocol, DLL hash prefix).
+    Build = 4,
+}
+
+impl DevKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => DevKind::Note,
+            2 => DevKind::Ask,
+            3 => DevKind::Diag,
+            4 => DevKind::Build,
+            _ => return None,
+        })
+    }
+}
+
+/// Longest text in one dev link message (a frame stays well under MAX_PLAIN).
+pub const MAX_DEV: usize = 3000;
+/// Most parts of one dev link text (a diagnostic snapshot): MAX_DEV_PARTS * MAX_DEV bytes.
+pub const MAX_DEV_PARTS: u8 = 16;
+/// `Dev::to` for everyone.
+pub const DEV_ALL: u8 = 0xff;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dev {
+    /// A slot, or DEV_ALL.
+    pub to: u8,
+    /// The sender's slot. The host sets it from the connection it came on, whatever it says.
+    pub from: u8,
+    pub kind: DevKind,
+    /// Which text the part belongs to (a snapshot number), and the part of how many.
+    pub id: u16,
+    pub part: u8,
+    pub parts: u8,
+    pub text: String,
+}
+
+/// Dev link text: printable, line breaks allowed, no other control or direction characters.
+pub fn dev_text_ok(s: &str) -> bool {
+    s.len() <= MAX_DEV && s.split('\n').all(text_ok)
 }
 
 /// Longest look text (sizes and up to 96 kits).
@@ -534,6 +589,21 @@ pub fn encode_as(e: &Envelope, version: u8) -> Vec<u8> {
             w.u16(*amount);
             w.u32(*weapon);
         }
+        Msg::Dev(d) => {
+            w.u8(28);
+            w.u8(d.to);
+            w.u8(d.from);
+            w.u8(d.kind as u8);
+            w.u16(d.id);
+            w.u8(d.part);
+            w.u8(d.parts);
+            let mut end = d.text.len().min(MAX_DEV);
+            while !d.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            w.u16(end as u16);
+            w.0.extend_from_slice(&d.text.as_bytes()[..end]);
+        }
     }
     w.0
 }
@@ -759,6 +829,27 @@ impl<'a> R<'a> {
     fn roster(&mut self) -> Result<Roster, Bad> {
         Ok(Roster { slot: self.slot()?, name: self.name()?, model: self.model()? })
     }
+    fn dev(&mut self) -> Result<Dev, Bad> {
+        let to = self.u8()?;
+        if to != DEV_ALL && usize::from(to) >= MAX_PLAYERS {
+            return Err(Bad("slot"));
+        }
+        let from = self.slot()?;
+        let kind = DevKind::from_u8(self.u8()?).ok_or(Bad("dev kind"))?;
+        let (id, part, parts) = (self.u16()?, self.u8()?, self.u8()?);
+        if parts == 0 || parts > MAX_DEV_PARTS || part >= parts {
+            return Err(Bad("dev part"));
+        }
+        let n = usize::from(self.u16()?);
+        if n > MAX_DEV {
+            return Err(Bad("long string"));
+        }
+        let text = std::str::from_utf8(self.take(n)?).map_err(|_| Bad("utf8"))?;
+        if !dev_text_ok(text) {
+            return Err(Bad("characters"));
+        }
+        Ok(Dev { to, from, kind, id, part, parts, text: text.to_string() })
+    }
 }
 
 /// A state as it comes out at the other end (quantised): what the smoothing simulations feed on.
@@ -834,6 +925,7 @@ pub fn decode_as(b: &[u8], version: u8) -> Result<Envelope, Bad> {
             }
             if t == 20 { Msg::Hit { target: slot, amount, weapon } } else { Msg::HitYou { by: slot, amount, weapon } }
         }
+        28 => Msg::Dev(r.dev()?),
         _ => return Err(Bad("type")),
     };
     if !r.0.is_empty() {
@@ -887,7 +979,46 @@ mod tests {
             Msg::HitYou { by: 3, amount: 1000, weapon: 0 },
             Msg::Look { look: format!("S=7444/5555;K={}", vec!["1a:2"; 96].join(",")) },
             Msg::LookOf { slot: 2, look: "K=".into() },
+            Msg::Dev(Dev { to: DEV_ALL, from: 2, kind: DevKind::Note, id: 0, part: 0, parts: 1, text: "puppet lags ünï".into() }),
+            Msg::Dev(Dev { to: 0, from: 15, kind: DevKind::Diag, id: 65_535, part: 15, parts: 16, text: format!("line one\n{}", "x".repeat(MAX_DEV - 9)) }),
+            Msg::Dev(Dev { to: 3, from: 0, kind: DevKind::Ask, id: 1, part: 0, parts: 1, text: String::new() }),
         ]
+    }
+
+    fn dev_frame(to: u8, from: u8, kind: u8, part: u8, parts: u8, text: &[u8]) -> Vec<u8> {
+        let mut b = encode(&Envelope { session: 1, counter: 1, msg: Msg::Bye });
+        b.pop();
+        b.extend_from_slice(&[28, to, from, kind, 1, 0, part, parts]);
+        b.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        b.extend_from_slice(text);
+        b
+    }
+
+    #[test]
+    fn dev_messages_are_checked_like_every_other() {
+        assert!(matches!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 1, b"ok")).map(|e| e.msg), Ok(Msg::Dev(_))));
+        assert_eq!(decode(&dev_frame(16, 1, 1, 0, 1, b"x")), Err(Bad("slot")), "to: a slot or everyone");
+        assert_eq!(decode(&dev_frame(DEV_ALL, DEV_ALL, 1, 0, 1, b"x")), Err(Bad("slot")), "from: a slot");
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 9, 0, 1, b"x")), Err(Bad("dev kind")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 1, 1, b"x")), Err(Bad("dev part")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 0, b"x")), Err(Bad("dev part")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, MAX_DEV_PARTS + 1, b"x")), Err(Bad("dev part")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 1, b"bell\x07")), Err(Bad("characters")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 1, b"cr\r\n")), Err(Bad("characters")), "only \\n breaks a line");
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 1, "rtl \u{202e}".as_bytes())), Err(Bad("characters")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 1, &[0xff, 0xfe])), Err(Bad("utf8")));
+        assert_eq!(decode(&dev_frame(DEV_ALL, 1, 1, 0, 1, &vec![b'a'; MAX_DEV + 1])), Err(Bad("long string")));
+        // a full part fits a frame
+        let big = Msg::Dev(Dev { to: 0, from: 1, kind: DevKind::Diag, id: 1, part: 0, parts: 1, text: "é".repeat(MAX_DEV / 2) });
+        assert!(encode(&Envelope { session: 1, counter: 1, msg: big }).len() <= MAX_PLAIN);
+    }
+
+    #[test]
+    fn an_older_build_refuses_a_dev_message_as_an_unknown_type() {
+        // protocol 6 builds stop at the unknown type byte: the frame is refused, the session goes
+        // on (session.rs logs one line). Type 27 is the shared-car removal; type 28 is the dev link.
+        let b = dev_frame(DEV_ALL, 1, 1, 0, 1, b"hello");
+        assert_eq!(b[MAGIC.len() + 1 + 4 + 8], 28);
     }
 
     #[test]

@@ -120,7 +120,7 @@ DHT make up most of that size.
 ### Shared cars (protocol 7)
 
 A car made through the trainer menu is not made by the game's normal traffic spawner. The
-joiner watches `%LOCALAPPDATA%\worldsmith\spawn-journal.txt` (the trainer writes `try <model>`
+joiner watches `spawn-journal.txt` beside the trainer's `worldsmith.log` (the trainer writes `try <model>`
 then `ok <model>`) and looks for a new car of that model next to itself. It sends `ShareCar`
 with a stable, nonzero `u16` id, the model and the place. The host makes one local copy. The
 world mirror sends that copy with its owner slot; `send_entities` leaves it out for that owner

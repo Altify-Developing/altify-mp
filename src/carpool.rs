@@ -1,7 +1,8 @@
 //! Cars a peer makes in its own world, for the host and the other peers.
 //!
 //! The trainer's menu and `/car` come through `spawn.rs`, which rewrites
-//! `%LOCALAPPDATA%\worldsmith\spawn-journal.txt` with `try <model>` and then `ok <model>`.
+//! `spawn-journal.txt` beside `worldsmith.log` (the trainer's folder) with `try <model>` and then
+//! `ok <model>`.
 //! The host does not expose a car-spawn event, but that journal and the game's vehicle list
 //! together tell us which car just appeared next to the player. A car already known, already
 //! shared, mirrored from another player, or the player's own car is never taken again.
@@ -11,16 +12,24 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// How near the player a newly spawned trainer car must be (m). The trainer puts it about 2.5 m
-/// ahead; the margin covers a big model and a fast spawn.
-pub const REACH: f32 = 40.0;
+/// ahead; the margin covers a big model and a fast spawn. It stays inside the host's own check
+/// (`session::CAR_REACH`, from the player's last state), or the host refuses the share while the
+/// joiner thinks the car is shared.
+pub const REACH: f32 = 25.0;
 /// Cars one player shares at once. The host keeps a separate, larger cap.
 pub const MAX_LOCAL: usize = 6;
 /// A model from the journal is looked for this long: the game can take a moment to make the car.
 pub const PENDING: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The journal the trainer writes beside its log.
+/// The journal the trainer writes beside its log (`worldsmith.log`): the trainer's folder, one up
+/// from the plugins folder this DLL was loaded from.
 pub fn journal_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("worldsmith").join("spawn-journal.txt"))
+    crate::workshop::plugins_dir().as_deref().and_then(journal_beside)
+}
+
+/// The journal for a plugins folder: `<trainer folder>\spawn-journal.txt`.
+pub fn journal_beside(plugins: &std::path::Path) -> Option<PathBuf> {
+    plugins.parent().map(|t| t.join("spawn-journal.txt"))
 }
 
 /// The model of the last completed trainer spawn in `text`, once.
@@ -126,6 +135,13 @@ mod tests {
         let recent = HashSet::from([new.handle]);
         assert_eq!(candidate(0xaa, [0.0; 3], &[new], &known, &recent, &excluded).map(|c| c.handle), Some(new.handle));
         assert_eq!(candidate(0xbb, [0.0; 3], &[new], &known, &recent, &excluded), None, "another model");
+    }
+
+    #[test]
+    fn the_journal_is_beside_the_trainer_log_and_the_reach_inside_the_hosts() {
+        let p = journal_beside(std::path::Path::new(r"C:\game\mods\worldsmith\plugins")).unwrap();
+        assert_eq!(p, std::path::Path::new(r"C:\game\mods\worldsmith\spawn-journal.txt"));
+        assert!(REACH < crate::session::CAR_REACH, "a car the joiner shares must pass the host's distance check");
     }
 
     #[test]

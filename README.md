@@ -203,7 +203,7 @@ and control and text direction characters are removed before it reaches the log 
 message is at most 3000 bytes and each player may send 5 a second (10 at once); the rest is
 dropped and counted (`dev link dropped` in a snapshot). It works only inside a world. Set
 `devlink=0` to send nothing and ignore everything received. The dev link is a new message type in
-protocol 7: older builds drop it with one line in their log, nothing else.
+protocol 7, so every player in the party has it.
 
 ## What is shared, and what is not
 

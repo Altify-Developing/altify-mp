@@ -272,6 +272,20 @@ pub fn verb(line: &str) -> Option<String> {
             }
             return None;
         }
+        // /tp (nearest player) or /tp <name>; /tp x y z stays the trainer's own
+        "tp" | "teleport" => {
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if first.parse::<f32>().is_ok() {
+                return None;
+            }
+            let (text, at) = game::tp_verb(rest)?;
+            if at.iter().all(|c| c.is_finite())
+                && let Some(h) = h
+            {
+                h.teleport_async(at, true, None, std::ptr::null_mut());
+            }
+            text
+        }
         "mpname" | "name" if !rest.is_empty() => {
             let n = session::clean_name(rest);
             h?.set_setting("name", &n);
@@ -329,6 +343,8 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
         ("mpname", "<name>: your name in worlds"),
         ("name", "<name>: your name in worlds (saved)"),
         ("kick", "<name>: remove a player from your world (host)"),
+        ("tp", "[name]: to the nearest player, or the one named (x y z: the trainer's own)"),
+        ("teleport", ""),
         ("e", ""),
         ("emote", ""),
         ("act", "the action also plays on the other players' puppets"),

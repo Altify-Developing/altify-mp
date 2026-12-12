@@ -21,6 +21,10 @@ two real routers is untested.
 
 ## [0.2.4] - unreleased
 
+### Added
+
+- `/tp` teleports you, and your car, beside the nearest player; `/tp <name>` beside the one whose name starts with or contains it. `/tp x y z` stays the trainer's own. Unit tested.
+
 Still protocol 6.
 
 ### Added

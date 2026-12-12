@@ -3528,6 +3528,43 @@ pub fn players_text() -> String {
     })
 }
 
+/// `/tp` target: `query` empty picks the nearest player, else the first whose name starts with
+/// it (case ignored), or failing that contains it. Players without a position yet are skipped.
+pub fn pick_tp(own: Option<[f32; 3]>, players: &[(String, [f32; 3])], query: &str) -> Result<(String, [f32; 3]), String> {
+    let known: Vec<&(String, [f32; 3])> = players.iter().filter(|(_, p)| p.iter().all(|c| c.is_finite())).collect();
+    if known.is_empty() {
+        return Err("no other player to teleport to yet".into());
+    }
+    let q = query.trim().trim_matches('"').to_lowercase();
+    if q.is_empty() {
+        let Some(me) = own else { return Ok(known[0].clone()) };
+        let d = |p: &[f32; 3]| (p[0] - me[0]).hypot(p[1] - me[1]).hypot(p[2] - me[2]);
+        return Ok(known.iter().min_by(|a, b| d(&a.1).total_cmp(&d(&b.1))).map(|x| (*x).clone()).expect("not empty"));
+    }
+    known
+        .iter()
+        .find(|(n, _)| n.to_lowercase().starts_with(&q))
+        .or_else(|| known.iter().find(|(n, _)| n.to_lowercase().contains(&q)))
+        .map(|x| (*x).clone())
+        .ok_or_else(|| format!("no player called {query}"))
+}
+
+/// `/tp [name]`: where to go (beside the player, not inside them) and what to say. `None` when not
+/// in a world, so the trainer's own /tp answers.
+pub fn tp_verb(query: &str) -> Option<(String, [f32; 3])> {
+    let (own, players) = with(|s| {
+        s.role?;
+        Some((s.own.map(|o| o.pos), s.players.values().filter_map(|r| r.last.map(|l| (r.name.clone(), l.pos))).collect::<Vec<_>>()))
+    })?;
+    Some(match pick_tp(own, &players, query) {
+        Ok((name, p)) => {
+            let away = own.map_or(0.0, |o| (p[0] - o[0]).hypot(p[1] - o[1]));
+            (format!("teleporting to {name} ({away:.0} m)"), [p[0] + 2.0, p[1] + 2.0, p[2] + 0.5])
+        }
+        Err(e) => (e, [f32::NAN; 3]),
+    })
+}
+
 /// Unload while the script thread still runs: everything we spawned goes.
 pub fn unloading(h: &Host) {
     STOP.store(true, Ordering::SeqCst);
@@ -3571,6 +3608,17 @@ pub fn unloading(h: &Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tp_picks_the_nearest_or_the_named_player() {
+        let ps = vec![("Ggfortnite99".to_string(), [100.0, 0.0, 0.0]), ("DriverBot".to_string(), [10.0, 0.0, 0.0]), ("Ghost".to_string(), [f32::NAN, 0.0, 0.0])];
+        assert_eq!(pick_tp(Some([0.0; 3]), &ps, "").unwrap().0, "DriverBot");
+        assert_eq!(pick_tp(Some([95.0, 0.0, 0.0]), &ps, "").unwrap().0, "Ggfortnite99");
+        assert_eq!(pick_tp(None, &ps, "ggf").unwrap().0, "Ggfortnite99");
+        assert_eq!(pick_tp(None, &ps, "\"bot\"").unwrap().0, "DriverBot");
+        assert!(pick_tp(None, &ps, "ghost").is_err(), "a player with no position yet is skipped");
+        assert!(pick_tp(None, &[], "").is_err());
+    }
 
     #[test]
     fn multiplayer_damage_schedules_only_lethal_respawns() {

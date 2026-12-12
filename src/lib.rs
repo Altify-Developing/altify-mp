@@ -50,7 +50,7 @@ pub(crate) fn guard<R: Default>(what: &'static str, f: impl FnOnce() -> R) -> R 
 /// party need the same protocol (`proto::VERSION`; a test keeps the two in step).
 macro_rules! version_text {
     () => {
-        concat!(env!("CARGO_PKG_VERSION"), " (protocol 5)")
+        concat!(env!("CARGO_PKG_VERSION"), " (protocol 6)")
     };
 }
 const VERSION_TEXT: &str = version_text!();

@@ -21,6 +21,27 @@ two real routers is untested.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+Protocol 6. A protocol 5 player cannot join a protocol 6 party, so every player updates together.
+Needs wstrainer-expanded with plugin API 1.9. Tested with bots and the headless tests only; this
+is the first build meant for two players on two PCs.
+
+### Changed
+
+- Each joiner gets only the mirrored people and cars near it, under a byte budget, and is told at once what left its interest. Loopback and bots.
+- Mirror frames are quantised against an anchor, send models only until acknowledged, leave unchanged entities out and refresh in full every two seconds. Loopback and bots.
+- Relayed, lossy and slow links get the mirrored world less often (`mirror_rate_direct`, `mirror_rate_relay`, `mirror_budget_kb`). Loopback.
+- Player states are quantised and skip zero fields, about 30 bytes for a walking player instead of 72. Loopback and bots.
+- `/mpdebug` shows bytes per link split into player states, mirrored world and the rest.
+- The players list always shows measured loss; a poor link earns the full world rate back after five good seconds.
+
+### Fixed
+
+- Mirrored people and cars no longer flicker in and out: the host keeps what it streams, a joiner keeps an entity a snapshot left out for 3 s, and ids wait 5 s before reuse. Loopback at 0, 4 and 20 percent loss.
+- An entity walking along the edge of a joiner's interest stays until it is ten metres past.
+- Player states keep their speed, move and heading through protocol 6, so walkers no longer snap.
+
 ## [0.1.0] - 2026-12-10
 
 First release. Protocol 5. Needs wstrainer-expanded with plugin API 1.9.

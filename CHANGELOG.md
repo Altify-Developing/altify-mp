@@ -25,13 +25,13 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
 
 ### Added
 
-- An empty car spawned through the trainer menu now appears for every player, and goes when it is removed, destroyed, or its owner gets in. The trainer writes the spawned model to `%LOCALAPPDATA%\worldsmith\spawn-journal.txt`; the joiner finds the new car next to itself, sends a stable share id to the host, and the host's copy is mirrored to everyone except the owner. Host-made cars already came through the world mirror and keep working. Bounded to 6 cars per player and 16 host copies; one share a second per player (removals are not limited). Unit and session tested; not seen live.
+- An empty car spawned through the trainer menu now appears for every player, and goes when it is removed, destroyed, or its owner gets in. The trainer writes the spawned model to `spawn-journal.txt` beside its `worldsmith.log` (the trainer folder, one up from `plugins`); the joiner finds the new car next to itself, sends a stable share id to the host, and the host's copy is mirrored to everyone except the owner. Host-made cars already came through the world mirror and keep working. Bounded to 6 cars per player and 16 host copies; one share a second per player (removals are not limited). By Ggfortnite99. Unit and session tested; not seen live.
 - `/tp` teleports you, and your car, beside the nearest player; `/tp <name>` beside the one whose name starts with or contains it. `/tp x y z` stays the trainer's own. Unit tested.
 - Dev link for the maintainers: `/mpdev <text>` notes to every player, `/mpdiag` diagnostic
   snapshots answered by each game, and a build line (version, protocol, DLL hash prefix) each way
   on join, all written to `altify_mp-devlink.log` beside the plugin. Data only, cleaned, at most
   3000 bytes a message and 5 a second per player, `devlink=0` turns it off. A new message type in
-  protocol 7: older builds drop it with one log line. Unit and loopback tested; not yet seen live.
+  protocol 7 (0.2.4 is protocol 7 for the shared cars, so a 0.2.3 player cannot join anyway). Unit and loopback tested; not yet seen live.
 - Actions started with `/act` now play on the other players' puppets too, like `/e` and `/anim`, by
   Ggfortnite99. The action still runs on your own game; `/act` is not taken over. Unit tested.
 - Improved player blips on the minimap and the pause map, by Ggfortnite99: each player has their own colour, in the
@@ -51,6 +51,13 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
 
 ### Fixed
 
+- Shared trainer cars: the spawn journal is read where the trainer writes it, beside its
+  `worldsmith.log` (the larp installs keep it in `mods\worldsmith`, not `%LOCALAPPDATA%`); a
+  car is looked for within 25 m, inside the host's own 30 m check, so the host no longer refuses
+  a share the joiner counts as made; one of our own puppet or mirror spawns, which writes the
+  journal too, is never taken for the player's car however long it blocks; the host holds at most
+  6 copies per player, so one player cannot push the others' cars out; and when the host's copy
+  goes, the player's own car stays in their game (it is only no longer shared). Unit tested.
 - A paused host no longer drops its friends. While the game runs no scripts (your pause menu, a
   loading screen) Altify MP keeps only the network going and leaves out spawns and reads that
   wait for the game; before, a puppet spawn under the pause menu held the connection up to 10 s

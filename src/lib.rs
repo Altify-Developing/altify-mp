@@ -104,9 +104,9 @@ fn key(vk: u16, down: bool) -> bool {
         let ui = h.ui_state();
         let free = ui & (UI_MENU_OPEN | UI_CHAT_TYPING | UI_OTHER_OVERLAY) == 0 && ui & UI_GAME_FOCUSED != 0;
         let connected = game::with(|s| s.role.is_some());
-        // Esc closes the host's pause screen: put the remote puppets where they are now.
-        if down && u32::from(vk) == 0x1b && ui & UI_OTHER_OVERLAY == 0 && game::with(|s| s.role == Some(session::Role::Host) && !s.players.is_empty()) {
-            game::snap_remotes();
+        // First Esc opens the host's pause screen; the next one closes it and snaps the remotes.
+        if u32::from(vk) == 0x1b && ui & UI_OTHER_OVERLAY == 0 {
+            game::with(|s| game::host_pause_key(s, down));
         }
         if down && connected && free && u32::from(vk) == CHAT_KEY.load(Ordering::Relaxed) {
             game::with(|s| s.typing = Some(String::new()));
@@ -284,7 +284,7 @@ pub unsafe extern "C" fn worldsmith_plugin_init(api: *const Api) -> *const Plugi
     }
     let Some(h) = host() else { return std::ptr::null() };
     game::STOP.store(false, Ordering::SeqCst);
-    game::HOST_PAUSE.store(h.setting("host_pause").is_none_or(|v| !matches!(v.trim(), "0" | "off" | "false" | "no")), Ordering::Relaxed);
+    game::HOST_PAUSE.store(game::host_pause_setting(h.setting("host_pause").as_deref()), Ordering::Relaxed);
     if let Some(k) = h.setting("chat_key").and_then(|k| u32::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok()) {
         CHAT_KEY.store(k, Ordering::Relaxed);
     }

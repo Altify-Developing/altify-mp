@@ -89,6 +89,48 @@ static PLAYER_CAR_VISIBILITY_ERROR_REPORTED: AtomicBool = AtomicBool::new(false)
 static HOST_PAUSE_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
 /// `host_pause=0` turns off the forced-unpause behavior.
 pub static HOST_PAUSE: AtomicBool = AtomicBool::new(true);
+
+/// The `host_pause` setting: on unless it is explicitly 0/off/false/no.
+pub fn host_pause_setting(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
+/// A host with a remote player must not pause the shared world. A joiner, a host alone, or
+/// `host_pause=0` gets the normal game pause.
+pub fn host_pause_keeps_world_running(role: Option<Role>, peers: usize, enabled: bool) -> bool {
+    role == Some(Role::Host) && peers > 0 && enabled
+}
+
+/// The two native calls that keep the hosted game running. Tests use a recorder in their place.
+trait PauseNatives {
+    fn set_script_pausable(&mut self, pausable: bool) -> bool;
+    fn set_game_paused(&mut self, paused: bool) -> bool;
+}
+
+struct GamePauseNatives<'a>(&'a Host);
+
+impl PauseNatives for GamePauseNatives<'_> {
+    fn set_script_pausable(&mut self, pausable: bool) -> bool {
+        self.0.native(SET_THIS_SCRIPT_CAN_BE_PAUSED, &[u64::from(pausable)]).is_ok()
+    }
+
+    fn set_game_paused(&mut self, paused: bool) -> bool {
+        self.0.native(SET_GAME_PAUSED, &[u64::from(paused)]).is_ok()
+    }
+}
+
+/// `Some(true/false)` means the gate applied and the native calls succeeded/failed. `None` means
+/// the gate is off: normal pause behavior, and no native call.
+fn enforce_host_pause(ops: &mut impl PauseNatives, role: Option<Role>, peers: usize, enabled: bool) -> Option<bool> {
+    if !host_pause_keeps_world_running(role, peers, enabled) {
+        return None;
+    }
+    // false keeps this script ticking through a pause, and false unpauses the game.
+    let script = ops.set_script_pausable(false);
+    let game = ops.set_game_paused(false);
+    Some(script && game)
+}
+
 const IS_PED_AIMING: u64 = 0x4A30_2195_3243_129D;
 const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
 const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
@@ -219,6 +261,12 @@ pub enum Puppet {
     None,
     Live([u64; 2]),
     Failed(Instant),
+}
+
+impl Remote {
+    fn new(name: String, model: String) -> Self {
+        Remote { name, model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), snap: false, killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, shots_noted: None, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 }
+    }
 }
 
 pub struct Remote {
@@ -456,6 +504,10 @@ pub struct Shared {
     local_respawn: Option<LocalRespawn>,
     /// The host closed its pause screen: put every remote puppet on its newest state once.
     snap_remotes: bool,
+    /// The host's pause screen, as toggled by the pause key; the next press closes it.
+    host_pause_open: bool,
+    /// The pause key is held. Repeats do not toggle the state again.
+    host_pause_key_down: bool,
     /// Hits on remote players' puppets seen by the tick: (slot, amount), sent by the worker.
     hits_out: Vec<(u8, u16)>,
     /// Host: the streamed vehicles' handles by id, and paint hashes read per handle.
@@ -479,10 +531,45 @@ pub fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     f(g.get_or_insert_with(Shared::default))
 }
 
-/// Ask the next tick to put every remote puppet on its newest state.
-/// Used when the host closes its pause screen.
-pub fn snap_remotes() {
-    with(|s| s.snap_remotes = true);
+/// The host pause key. The first press opens the screen, the next press closes it and asks for
+/// one snap of every remote puppet. Key auto-repeat does not toggle twice.
+pub fn host_pause_key(s: &mut Shared, down: bool) -> bool {
+    if !down {
+        s.host_pause_key_down = false;
+        return false;
+    }
+    if s.host_pause_key_down || s.role != Some(Role::Host) || s.players.is_empty() {
+        return false;
+    }
+    s.host_pause_key_down = true;
+    if s.host_pause_open {
+        s.host_pause_open = false;
+        s.snap_remotes = true;
+        true
+    } else {
+        s.host_pause_open = true;
+        false
+    }
+}
+
+/// Consume the host's snap request once. Returns how many remote puppets it marked.
+pub(crate) fn apply_snap_requests(s: &mut Shared) -> usize {
+    if !std::mem::take(&mut s.snap_remotes) {
+        return 0;
+    }
+    for r in s.players.values_mut() {
+        r.snap = true;
+    }
+    s.players.len()
+}
+
+/// Consume one puppet's snap flag, resetting its vehicle interpolation on the first tick.
+fn begin_snap(r: &mut Remote) -> bool {
+    let snap = std::mem::take(&mut r.snap);
+    if snap {
+        r.car_smooth.reset();
+    }
+    snap
 }
 
 /// A scripted camera that keeps a puppet in view: `angle` degrees off its facing, `dist` m away,
@@ -758,6 +845,69 @@ fn player_blip_entity(ped: Puppet, car: Puppet, driving: bool) -> Option<[u64; 2
 mod player_blip_tests {
     use super::*;
 
+    #[derive(Default)]
+    struct FakeBlips {
+        next: u64,
+        added: Vec<[u64; 2]>,
+        removed: Vec<u64>,
+    }
+
+    impl FakeBlips {
+        fn new() -> Self {
+            Self { next: 100, ..FakeBlips::default() }
+        }
+    }
+
+    impl BlipNatives for FakeBlips {
+        fn add_blip(&mut self, entity: [u64; 2]) -> Option<u64> {
+            self.next += 1;
+            self.added.push(entity);
+            Some(self.next)
+        }
+
+        fn remove_blip(&mut self, blip: u64) -> bool {
+            self.removed.push(blip);
+            true
+        }
+    }
+
+    fn remote(ped: [u64; 2]) -> Remote {
+        let mut r = Remote::new("remote".into(), "jason".into());
+        r.puppet = Puppet::Live(ped);
+        r
+    }
+
+    #[test]
+    fn one_blip_per_peer_is_created_and_removed_on_join_and_leave() {
+        let mut players = BTreeMap::new();
+        players.insert(1, remote([10, 1]));
+        players.insert(2, remote([20, 1]));
+        let mut blips = BTreeMap::new();
+        let mut ops = FakeBlips::new();
+
+        sync_player_blips(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.added, vec![[10, 1], [20, 1]], "one blip per joined peer");
+        assert_eq!(blips.len(), 2);
+        assert_eq!(blips.get(&1).map(|b| b.1), Some([10, 1]));
+        assert_eq!(blips.get(&2).map(|b| b.1), Some([20, 1]));
+
+        sync_player_blips(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.added.len(), 2, "a second tick must not add a duplicate blip");
+        assert_eq!(blips.len(), 2);
+
+        let bob_blip = blips[&2].0;
+        players.remove(&2);
+        sync_player_blips(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.removed, vec![bob_blip], "the left peer's blip is removed");
+        assert!(!blips.contains_key(&2));
+        assert_eq!(blips.len(), 1);
+
+        let ann_blip = blips[&1].0;
+        sync_player_blips(&mut ops, &mut blips, &players, false);
+        assert_eq!(ops.removed, vec![bob_blip, ann_blip], "leaving the world removes the last blip");
+        assert!(blips.is_empty());
+    }
+
     #[test]
     fn player_blips_follow_the_active_puppet() {
         let ped = Puppet::Live([1, 2]);
@@ -796,9 +946,44 @@ fn ensure_player_cars_visible(h: &Host, players: &BTreeMap<u8, Remote>, now: Ins
     }
 }
 
+trait BlipNatives {
+    fn add_blip(&mut self, entity: [u64; 2]) -> Option<u64>;
+    fn remove_blip(&mut self, blip: u64) -> bool;
+}
+
+struct GameBlips<'a>(&'a Host);
+
+impl BlipNatives for GameBlips<'_> {
+    fn add_blip(&mut self, entity: [u64; 2]) -> Option<u64> {
+        let at = v3([0.0; 3]);
+        let args = [u64::from(joaat("blip_style_friendly")), entity[0], entity[1], BLIP_ANCHOR, 0, at[0], at[1], 1];
+        match self.0.native(BLIP_ADD_FOR_ENTITY, &args) {
+            Ok(r) if r[0] & 0xffff_ffff != 0 => Some(r[0] & 0xffff_ffff),
+            _ => {
+                if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+                    self.0.log("error: could not add a multiplayer player-map blip");
+                }
+                None
+            }
+        }
+    }
+
+    fn remove_blip(&mut self, mut blip: u64) -> bool {
+        match self.0.native(REMOVE_BLIP, &[&mut blip as *mut u64 as u64]) {
+            Ok(_) => true,
+            Err(_) => {
+                if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+                    self.0.log("error: could not remove a multiplayer player-map blip");
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Keep one friendly map blip per remote player, attached to their car while driving.
-/// Called only from the game's script-thread tick.
-fn update_player_blips(h: &Host, players: &BTreeMap<u8, Remote>, active: bool) {
+/// The blip and native state are arguments so tests can drive join/leave without a game.
+fn sync_player_blips(ops: &mut impl BlipNatives, blips: &mut BTreeMap<u8, (u64, [u64; 2])>, players: &BTreeMap<u8, Remote>, active: bool) {
     let wanted: BTreeMap<u8, [u64; 2]> = if active {
         players
             .iter()
@@ -810,40 +995,30 @@ fn update_player_blips(h: &Host, players: &BTreeMap<u8, Remote>, active: bool) {
     } else {
         BTreeMap::new()
     };
-    let mut blips = PLAYER_BLIPS.lock().unwrap_or_else(|p| p.into_inner());
     let stale: Vec<(u8, u64)> = blips
         .iter()
         .filter_map(|(&slot, &(blip, entity))| (wanted.get(&slot) != Some(&entity)).then_some((slot, blip)))
         .collect();
-    for (slot, mut blip) in stale {
-        match h.native(REMOVE_BLIP, &[&mut blip as *mut u64 as u64]) {
-            Ok(_) => {
-                blips.remove(&slot);
-            }
-            Err(_) => {
-                if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
-                    h.log("error: could not remove a multiplayer player-map blip");
-                }
-            }
+    for (slot, blip) in stale {
+        if ops.remove_blip(blip) {
+            blips.remove(&slot);
         }
     }
-    let at = v3([0.0; 3]);
     for (slot, entity) in wanted {
         if blips.contains_key(&slot) {
             continue;
         }
-        let args = [u64::from(joaat("blip_style_friendly")), entity[0], entity[1], BLIP_ANCHOR, 0, at[0], at[1], 1];
-        match h.native(BLIP_ADD_FOR_ENTITY, &args) {
-            Ok(r) if r[0] & 0xffff_ffff != 0 => {
-                blips.insert(slot, (r[0] & 0xffff_ffff, entity));
-            }
-            _ => {
-                if !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
-                    h.log("error: could not add a multiplayer player-map blip");
-                }
-            }
+        if let Some(blip) = ops.add_blip(entity) {
+            blips.insert(slot, (blip, entity));
         }
     }
+}
+
+/// Keep one friendly map blip per remote player, attached to their car while driving.
+/// Called only from the game's script-thread tick.
+fn update_player_blips(h: &Host, players: &BTreeMap<u8, Remote>, active: bool) {
+    let mut blips = PLAYER_BLIPS.lock().unwrap_or_else(|p| p.into_inner());
+    sync_player_blips(&mut GameBlips(h), &mut blips, players, active);
 }
 
 /// Per frame on the script thread.
@@ -890,20 +1065,15 @@ pub fn tick(h: &Host) {
 
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     let s = g.get_or_insert_with(Shared::default);
-    if s.role == Some(Role::Host) && !s.players.is_empty() && HOST_PAUSE.load(Ordering::Relaxed) {
-        // Keep the host's simulation alive under its pause menu. The menu stays on screen; the
-        // world and the network keep going for everyone else.
-        let script = n(SET_THIS_SCRIPT_CAN_BE_PAUSED, &[0]);
-        let game = n(SET_GAME_PAUSED, &[0]);
-        if (script.is_none() || game.is_none()) && !HOST_PAUSE_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
-            h.log("error: could not keep the hosted game running while paused");
-        }
+    if s.players.is_empty() {
+        s.host_pause_open = false;
+        s.host_pause_key_down = false;
     }
-    if std::mem::take(&mut s.snap_remotes) {
-        for r in s.players.values_mut() {
-            r.snap = true;
-        }
+    let pause = enforce_host_pause(&mut GamePauseNatives(h), s.role, s.players.len(), HOST_PAUSE.load(Ordering::Relaxed));
+    if pause == Some(false) && !HOST_PAUSE_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+        h.log("error: could not keep the hosted game running while paused");
     }
+    apply_snap_requests(s);
     if s.own_model_key == 0 {
         s.own_model_key = model;
     }
@@ -1092,10 +1262,7 @@ pub fn tick(h: &Host) {
 
     // puppets of remote players, and their name tags
     for (slot, r) in s.players.iter_mut() {
-        let snap = std::mem::take(&mut r.snap);
-        if snap {
-            r.car_smooth.reset();
-        }
+        let snap = begin_snap(r);
         // A snap goes to the newest sample, not the delay-buffered one we normally follow.
         let Some(p) = (if snap { r.track.newest().map(|(_, p)| p) } else { r.track.at(t) }) else { continue };
         let riding = r.last.is_some_and(|l| l.ride != 0);
@@ -2226,6 +2393,9 @@ impl Worker {
             s.hits_out.clear();
             s.car_requests.clear();
             s.pending_hurt = 0;
+            s.snap_remotes = false;
+            s.host_pause_open = false;
+            s.host_pause_key_down = false;
             clear_local_respawn(s);
             s.test_hurt = None;
             s.test_boom = None;
@@ -2278,7 +2448,7 @@ impl Worker {
                 if s.me.is_some() {
                     lines.push(format!("{} joined ({} in the world)", r.name, s.players.len() + 2));
                 }
-                s.players.insert(r.slot, Remote { name: r.name, model: r.model, track: Track::default(), last: None, puppet: Puppet::None, puppet_model: String::new(), anim: String::new(), anim_applied: String::new(), screen: None, car: Puppet::None, car_model: 0, walk: Walk::default(), health_base: None, dead: false, outfit_applied: 0, look: String::new(), look_applied: String::new(), seated_in: None, weapon_applied: None, aim_applied: None, aim_at: None, aim_since: None, catching_up: false, leaving: None, car_smooth: Smooth::default(), snap: false, killed: false, shots_seen: None, shots_due: 0, shot_last: None, shots_fired: 0, shots_refused: 0, shots_forgot: 0, shots_noted: None, seen_shooting: 0, seen_bullets: 0, car_at: None, car_lurch: 0.0 });
+                s.players.insert(r.slot, Remote::new(r.name, r.model));
             }
             Event::Left { slot, name } => {
                 lines.push(format!("{name} left"));
@@ -2818,6 +2988,9 @@ pub fn unloading(h: &Host) {
     // the tick (still running) gives the weather, the clock and the test camera back
     let held = with(|s| {
         s.role = None;
+        s.snap_remotes = false;
+        s.host_pause_open = false;
+        s.host_pause_key_down = false;
         clear_local_respawn(s);
         if let Some(c) = s.cam.as_mut() {
             c.off = true;
@@ -2883,6 +3056,122 @@ mod tests {
         }
         let retry_at = next.unwrap().next_attempt;
         assert_eq!(local_respawn_step(next, retry_at, Some(0)), (None, LocalRespawnStep::GiveUp));
+    }
+
+    #[derive(Default)]
+    struct PauseRecorder {
+        calls: Vec<(&'static str, bool)>,
+        script: bool,
+        game: bool,
+    }
+
+    impl PauseNatives for PauseRecorder {
+        fn set_script_pausable(&mut self, pausable: bool) -> bool {
+            self.calls.push(("script", pausable));
+            self.script
+        }
+
+        fn set_game_paused(&mut self, paused: bool) -> bool {
+            self.calls.push(("game", paused));
+            self.game
+        }
+    }
+
+    fn host_with_peers(peers: usize) -> Shared {
+        let mut s = Shared::default();
+        s.role = Some(Role::Host);
+        for i in 0..peers {
+            s.players.insert(i as u8, Remote::new(format!("peer {i}"), "jason".into()));
+        }
+        s
+    }
+
+    #[test]
+    fn hosting_with_a_live_peer_keeps_the_script_and_world_running() {
+        let mut p = PauseRecorder { script: true, game: true, ..PauseRecorder::default() };
+        assert_eq!(enforce_host_pause(&mut p, Some(Role::Host), 1, true), Some(true));
+        assert_eq!(p.calls, vec![("script", false), ("game", false)], "both natives must unpause, never pause");
+    }
+
+    #[test]
+    fn host_pause_opt_out_restores_normal_pause() {
+        let mut p = PauseRecorder { script: true, game: true, ..PauseRecorder::default() };
+        assert_eq!(enforce_host_pause(&mut p, Some(Role::Host), 1, false), None);
+        assert!(p.calls.is_empty(), "host_pause=0 makes no native pause calls: {:?}", p.calls);
+        assert!(!host_pause_setting(Some("0")));
+        assert!(!host_pause_setting(Some("off")));
+        assert!(host_pause_setting(None));
+        assert!(host_pause_setting(Some("1")));
+    }
+
+    #[test]
+    fn host_pause_gate_needs_a_host_and_a_remote_player() {
+        let mut p = PauseRecorder { script: true, game: true, ..PauseRecorder::default() };
+        assert_eq!(enforce_host_pause(&mut p, Some(Role::Host), 0, true), None);
+        assert_eq!(enforce_host_pause(&mut p, Some(Role::Joiner), 1, true), None);
+        assert_eq!(enforce_host_pause(&mut p, None, 1, true), None);
+        assert!(p.calls.is_empty());
+    }
+
+    #[test]
+    fn pause_key_mounts_and_unmounts_with_one_snap_request() {
+        let mut s = host_with_peers(2);
+        assert!(!host_pause_key(&mut s, true), "first press opens the screen");
+        assert!(s.host_pause_open);
+        assert!(!s.snap_remotes);
+        assert!(!host_pause_key(&mut s, true), "auto-repeat must not close it");
+        assert!(s.host_pause_open);
+        assert!(!host_pause_key(&mut s, false));
+        assert!(s.host_pause_open);
+        assert!(host_pause_key(&mut s, true), "the next press closes it and asks for a snap");
+        assert!(!s.host_pause_open);
+        assert!(s.snap_remotes);
+        assert!(!host_pause_key(&mut s, true), "holding the key does not ask twice");
+        assert!(s.snap_remotes);
+        assert_eq!(apply_snap_requests(&mut s), 2);
+        assert!(!s.snap_remotes);
+        assert!(s.players.values().all(|r| r.snap));
+        assert_eq!(apply_snap_requests(&mut s), 0, "the request is consumed exactly once");
+        for r in s.players.values_mut() {
+            assert!(begin_snap(r));
+            assert!(!begin_snap(r));
+        }
+    }
+
+    #[test]
+    fn pause_key_has_no_effect_without_a_host_peer() {
+        let mut alone = Shared::default();
+        alone.role = Some(Role::Host);
+        assert!(!host_pause_key(&mut alone, true));
+        assert!(!alone.host_pause_open);
+        assert!(!alone.snap_remotes);
+
+        let mut joiner = host_with_peers(1);
+        joiner.role = Some(Role::Joiner);
+        assert!(!host_pause_key(&mut joiner, true));
+        assert!(!joiner.host_pause_open);
+        assert!(!joiner.snap_remotes);
+    }
+
+    #[test]
+    fn unpause_snap_resets_each_vehicle_interpolation() {
+        let mut s = host_with_peers(2);
+        let start = Pose { pos: [0.0; 3], heading: 0.0, vel: [0.0; 3] };
+        let target = Pose { pos: [2.0, 0.0, 0.0], heading: 0.0, vel: [0.0; 3] };
+        for r in s.players.values_mut() {
+            r.car_smooth.step(0.0, start, 100.0);
+            let before = r.car_smooth.step(0.1, target, 100.0);
+            assert!(before.pos[0] < target.pos[0], "normal smoothing must not be at the target");
+            r.snap = true;
+        }
+        s.snap_remotes = true;
+        assert_eq!(apply_snap_requests(&mut s), 2);
+        for r in s.players.values_mut() {
+            assert!(begin_snap(r));
+            let after = r.car_smooth.step(0.2, target, 100.0);
+            assert_eq!(after.pos, target.pos, "the vehicle interpolation must be reset before the first snap step");
+            assert!(!begin_snap(r));
+        }
     }
 
     #[test]

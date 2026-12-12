@@ -104,8 +104,10 @@ fn key(vk: u16, down: bool) -> bool {
         let ui = h.ui_state();
         let free = ui & (UI_MENU_OPEN | UI_CHAT_TYPING | UI_OTHER_OVERLAY) == 0 && ui & UI_GAME_FOCUSED != 0;
         let connected = game::with(|s| s.role.is_some());
-        // First Esc opens the host's pause screen; the next one closes it and snaps the remotes.
-        if u32::from(vk) == 0x1b && ui & UI_OTHER_OVERLAY == 0 {
+        // First Esc (or P) opens the host's pause screen; the next one closes it and snaps the
+        // remotes. Never taken from the game, and not while the trainer menu or another overlay
+        // has the keys (their Esc closes them, not the pause menu).
+        if matches!(vk, 0x1b | 0x50) && ui & (UI_MENU_OPEN | UI_OTHER_OVERLAY) == 0 {
             game::with(|s| game::host_pause_key(s, down));
         }
         if down && connected && free && u32::from(vk) == CHAT_KEY.load(Ordering::Relaxed) {

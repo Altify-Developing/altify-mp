@@ -104,9 +104,12 @@ As host you can `/kick <name>` a player; they are told why, their connection is 
 cannot come back on it (they can `/join` again, so change the pass if you mean it).
 
 When at least one friend is in your world, opening your pause menu does not pause the world for
-them. The menu is on your screen only; the game and the network keep running. When you close it,
-remote puppets snap to their newest positions instead of catching up slowly. Set `host_pause=0`
-in the settings to use the normal single-player pause behavior instead.
+them. The menu is on your screen only; the game and the network keep running, whether you opened
+it with Esc, P or a controller. When you close it with Esc or P, remote puppets snap to their
+newest positions instead of catching up slowly; after any pause that did stop the game (a joiner's
+own pause menu, a loading screen) they snap the same way. Once the last friend leaves, your pause
+menu pauses the game again. Set `host_pause=0` in the settings to use the normal single-player
+pause behavior instead.
 
 If the host's game crashes or its connection drops, the joiners are told "lost the host" and
 try to rejoin by themselves, 4 times, 6 seconds apart. Host again with the same pass and they

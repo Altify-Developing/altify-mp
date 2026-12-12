@@ -2493,6 +2493,44 @@ fn puppet_look(look: &str) -> String {
     look.split(';').filter(|part| part.trim() != "K=").collect::<Vec<_>>().join(";")
 }
 
+/// The people and cars the trainer lets one plugin keep at once (its MAX_PLUGIN_PEDS); a spawn
+/// past it fails with no word from the trainer (a player's car puppet stayed invisible).
+const TRAINER_ENTITY_CAP: usize = 64;
+
+/// What we have spawned and not yet deleted: it all counts against the trainer's cap.
+fn owned_entities(s: &Shared) -> usize {
+    let live = |p: Puppet| usize::from(matches!(p, Puppet::Live(_)));
+    s.players.values().map(|r| live(r.puppet) + live(r.car)).sum::<usize>()
+        + s.mirrors.values().map(|m| live(m.puppet)).sum::<usize>()
+        + s.to_delete.len()
+        + s.kept.len()
+        + s.shared_cars.len()
+        + usize::from(s.model_probe.is_some())
+}
+
+/// Room left for one more mirrored person or car: what the players' puppets and cars still need
+/// (a ped and a car each, less what they already have) stays free.
+fn mirror_has_room(owned: usize, reserve: usize) -> bool {
+    owned + 1 + reserve <= TRAINER_ENTITY_CAP
+}
+
+/// The players' puppets and cars not made yet (a ped and a car for each player).
+fn player_reserve(s: &Shared) -> usize {
+    s.players.values().map(|r| usize::from(!matches!(r.puppet, Puppet::Live(_))) + usize::from(!matches!(r.car, Puppet::Live(_)))).sum()
+}
+
+/// Before a player's puppet or car is made with the trainer's cap reached: one mirrored entity
+/// goes to make room (it is made again once there is room). Returns it, for the worker to delete.
+fn room_for_a_player(s: &mut Shared, now: Instant) -> Option<[u64; 2]> {
+    if owned_entities(s) < TRAINER_ENTITY_CAP {
+        return None;
+    }
+    // a parked car or a person far away first: the last one in the list is as good as any
+    let m = s.mirrors.values_mut().filter(|m| matches!(m.puppet, Puppet::Live(_))).last()?;
+    let Puppet::Live(e) = std::mem::replace(&mut m.puppet, Puppet::Failed(now)) else { return None };
+    Some(e)
+}
+
 /// One of our own vehicle spawns (puppets, mirrors): the trainer journal it writes is not a car
 /// the player made. Marked for the whole spawn and SHARE_QUIET after it.
 fn own_vehicle_spawn<R>(spawn: impl FnOnce() -> R) -> R {
@@ -3515,6 +3553,9 @@ impl Worker {
                 m if is_story(m) && jasons >= cap => format!("{NEUTRAL_KEY:016x}"),
                 _ => model.clone(),
             };
+            if let Some(e) = with(|s| room_for_a_player(s, now)) {
+                h.delete_entity(e);
+            }
             let mut got = h.spawn_ped(&name, p.pos, p.heading);
             if got.is_err() && fallback != 0 {
                 got = h.spawn_ped(&format!("{fallback:016x}"), p.pos, p.heading);
@@ -3569,6 +3610,9 @@ impl Worker {
             if model != 0
                 && let Some(p) = pose
             {
+                if let Some(e) = with(|s| room_for_a_player(s, now)) {
+                    h.delete_entity(e);
+                }
                 let got = own_vehicle_spawn(|| h.spawn_vehicle(model, p.pos, p.heading));
                 if let Err(e) = got {
                     h.log(&format!("error: car puppet {model:x} for player {slot} could not spawn ({e}), trying again"));
@@ -3698,6 +3742,9 @@ impl Worker {
         for e in stale {
             h.delete_entity(e);
         }
+        // the trainer gives a plugin at most TRAINER_ENTITY_CAP people and cars together: the
+        // mirrored world never takes the room the players' own puppets and cars need
+        let make = make.filter(|_| with(|s| mirror_has_room(owned_entities(s), player_reserve(s))));
         if let Some((k, vehicle, model, p)) = make {
             let got = if vehicle {
                 own_vehicle_spawn(|| h.spawn_vehicle(model, p.pos, p.heading))
@@ -3980,6 +4027,22 @@ pub fn pick_tp(own: Option<[f32; 3]>, players: &[(String, [f32; 3])], query: &st
         .ok_or_else(|| format!("no player called {query}"))
 }
 
+/// Where to stand beside a player at `p` (their reported position, about 1 m over their feet):
+/// one of eight points 2.5 m around them whose ground, probed from just over their head down, is
+/// on their own level (so not a roof or a ledge over them, nor a drop under them); their own spot
+/// when none is. The height is 0.5 m over that ground. `ground(x, y, from_z)` is the probe.
+pub fn tp_stand(p: [f32; 3], ground: impl Fn(f32, f32, f32) -> Option<f32>) -> [f32; 3] {
+    let feet = p[2] - 1.0;
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (x, y) = (p[0] + 2.5 * a.cos(), p[1] + 2.5 * a.sin());
+        if let Some(g) = ground(x, y, p[2] + 1.0).filter(|g| g.is_finite() && (g - feet).abs() <= 1.2) {
+            return [x, y, g + 0.5];
+        }
+    }
+    [p[0], p[1], p[2] + 0.5]
+}
+
 /// `/tp [name]`: where to go (beside the player, not inside them) and what to say. `None` when not
 /// in a world, so the trainer's own /tp answers.
 pub fn tp_verb(query: &str) -> Option<(String, [f32; 3])> {
@@ -3990,7 +4053,7 @@ pub fn tp_verb(query: &str) -> Option<(String, [f32; 3])> {
     Some(match pick_tp(own, &players, query) {
         Ok((name, p)) => {
             let away = own.map_or(0.0, |o| (p[0] - o[0]).hypot(p[1] - o[1]));
-            (format!("teleporting to {name} ({away:.0} m)"), [p[0] + 2.0, p[1] + 2.0, p[2] + 0.5])
+            (format!("teleporting to {name} ({away:.0} m)"), p)
         }
         Err(e) => (e, [f32::NAN; 3]),
     })
@@ -4049,6 +4112,49 @@ mod tests {
         assert_eq!(pick_tp(None, &ps, "\"bot\"").unwrap().0, "DriverBot");
         assert!(pick_tp(None, &ps, "ghost").is_err(), "a player with no position yet is skipped");
         assert!(pick_tp(None, &[], "").is_err());
+    }
+
+    #[test]
+    fn the_mirrored_world_leaves_room_for_the_players_under_the_trainers_cap() {
+        let now = Instant::now();
+        let mut s = host_with_peers(1);
+        s.role = Some(Role::Joiner);
+        // 62 mirrored entities alive, the player's ped alive, its car not made yet
+        for i in 0..62u16 {
+            let mut m = Mirror::new(i % 2 == 0, 1, now);
+            m.puppet = Puppet::Live([u64::from(i) + 1, 1]);
+            s.mirrors.insert((i % 2 == 0, i), m);
+        }
+        s.players.get_mut(&0).unwrap().puppet = Puppet::Live([999, 1]);
+        assert_eq!(owned_entities(&s), 63);
+        assert_eq!(player_reserve(&s), 1);
+        assert!(!mirror_has_room(owned_entities(&s), player_reserve(&s)), "the player's car keeps its place");
+        assert!(room_for_a_player(&mut s, now).is_none(), "one place is still free");
+        // the cap is full (a leak, a busy street): one mirror makes way for the player's car
+        s.to_delete.push([5000, 1]);
+        let freed = room_for_a_player(&mut s, now).expect("a mirror goes");
+        assert!(freed[0] >= 1 && freed[0] <= 62);
+        assert_eq!(owned_entities(&s), 63, "its place is free now");
+        assert!(mirror_has_room(10, 2) && !mirror_has_room(62, 2));
+    }
+
+    #[test]
+    fn tp_lands_beside_the_player_on_their_own_level() {
+        let p = [100.0, 50.0, 11.0]; // feet at 10
+        // flat ground: the first point around them, 0.5 m over it
+        let at = tp_stand(p, |_, _, _| Some(10.0));
+        assert!(((at[0] - 100.0).hypot(at[1] - 50.0) - 2.5).abs() < 0.01);
+        assert_eq!(at[2], 10.5);
+        // a roof east of them (the probe from over their head finds it 4 m up): another side
+        let at = tp_stand(p, |x, _, from| {
+            assert_eq!(from, 12.0, "probed from just over their head");
+            Some(if x > 101.0 { 14.0 } else { 10.2 })
+        });
+        assert!(at[0] <= 101.0 && (at[2] - 10.7).abs() < 0.01, "{at:?}");
+        // nothing on their level anywhere (a ledge, a drop, no answer): their own spot
+        assert_eq!(tp_stand(p, |_, _, _| Some(3.0)), [100.0, 50.0, 11.5]);
+        assert_eq!(tp_stand(p, |_, _, _| None), [100.0, 50.0, 11.5]);
+        assert_eq!(tp_stand(p, |_, _, _| Some(f32::NAN)), [100.0, 50.0, 11.5]);
     }
 
     #[test]

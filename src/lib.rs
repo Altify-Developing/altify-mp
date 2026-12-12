@@ -283,6 +283,8 @@ pub fn verb(line: &str) -> Option<String> {
             if at.iter().all(|c| c.is_finite())
                 && let Some(h) = h
             {
+                // beside them on their own level (a roof over the spot is not their level)
+                let at = game::tp_stand(at, |x, y, z| h.ground_z(x, y, z));
                 h.teleport_async(at, true, None, std::ptr::null_mut());
             }
             text

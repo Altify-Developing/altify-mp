@@ -82,9 +82,15 @@ pub fn ask_text(mods: &[Mod], pass: &str) -> String {
 
 /// The folder this DLL was loaded from (the trainer's plugins folder).
 pub fn plugins_dir() -> Option<PathBuf> {
+    module_path().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// The file this DLL was loaded from: the bytes that are running (a trainer that loads plugins
+/// from a copy loads that copy, so the plugins folder's `altify_mp.dll` may be another build).
+pub fn module_path() -> Option<PathBuf> {
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
     let mut m = std::ptr::null_mut();
-    let here = plugins_dir as *const () as *const u16;
+    let here = module_path as *const () as *const u16;
     if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, here, &mut m) } == 0 {
         return None;
     }
@@ -93,7 +99,7 @@ pub fn plugins_dir() -> Option<PathBuf> {
     if n == 0 || n >= buf.len() {
         return None;
     }
-    PathBuf::from(String::from_utf16_lossy(&buf[..n])).parent().map(Path::to_path_buf)
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
 /// Downloads with the curl that ships with Windows, no window, HTTPS only.

@@ -3233,12 +3233,19 @@ impl Worker {
             }
             Event::ShareCar { slot, id, model, pos, heading } => {
                 // The host makes one local copy. The owner already has its own car; the mirror
-                // leaves the host's copy out for that owner only.
-                if s.role == Some(Role::Host) && s.carpool.requests.len() < SHARED_CARS {
+                // leaves the host's copy out for that owner only. A repeated request for the
+                // same id is the same car.
+                if s.role == Some(Role::Host)
+                    && s.carpool.requests.len() < SHARED_CARS
+                    && !s.carpool.requests.iter().any(|(owner, queued, ..)| *owner == slot && *queued == id)
+                {
                     s.carpool.requests.push((slot, id, model, pos, heading));
                 }
             }
             Event::UnshareCar { slot, id } => {
+                // The owner can enter before the worker made the copy: drop the request too, or
+                // a ghost car appears after it is gone.
+                s.carpool.requests.retain(|(owner, queued, ..)| !(*owner == slot && *queued == id));
                 if let Some(car) = s.carpool.peers.remove(&(slot, id)) {
                     s.carpool.owners.remove(&car);
                     s.shared_cars.retain(|v| *v != car);

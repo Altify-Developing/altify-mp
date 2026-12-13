@@ -73,7 +73,10 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
   Clothes items now go only to Jason and Lucia puppets; any other body keeps the clothes its model
   spawned with (body sizes still go). An empty clothes list never strips a puppet.
 - A stopped mirrored car with a driver is also set on the joiner's ground (two cars of the host's
-  traffic hung 4 m up under a bridge, seen live); `/mpdebug` counts the cars set down. `/mpdebug` shows each player's look, and car sharing is logged.
+  traffic hung 4 m up under a bridge, seen live); `/mpdebug` counts the cars set down. A moving
+  mirrored car rides on the joiner's ground at its model's height (learnt when a car of that
+  model stood still), within 4 m of the host's height: the host's game moves far traffic without
+  physics and its height there was off by metres (700 corrections in 5 minutes, seen live). `/mpdebug` shows each player's look, and car sharing is logged.
 - The build line sent on join hashes the file the running plugin was loaded from, not
   `altify_mp.dll` in its folder (a host loading its build from another file reported the hash of
   an old 0.2.3 file). Unit tested.

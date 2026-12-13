@@ -540,6 +540,19 @@ const GROUND_FIX_MAX: f32 = 8.0;
 /// The parked fix is tried again after this long (the ground may stream in later).
 const GROUND_FIX_RETRY: Duration = Duration::from_secs(3);
 
+/// A moving mirrored car's height: our ground under it plus the ride height of its model, when
+/// that is within MOVING_FIX_MAX of the host's height (a jump, a bridge or a missed probe keeps
+/// the host's).
+fn moving_car_z(host_z: f32, ground: Option<f32>, ride: f32) -> f32 {
+    match ground.map(|g| g + ride).filter(|z| z.is_finite() && (z - host_z).abs() <= MOVING_FIX_MAX) {
+        Some(z) => z,
+        None => host_z,
+    }
+}
+
+/// How far a moving mirrored car may be put from the host's height.
+const MOVING_FIX_MAX: f32 = 4.0;
+
 /// Mirrored cars set down (or up) more than 0.5 m onto our ground, for /mpdebug.
 static GROUND_FIXES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -745,6 +758,9 @@ pub struct Shared {
     car_requests: Vec<(u64, [f32; 3], f32)>,
     /// Peer cars: detection, the host's copies, and their stable ids.
     carpool: CarShare,
+    /// Joiner: a car model's height over the ground when it stands (learnt from mirrored cars
+    /// set down on our ground), for placing moving mirrored cars of that model on our ground.
+    car_ride: HashMap<u64, f32>,
     /// `/mpcam`: a test camera on a remote player's puppet.
     pub cam: Option<CamFollow>,
     /// /skin by name: (probe ped, model name), its key read by the tick.
@@ -1849,15 +1865,28 @@ pub fn tick(h: &Host) {
                         // standing still, with or without a driver (traffic the host's game holds in the air where its
                         // ground is not loaded has a driver too); one that moves follows the host
                         let parked = sp.vel[0].hypot(sp.vel[1]).hypot(sp.vel[2]) < PARKED_SPEED;
-                        let (settle, z) = m.ground.plan(parked, sp.pos[2], now);
+                        let (settle, mut z) = m.ground.plan(parked, sp.pos[2], now);
+                        // moving: on our ground at the ride height learnt for its model when one of
+                        // them stood still (the host's game moves far traffic without physics, and
+                        // its height there can be off by metres)
+                        if !parked && let Some(&ride) = s.car_ride.get(&m.model) {
+                            let ground = h.ground_z(sp.pos[0], sp.pos[1], sp.pos[2] + 3.0);
+                            z = moving_car_z(sp.pos[2], ground, ride);
+                        }
                         h.place_entity(e, [sp.pos[0], sp.pos[1], z], sp.heading, Some(sp.vel));
                         if settle {
-                            // the game sets it down on our ground; how far it went is kept
+                            // the game sets it down on our ground; how far it went is kept, and
+                            // its height over the ground is the ride height of its model
                             n(SET_VEHICLE_ON_GROUND_PROPERLY, &[e[0], e[1], 0, 0, 0]);
                             let got = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)[2]);
                             m.ground.settled(sp.pos[2], got, now);
                             if m.ground.dz.abs() > 0.5 {
                                 GROUND_FIXES.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(gz) = got
+                                && let Some(ride) = h.ground_z(sp.pos[0], sp.pos[1], gz + 1.5).map(|g| gz - g).filter(|r| (0.0..=3.0).contains(r))
+                            {
+                                s.car_ride.insert(m.model, ride);
                             }
                         }
                     }
@@ -4327,6 +4356,16 @@ mod tests {
         // moving again: the fix is dropped
         assert_eq!(g.plan(false, 31.0, t), (false, 31.0));
         assert_eq!(g, GroundFix::default());
+    }
+
+    #[test]
+    fn a_moving_mirrored_car_rides_on_our_ground() {
+        // the host's far traffic 2 m up: our ground at 10, its model rides 0.6 over the ground
+        assert_eq!(moving_car_z(12.6, Some(10.0), 0.6), 10.6);
+        // the host's height when ours is far off (a jump, a bridge over the probe) or not known
+        assert_eq!(moving_car_z(20.0, Some(10.0), 0.6), 20.0);
+        assert_eq!(moving_car_z(12.6, None, 0.6), 12.6);
+        assert_eq!(moving_car_z(12.6, Some(f32::NAN), 0.6), 12.6);
     }
 
     #[test]

@@ -1212,7 +1212,10 @@ mod player_blip_tests {
 
         sync(&mut ops, &mut blips, &players, true);
         assert_eq!(ops.added.len(), 2, "a second tick must not add a duplicate blip");
-        assert!(ops.updated.is_empty(), "a steady player needs no restyle");
+        assert_eq!(ops.updated.len(), 2, "the colour goes on once each blip exists (the tick after it was made)");
+        assert!(ops.updated.iter().all(|(_, l)| l.colour != 0));
+        sync(&mut ops, &mut blips, &players, true);
+        assert_eq!(ops.updated.len(), 2, "a steady player needs no restyle");
 
         let bob_blip = blips[&2].blip;
         players.remove(&2);
@@ -1399,8 +1402,9 @@ impl BlipNatives for GameBlips<'_> {
                 return None;
             }
         };
-        // Sprite first: setting a sprite clears a colour override.
-        if !self.update_blip(blip, look) {
+        // the icon now; the colour on the next sync, once the blip exists (a colour modifier
+        // added in the same frame as the blip left it invisible, seen in game)
+        if self.0.native(SET_BLIP_SPRITE, &[blip, look.sprite, 0]).is_err() {
             let _ = self.remove_blip(blip);
             return None;
         }
@@ -1492,7 +1496,8 @@ fn sync_player_blips(ops: &mut impl BlipNatives, blips: &mut BTreeMap<u8, Player
             }
         }
         if let Some(blip) = ops.add_blip(entity, look) {
-            blips.insert(slot, PlayerBlip { blip, entity, look });
+            // no colour yet: the next sync gives it (see GameBlips::add_blip)
+            blips.insert(slot, PlayerBlip { blip, entity, look: BlipLook { colour: 0, ..look } });
         }
     }
 }

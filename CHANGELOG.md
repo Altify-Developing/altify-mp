@@ -68,9 +68,12 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
   is full. Seen in the second two-PC session (the host's car stayed invisible); unit tested.
 - `/tp` beside a player could land on a roof: it now picks a spot 2.5 m around the player whose
   ground is on the player's own level, or the player's spot itself. Unit tested.
-- A player's puppet could show undressed: the trainer reads no worn clothes on some bodies (a
-  Play-as model such as mandy) and an empty clothes list undressed the puppet; it now keeps its
-  model's own clothes. `/mpdebug` shows each player's look, and car sharing is logged.
+- A player's puppet showed undressed on a Play-as body (cs_mandy, seen live): the trainer strips
+  the puppet before it puts on the worn items, and those wardrobe items do not go on that model.
+  Clothes items now go only to Jason and Lucia puppets; any other body keeps the clothes its model
+  spawned with (body sizes still go). An empty clothes list never strips a puppet.
+- A stopped mirrored car with a driver is also set on the joiner's ground (two cars of the host's
+  traffic hung 4 m up under a bridge, seen live); `/mpdebug` counts the cars set down. `/mpdebug` shows each player's look, and car sharing is logged.
 - The build line sent on join hashes the file the running plugin was loaded from, not
   `altify_mp.dll` in its folder (a host loading its build from another file reported the hash of
   an old 0.2.3 file). Unit tested.

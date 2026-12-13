@@ -533,12 +533,15 @@ struct Mirror {
     ground: GroundFix,
 }
 
-/// Slower than this (m/s) with no driver, a mirrored vehicle is parked: it is put on our ground.
+/// Slower than this (m/s), a mirrored vehicle stands still: it is put on our ground.
 const PARKED_SPEED: f32 = 0.5;
 /// A ground fix bigger than this (m) is not trusted (a bridge, a tunnel, a probe that missed).
-const GROUND_FIX_MAX: f32 = 4.0;
+const GROUND_FIX_MAX: f32 = 8.0;
 /// The parked fix is tried again after this long (the ground may stream in later).
 const GROUND_FIX_RETRY: Duration = Duration::from_secs(3);
+
+/// Mirrored cars set down (or up) more than 0.5 m onto our ground, for /mpdebug.
+static GROUND_FIXES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The height correction of a parked mirrored vehicle: the host's world may not have the ground
 /// loaded where it is (a car made for a joiner far from the host), so its height there can float.
@@ -1843,7 +1846,9 @@ pub fn tick(h: &Host) {
                 if m.vehicle {
                     if let Some(p) = m.track.at(t) {
                         let sp = m.smooth.step(t, p, CAR_SNAP);
-                        let parked = m.driver == NO_DRIVER && sp.vel[0].hypot(sp.vel[1]).hypot(sp.vel[2]) < PARKED_SPEED;
+                        // standing still, with or without a driver (traffic the host's game holds in the air where its
+                        // ground is not loaded has a driver too); one that moves follows the host
+                        let parked = sp.vel[0].hypot(sp.vel[1]).hypot(sp.vel[2]) < PARKED_SPEED;
                         let (settle, z) = m.ground.plan(parked, sp.pos[2], now);
                         h.place_entity(e, [sp.pos[0], sp.pos[1], z], sp.heading, Some(sp.vel));
                         if settle {
@@ -1851,6 +1856,9 @@ pub fn tick(h: &Host) {
                             n(SET_VEHICLE_ON_GROUND_PROPERLY, &[e[0], e[1], 0, 0, 0]);
                             let got = n(GET_ENTITY_COORDS, &[e[0], e[1], 0]).map(|r| to_v3(&r)[2]);
                             m.ground.settled(sp.pos[2], got, now);
+                            if m.ground.dz.abs() > 0.5 {
+                                GROUND_FIXES.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 } else if !m.seated {
@@ -2489,8 +2497,8 @@ fn joiner_share_gone(s: &mut Shared, id: u16) {
 /// no kits on many bodies, a Play-as model such as "mandy" among them), but the trainer takes it
 /// as "wear nothing" and undresses the puppet: it is left out, so the puppet keeps the clothes
 /// its model spawned with. The sizes (`S=`) still go.
-fn puppet_look(look: &str) -> String {
-    look.split(';').filter(|part| part.trim() != "K=").collect::<Vec<_>>().join(";")
+fn puppet_look(look: &str, story: bool) -> String {
+    look.split(';').filter(|part| part.trim() != "K=" && (story || !part.trim_start().starts_with("K="))).collect::<Vec<_>>().join(";")
 }
 
 /// The people and cars the trainer lets one plugin keep at once (its MAX_PLUGIN_PEDS); a spawn
@@ -3694,13 +3702,13 @@ impl Worker {
             s.players.values_mut().find_map(|r| match r.puppet {
                 Puppet::Live(e) if !r.look.is_empty() && r.look != r.look_applied => {
                     r.look_applied = r.look.clone();
-                    Some((e, r.look.clone()))
+                    Some((e, puppet_look(&r.look, is_story(&r.puppet_model))))
                 }
                 _ => None,
             })
         });
         if let Some((e, l)) = look {
-            h.ped_look(e, &puppet_look(&l));
+            h.ped_look(e, &l);
         }
         // outfits: a puppet wears what its player wears (one change per step, it blocks a while)
         let dress = with(|s| {
@@ -3978,7 +3986,7 @@ pub fn debug_text() -> String {
         let seated = s.mirrors.values().filter(|m| !m.vehicle && m.seated).count();
         let painted: Vec<String> = s.mirrors.values().filter(|m| m.vehicle && m.painted).map(|m| format!("{:08x}", m.paint)).collect();
         out.push_str(&format!("\n  seated drivers {seated}, painted cars {painted:?}"));
-        out.push_str(&format!("\n  mirrors {} (peds live {}, vehicles live {}, failed {}) world from host {:?} applied {:?}", s.mirrors.len(), live(false), live(true), failed, s.world, s.world_applied));
+        out.push_str(&format!("\n  mirrors {} (peds live {}, vehicles live {}, failed {}, set on our ground {}) world from host {:?} applied {:?}", s.mirrors.len(), live(false), live(true), failed, GROUND_FIXES.load(Ordering::Relaxed), s.world, s.world_applied));
         let now = Instant::now();
         out.push_str(&format!("\n  {}", s.mirror_cost.line(now)));
         s.mirror_cost = MirrorCost { streamed: s.mirror_cost.streamed, since: Some(now), ..MirrorCost::default() };
@@ -4333,10 +4341,13 @@ mod tests {
 
     #[test]
     fn an_empty_kit_list_does_not_undress_a_puppet() {
-        assert_eq!(puppet_look("S=d0f4444;K="), "S=d0f4444", "no kits read: clothes kept");
-        assert_eq!(puppet_look("K="), "");
-        assert_eq!(puppet_look("S=d0f4444;K=49400ca6:44e21c90,5d8591e"), "S=d0f4444;K=49400ca6:44e21c90,5d8591e", "kits go as they came");
-        assert_eq!(puppet_look("S=;K=1:2"), "S=;K=1:2");
+        assert_eq!(puppet_look("S=d0f4444;K=", true), "S=d0f4444", "no kits read: clothes kept");
+        assert_eq!(puppet_look("K=", true), "");
+        assert_eq!(puppet_look("S=d0f4444;K=49400ca6:44e21c90,5d8591e", true), "S=d0f4444;K=49400ca6:44e21c90,5d8591e", "a story lead wears the kits as they came");
+        assert_eq!(puppet_look("S=;K=1:2", true), "S=;K=1:2");
+        // any other body (a Play-as model such as cs_mandy): the trainer undressed it and the kits
+        // did not go on (seen live): it keeps the clothes its model spawned with
+        assert_eq!(puppet_look("S=444;K=49400ca6:44e21c90,6539db49:44e21c90", false), "S=444");
     }
 
     #[test]

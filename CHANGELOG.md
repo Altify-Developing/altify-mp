@@ -19,7 +19,15 @@ How each entry was tested:
 Two real players on two PCs and two networks have not played together yet. Hole punching through
 two real routers is untested.
 
-## [0.2.4] - unreleased
+## [0.2.5] - 2026-12-13
+
+Still protocol 7.
+
+### Fixed
+
+- Player blip colours: the colour is a blip modifier applied on the sync after the blip is made, so each player gets their own colour on the minimap and the pause map. Seen in game.
+
+## [0.2.4] - 2026-12-13
 
 Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player updates together.
 

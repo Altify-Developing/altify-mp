@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "altify-mp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "argon2",
  "bytes",

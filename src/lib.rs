@@ -72,6 +72,9 @@ static INFO: Info = Info(PluginInfo {
 });
 
 static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// `/tp` looks for a spot beside the player only this close (m): further, the ground there is not
+/// loaded in our game yet.
+const TP_PROBE_NEAR: f32 = 300.0;
 /// The chat-mode key (default Y), 0 for none.
 static CHAT_KEY: AtomicU32 = AtomicU32::new(0x59);
 static SHIFT: AtomicBool = AtomicBool::new(false);
@@ -279,12 +282,13 @@ pub fn verb(line: &str) -> Option<String> {
             if first.parse::<f32>().is_ok() {
                 return None;
             }
-            let (text, at) = game::tp_verb(rest)?;
+            let (text, at, away) = game::tp_verb(rest)?;
             if at.iter().all(|c| c.is_finite())
                 && let Some(h) = h
             {
-                // beside them on their own level (a roof over the spot is not their level)
-                let at = game::tp_stand(at, |x, y, z| h.ground_z(x, y, z));
+                // beside them on their own level (a roof over the spot is not their level); far
+                // away our game has no ground loaded there, so the probes would only cost time
+                let at = if away <= TP_PROBE_NEAR { game::tp_stand(at, |x, y, z| h.ground_z(x, y, z)) } else { [at[0], at[1], at[2] + 0.5] };
                 h.teleport_async(at, true, None, std::ptr::null_mut());
             }
             text

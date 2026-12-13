@@ -4082,7 +4082,7 @@ pub fn tp_stand(p: [f32; 3], ground: impl Fn(f32, f32, f32) -> Option<f32>) -> [
 
 /// `/tp [name]`: where to go (beside the player, not inside them) and what to say. `None` when not
 /// in a world, so the trainer's own /tp answers.
-pub fn tp_verb(query: &str) -> Option<(String, [f32; 3])> {
+pub fn tp_verb(query: &str) -> Option<(String, [f32; 3], f32)> {
     let (own, players) = with(|s| {
         s.role?;
         Some((s.own.map(|o| o.pos), s.players.values().filter_map(|r| r.last.map(|l| (r.name.clone(), l.pos))).collect::<Vec<_>>()))
@@ -4090,9 +4090,9 @@ pub fn tp_verb(query: &str) -> Option<(String, [f32; 3])> {
     Some(match pick_tp(own, &players, query) {
         Ok((name, p)) => {
             let away = own.map_or(0.0, |o| (p[0] - o[0]).hypot(p[1] - o[1]));
-            (format!("teleporting to {name} ({away:.0} m)"), p)
+            (format!("teleporting to {name} ({away:.0} m)"), p, away)
         }
-        Err(e) => (e, [f32::NAN; 3]),
+        Err(e) => (e, [f32::NAN; 3], 0.0),
     })
 }
 

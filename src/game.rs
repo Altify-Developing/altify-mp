@@ -37,7 +37,9 @@ const GET_BLIP_COORDS: u64 = 0x6842_59FC_DFE3_CE68;
 const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
 const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
 const SET_BLIP_SCALE: u64 = 0x84D0_5DA8_2C78_BBE9;
-const BLIP_OVERRIDE_COLOUR: u64 = 0xB812_2E32_2D15_FD34;
+/// (blip, modifier key): the colour keys below are blip modifiers (seen in game: red, yellow,
+/// pink and teal dots); the unnamed override native 0xB8122E322D15FD34 hid the dot instead.
+const BLIP_ADD_MODIFIER: u64 = 0x40E9_21D0_99D2_C9B5;
 const BLIP_ANCHOR: u64 = 0xEA2B_E367;
 /// The game's friendly style: it shows on the radar and the pause map (not the compass).
 const BLIP_STYLE_FRIENDLY: u64 = 0xFAAB_68A9;
@@ -1408,8 +1410,9 @@ impl BlipNatives for GameBlips<'_> {
 
     fn update_blip(&mut self, blip: u64, look: BlipLook) -> bool {
         let sprite = self.0.native(SET_BLIP_SPRITE, &[blip, look.sprite, 0]).is_ok();
-        // The colour native is unnamed in the native tables; its bool turns the override on.
-        let colour = self.0.native(BLIP_OVERRIDE_COLOUR, &[blip, 1, look.colour]).is_ok();
+        // the colour is a blip modifier; modifiers stack and the last one added shows, so the
+        // player's colour is added again after every icon change
+        let colour = self.0.native(BLIP_ADD_MODIFIER, &[blip, look.colour]).is_ok();
         let ok = sprite && colour;
         if !ok && !PLAYER_BLIP_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
             self.0.log("error: could not set a multiplayer player-map blip's icon or colour");

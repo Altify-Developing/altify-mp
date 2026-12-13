@@ -38,9 +38,10 @@ Protocol 7. A protocol 6 player cannot join a protocol 7 party, so every player 
   same order as the name tags and player list, a car icon while driving, a downed icon at zero health, and a
   slightly larger marker. A blip falls back to the player's ped or car if the other puppet is not
   ready, changes icon in place, and is checked every 250 ms and made again if the game removes it.
-  Seen live: the car icon and the walking player's marker on the minimap and the pause map. The
-  per-player colours did not show in game (every marker kept the default friendly blue) and are
-  still open; the downed icon is not verified live.
+  Seen live: the car icon and the walking player's marker on the minimap and the pause map, and
+  (after a fix) the per-player colours: the colour keys are blip modifiers (BLIP_ADD_MODIFIER),
+  not the unnamed override native, which hid the dot; red, yellow, pink and teal dots were seen
+  with a bot. The downed icon is not verified live.
 - Automatic revive after a fatal multiplayer hit, by Ggfortnite99: when another player's hit kills you, the game gets 15 seconds to respawn you itself; if you are still dead then, Altify MP restores your full health where you are, trying once a second up to 5 times. Nothing is pending after you leave a world or the plugin unloads. A failed health read is not taken for a death. Unit tested; not verified in a live multiplayer death. The wire protocol is unchanged.
 - Host pause, by Ggfortnite99: while you host with at least one friend in the world, a script pause
   (`SET_GAME_PAUSED`, for example the Altify M.A.P "game paused" hold) no longer pauses the shared
